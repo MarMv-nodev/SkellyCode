@@ -121,6 +121,14 @@ impl AtlasStore {
                 annotation_tokens,
                 tokenize = 'unicode61'
             );
+
+            CREATE TABLE IF NOT EXISTS embeddings (
+                entity_id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL
+            );
             ",
         )?;
         tx.execute(
@@ -1035,6 +1043,167 @@ impl AtlasStore {
             map.entry(short).or_insert(id);
         }
         Ok(map)
+    }
+
+    /// Incrementally embeds only file/subsystem semantic cards whose `content_hash` changed
+    /// (never embeds raw code lines), persisting compact f32 BLOBs inside `graph.db`.
+    pub fn sync_semantic_card_embeddings(
+        &mut self,
+        embedder: &crate::embeddings::LocalEmbedder,
+    ) -> Result<usize> {
+        let mut existing: HashMap<String, (String, String)> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entity_id, model_id, content_hash FROM embeddings")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (id, mid, ch) = r?;
+                existing.insert(id, (mid, ch));
+            }
+        }
+
+        // Gather compact file cards (path + subsystem + top symbol names + annotation)
+        let mut file_syms: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT path, name FROM nodes WHERE kind IN ('type', 'callable') ORDER BY rank_score DESC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (p, n) = r?;
+                let e = file_syms.entry(p).or_default();
+                if e.len() < 12 {
+                    e.push(n);
+                }
+            }
+        }
+        let anns = self.load_indexed_annotations()?;
+
+        let mut pending: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, path, subsystem, content_hash FROM nodes WHERE kind = 'file'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (id, path, _sub, hash) = r?;
+                let up_to_date = existing
+                    .get(&id)
+                    .map(|(m, h)| m == &embedder.model_id && h == &hash)
+                    .unwrap_or(false);
+                if up_to_date {
+                    continue;
+                }
+                let syms = file_syms
+                    .get(&path)
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default();
+                let ann_txt = anns
+                    .get(&id)
+                    .map(|a| format!(" {} {}", a.summary, a.tags.join(" ")))
+                    .unwrap_or_default();
+                let raw_card = crate::tokenizer::tokenize_code(&format!("{path} {syms}{ann_txt}"));
+                let card = raw_card
+                    .split_whitespace()
+                    .filter(|w| !matches!(*w, "src" | "rs" | "py" | "js" | "ts" | "tsx" | "cpp" | "hpp" | "hlsl" | "go" | "java" | "cs" | "rb" | "php" | "sh" | "md" | "toml" | "json" | "yaml"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                pending.push((id, hash, card));
+            }
+        }
+
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let texts: Vec<String> = pending.iter().map(|(_, _, t)| t.clone()).collect();
+        let vectors = embedder.embed_batch(&texts);
+        let count = vectors.len();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO embeddings (entity_id, model_id, content_hash, dims, vector)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for ((id, hash, _), vec) in pending.into_iter().zip(vectors.into_iter()) {
+                let blob = crate::embeddings::encode_f32_blob(&vec);
+                stmt.execute(params![id, embedder.model_id, hash, vec.len() as i64, blob])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Scans project-isolated embeddings in SQLite and returns top-K `(entity_id, cosine_sim)`.
+    pub fn vector_search(
+        &self,
+        query_vec: &[f32],
+        model_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entity_id, vector FROM embeddings WHERE model_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![model_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut scored: Vec<(String, f32)> = Vec::new();
+        for r in rows {
+            let (id, blob) = r?;
+            let vec = crate::embeddings::decode_f32_blob(&blob);
+            let sim = crate::embeddings::cosine_similarity(query_vec, &vec);
+            if sim > 0.08 {
+                scored.push((id, sim));
+            }
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    pub fn lookup_node_as_hit(&self, entity_id: &str) -> Result<Option<SearchHit>> {
+        self.conn
+            .query_row(
+                "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, a.summary, COALESCE(a.stale, 0)
+                 FROM nodes n
+                 LEFT JOIN annotations_index a ON a.target_id = n.id
+                 WHERE n.id = ?1",
+                params![entity_id],
+                |r| {
+                    Ok(SearchHit {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        name: r.get(2)?,
+                        path: r.get(3)?,
+                        start_line: r.get::<_, i64>(4)? as u32,
+                        end_line: r.get::<_, i64>(5)? as u32,
+                        signature: r.get(6)?,
+                        subsystem: r.get(7)?,
+                        score: 0.0,
+                        annotation_summary: r.get(8)?,
+                        annotation_stale: r.get::<_, i64>(9)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Loads all indexed semantic annotations keyed by target_id.

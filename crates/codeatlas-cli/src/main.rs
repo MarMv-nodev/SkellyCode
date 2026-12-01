@@ -7,7 +7,8 @@ mod setup;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use codeatlas_core::{
-    PersistenceMode, base_data_dir, default_vault_dir, vault_init, vault_status, vault_sync,
+    DEFAULT_LOCAL_MODEL, LocalEmbedder, PersistenceMode, base_data_dir, default_vault_dir,
+    dir_size_bytes, models_cache_dir, vault_init, vault_status, vault_sync,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -27,6 +28,17 @@ struct Cli {
 enum ModeArg {
     Solo,
     Team,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsAction {
+    /// Show cached local embedding models and active lazy Tier 2 policy.
+    Status,
+    /// Pre-download the local CPU embedding model into ~/.cache/codeatlas/models/ for offline use.
+    Prefetch {
+        #[arg(long, default_value = DEFAULT_LOCAL_MODEL)]
+        model: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -159,6 +171,11 @@ enum Commands {
     Vault {
         #[command(subcommand)]
         action: VaultAction,
+    },
+    /// Inspect or pre-download optional Tier 2 local CPU embedding models.
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
     },
     /// Run the stdio MCP server (official rmcp SDK).
     Mcp {
@@ -382,6 +399,30 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Models { action } => match action {
+            ModelsAction::Status => {
+                let dir = models_cache_dir()?;
+                let bytes = dir_size_bytes(&dir);
+                println!(
+                    "MODELS CACHE: {}\npolicy: auto (Tier 0/1 = 0 MB downloaded; Tier 2 > 5,000 files = lazy download)\ndefault_model: {}\ncached_size: {:.1} MB",
+                    dir.display(),
+                    DEFAULT_LOCAL_MODEL,
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+            ModelsAction::Prefetch { model } => {
+                println!("Downloading/verifying local CPU model '{model}'...");
+                let embedder = LocalEmbedder::load_or_download(&model)?;
+                let dir = models_cache_dir()?;
+                let bytes = dir_size_bytes(&dir);
+                println!(
+                    "MODEL READY: {} (cache: {}, {:.1} MB)",
+                    embedder.model_id,
+                    dir.display(),
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+        },
         Commands::Mcp { root } => {
             mcp::serve_stdio(root).await?;
         }

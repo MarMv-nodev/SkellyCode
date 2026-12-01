@@ -6,10 +6,11 @@ use axum::{
     routing::get,
 };
 use codeatlas_core::{
-    AtlasStore, EdgeKind, NodeKind, PersistenceMode, ProjectIdentity, ProjectPaths,
-    TraverseDirection, detect_active_mode, format_overview_compact, format_search_compact,
-    format_traverse_compact, is_code_workspace, load_effective_config, load_merged_annotations,
-    notes::atomic_write, resolve_project_identity, resolve_project_paths, switch_persistence_mode,
+    AtlasStore, DEFAULT_LOCAL_MODEL, EdgeKind, LocalEmbedder, NodeKind, PersistenceMode,
+    ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection, detect_active_mode,
+    format_overview_compact, format_search_compact, format_traverse_compact, is_code_workspace,
+    load_effective_config, load_merged_annotations, notes::atomic_write, resolve_project_identity,
+    resolve_project_paths, rrf_fuse_hits, should_activate_embeddings, switch_persistence_mode,
     write_annotation,
 };
 use codeatlas_graph::{find_bridge, format_bridge_compact, run_transient_analytics};
@@ -97,9 +98,32 @@ pub fn run_search(
     token_budget: usize,
     json: bool,
 ) -> Result<String> {
-    let (_identity, _paths, store, _stats) = open_and_refresh(root)?;
+    let (_identity, paths, mut store, _stats) = open_and_refresh(root)?;
     let parsed_kind = kind.and_then(NodeKind::parse);
-    let hits = store.search(query, scope, parsed_kind, limit)?;
+    let bm25_hits = store.search(query, scope, parsed_kind, limit)?;
+
+    // Lazy Tier 2 hybrid RRF: 0 MB downloaded on Tier 0/1 unless `embeddings = "on"`.
+    let cfg = load_effective_config(&paths);
+    let tier = ScaleTier::from_file_count(store.file_count()?);
+    let hits = if should_activate_embeddings(tier, &cfg.embeddings) {
+        let embedder = LocalEmbedder::load_or_download(DEFAULT_LOCAL_MODEL)?;
+        store.sync_semantic_card_embeddings(&embedder)?;
+        let q_vecs = embedder.embed_batch(&[query.to_string()]);
+        if let Some(q_vec) = q_vecs.first() {
+            let vec_ranked = store.vector_search(q_vec, &embedder.model_id, limit * 2)?;
+            rrf_fuse_hits(
+                bm25_hits,
+                &vec_ranked,
+                |id| store.lookup_node_as_hit(id).ok().flatten(),
+                limit,
+            )
+        } else {
+            bm25_hits
+        }
+    } else {
+        bm25_hits
+    };
+
     if json {
         Ok(serde_json::to_string_pretty(&hits)?)
     } else {

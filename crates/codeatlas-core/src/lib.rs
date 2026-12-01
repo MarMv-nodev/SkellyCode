@@ -1,3 +1,4 @@
+pub mod embeddings;
 pub mod identity;
 pub mod model;
 pub mod notes;
@@ -6,6 +7,10 @@ pub mod store;
 pub mod tokenizer;
 pub mod vault;
 
+pub use embeddings::{
+    DEFAULT_LOCAL_MODEL, LocalEmbedder, cosine_similarity, decode_f32_blob, dir_size_bytes,
+    encode_f32_blob, models_cache_dir, rrf_fuse_hits, should_activate_embeddings,
+};
 pub use identity::{
     ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, detect_unsafe_sqlite_fs,
     is_code_workspace, resolve_project_identity, resolve_project_paths,
