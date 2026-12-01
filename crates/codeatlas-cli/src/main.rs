@@ -1,4 +1,5 @@
 mod doctor;
+mod http_mcp;
 mod mcp;
 mod ops;
 mod setup;
@@ -161,6 +162,27 @@ enum Commands {
     },
     /// Run the stdio MCP server (official rmcp SDK).
     Mcp {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Run a secure MCP Streamable HTTP server (127.0.0.1 default, Origin & Bearer auth guardrails).
+    Serve {
+        /// Enable MCP Streamable HTTP transport at /mcp
+        #[arg(long, default_value_t = true)]
+        http: bool,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 7879)]
+        port: u16,
+        /// Additional trusted Host/Origin hostnames (e.g. mybox.tailnet.ts.net)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+        /// Optional Bearer token (also reads CODEATLAS_TOKEN; required for non-loopback binds)
+        #[arg(long)]
+        auth_token: Option<String>,
+        /// Explicitly allow non-loopback binding without Bearer auth (not recommended)
+        #[arg(long)]
+        insecure_no_auth: bool,
         #[arg(long)]
         root: Option<PathBuf>,
     },
@@ -362,6 +384,32 @@ async fn main() -> Result<()> {
         }
         Commands::Mcp { root } => {
             mcp::serve_stdio(root).await?;
+        }
+        Commands::Serve {
+            http,
+            host,
+            port,
+            allow_hosts,
+            auth_token,
+            insecure_no_auth,
+            root,
+        } => {
+            if !http {
+                mcp::serve_stdio(root).await?;
+            } else {
+                let effective_token = auth_token
+                    .or_else(|| std::env::var("CODEATLAS_TOKEN").ok())
+                    .filter(|s| !s.trim().is_empty());
+                http_mcp::serve_http_mcp(http_mcp::HttpMcpOptions {
+                    host,
+                    port,
+                    allow_hosts,
+                    auth_token: effective_token,
+                    insecure_no_auth,
+                    default_root: root,
+                })
+                .await?;
+            }
         }
         Commands::Hook => {
             let mut buf = String::new();

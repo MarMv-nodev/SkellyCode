@@ -29,7 +29,7 @@ petgraph = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 rayon = "1.10"
 regex = "1.11"
-rmcp = { version = "3.12", features = ["server", "macros", "schemars", "transport-io"] }
+rmcp = { version = "3.12", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
