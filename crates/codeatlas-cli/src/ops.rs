@@ -1,14 +1,24 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use axum::{
+    Router,
+    http::{HeaderValue, header},
+    response::IntoResponse,
+    routing::get,
+};
 use codeatlas_core::{
     AtlasStore, EdgeKind, NodeKind, PersistenceMode, ProjectIdentity, ProjectPaths,
     TraverseDirection, detect_active_mode, format_overview_compact, format_search_compact,
-    format_traverse_compact, is_code_workspace, load_merged_annotations, resolve_project_identity,
-    resolve_project_paths, switch_persistence_mode, write_annotation,
+    format_traverse_compact, is_code_workspace, load_effective_config, load_merged_annotations,
+    notes::atomic_write, resolve_project_identity, resolve_project_paths, switch_persistence_mode,
+    write_annotation,
 };
 use codeatlas_graph::{find_bridge, format_bridge_compact, run_transient_analytics};
 use codeatlas_parse::{IndexStats, index_repository};
+use codeatlas_view::{build_viewer_payload, render_html, render_mermaid};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn resolve_root(root: Option<&Path>) -> Result<PathBuf> {
     match root {
@@ -28,6 +38,14 @@ pub fn open_and_refresh(
     if stats.updated_files > 0 || stats.removed_files > 0 {
         run_transient_analytics(&mut store)
             .context("failed to refresh transient graph analytics")?;
+        let cfg = load_effective_config(&paths);
+        if cfg.visual.auto_update {
+            let mode = detect_active_mode(&paths);
+            let payload = build_viewer_payload(&store, &identity, mode.as_str(), 600)?;
+            let html = render_html(&payload)?;
+            let default_html_path = paths.worktree_cache_dir.join("view.html");
+            atomic_write(&default_html_path, html.as_bytes())?;
+        }
     }
     Ok((identity, paths, store, stats))
 }
@@ -180,6 +198,119 @@ pub fn run_mode(root: Option<&Path>, target_mode: PersistenceMode) -> Result<Str
     switch_persistence_mode(&identity, &paths, target_mode)
 }
 
+/// Generates an on-demand visual output (`html`, `mermaid`, or `compact`).
+/// By default HTML writes to `<worktree_cache_dir>/view.html` (zero repo clutter)
+/// unless `--out <path>` is explicitly passed.
+pub fn run_view(
+    root: Option<&Path>,
+    format: &str,
+    out_path: Option<&Path>,
+    max_files: usize,
+    max_nodes: usize,
+) -> Result<String> {
+    let (identity, paths, store, _stats) = open_and_refresh(root)?;
+    let mode = detect_active_mode(&paths);
+
+    match format.to_ascii_lowercase().as_str() {
+        "compact" | "text" | "ascii" => {
+            let report = store.overview(&identity, mode.as_str(), max_nodes, false)?;
+            let text = format_overview_compact(&report, 1500);
+            if let Some(p) = out_path {
+                atomic_write(p, text.as_bytes())?;
+                return Ok(format!("VIEW [compact] written to {}", p.display()));
+            }
+            Ok(text)
+        }
+        "mermaid" => {
+            let payload = build_viewer_payload(&store, &identity, mode.as_str(), max_files)?;
+            let diagram = render_mermaid(&payload, max_nodes);
+            if let Some(p) = out_path {
+                atomic_write(p, diagram.as_bytes())?;
+                return Ok(format!(
+                    "VIEW [mermaid] written to {} ({} bytes)",
+                    p.display(),
+                    diagram.len()
+                ));
+            }
+            Ok(diagram)
+        }
+        "html" => {
+            let payload = build_viewer_payload(&store, &identity, mode.as_str(), max_files)?;
+            let html = render_html(&payload)?;
+            let dest = out_path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| paths.worktree_cache_dir.join("view.html"));
+            atomic_write(&dest, html.as_bytes())?;
+            Ok(format!(
+                "VIEW [html] generated offline viewer ({} KB, {} nodes, {} edges)\nfile: {}\nopen: file://{}",
+                html.len() / 1024,
+                payload.nodes.len(),
+                payload.edges.len(),
+                dest.display(),
+                dest.display()
+            ))
+        }
+        other => bail!("unsupported view format '{other}'; expected: html, mermaid, compact"),
+    }
+}
+
+/// Serves the self-contained mobile-touch viewer strictly on `127.0.0.1:<port>`
+/// (safe for local browser, IDE/Codespaces port-forwarding, or `tailscale serve --bg <port>`).
+pub async fn serve_view_http(root: Option<&Path>, port: u16, max_files: usize) -> Result<()> {
+    let (identity, paths, store, _stats) = open_and_refresh(root)?;
+    let mode = detect_active_mode(&paths);
+    let payload = build_viewer_payload(&store, &identity, mode.as_str(), max_files)?;
+    let html = Arc::new(render_html(&payload)?);
+
+    let html_clone = Arc::clone(&html);
+    let app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let body = (*html_clone).clone();
+                async move {
+                    (
+                        [
+                            (
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("text/html; charset=utf-8"),
+                            ),
+                            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                        ],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route("/health", get(|| async { "ok" }));
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind viewer server on http://{addr}"))?;
+    let actual_addr = listener.local_addr()?;
+
+    eprintln!(
+        "CodeAtlas viewer serving {} ({} nodes, {} edges) at http://{actual_addr}/",
+        payload.root_name,
+        payload.nodes.len(),
+        payload.edges.len()
+    );
+    eprintln!(
+        "For phone access over Tailscale: tailscale serve --bg {}",
+        actual_addr.port()
+    );
+    eprintln!("Press Ctrl+C to stop.");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AntigravityHookInput {
@@ -214,4 +345,49 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
     // Best-effort silent incremental refresh; never fail the agent loop.
     let _ = open_and_refresh(Some(&dir));
     Ok("{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn visual_auto_update_is_off_by_default_and_works_when_enabled() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("proj");
+        let cache = tmp.path().join("cache");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+
+        unsafe {
+            std::env::set_var("CODEATLAS_CACHE_DIR", &cache);
+            std::env::set_var("CODEATLAS_DATA_DIR", &data);
+        }
+
+        // Default: auto_update = false -> NO view.html generated
+        let (_id, paths, _store, _stats) = open_and_refresh(Some(&repo)).unwrap();
+        assert!(!paths.worktree_cache_dir.join("view.html").exists());
+
+        // Opt in: visual.auto_update = true -> editing file regenerates view.html automatically
+        fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\n[visual]\nauto_update = true\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn hello_v2() {}\n").unwrap();
+        let (_id2, paths2, _store2, _stats2) = open_and_refresh(Some(&repo)).unwrap();
+        assert!(paths2.worktree_cache_dir.join("view.html").exists());
+
+        unsafe {
+            std::env::remove_var("CODEATLAS_CACHE_DIR");
+            std::env::remove_var("CODEATLAS_DATA_DIR");
+        }
+    }
 }

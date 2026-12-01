@@ -97,6 +97,29 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Generate an on-demand visual map (HTML viewer, vertical Mermaid, compact tree, or local --serve).
+    View {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Output format: html, mermaid, compact
+        #[arg(long, default_value = "html")]
+        format: String,
+        /// Optional output file path (defaults to local cache view.html for html)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Serve the interactive mobile-touch HTML viewer on 127.0.0.1:<port>
+        #[arg(long)]
+        serve: bool,
+        /// Localhost port for --serve (0 picks a free port, default 7878)
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Maximum files included in HTML graph payload
+        #[arg(long, default_value_t = 600)]
+        max_files: usize,
+        /// Maximum subsystem nodes for Mermaid/compact output (capped at 25 for Mermaid)
+        #[arg(long, default_value_t = 20)]
+        max_nodes: usize,
+    },
     /// Save a hash-anchored semantic domain annotation (auto-redacts secrets and <private>).
     Annotate {
         target_id: String,
@@ -244,6 +267,24 @@ async fn main() -> Result<()> {
                     json
                 )?
             );
+        }
+        Commands::View {
+            root,
+            format,
+            out,
+            serve,
+            port,
+            max_files,
+            max_nodes,
+        } => {
+            if serve {
+                ops::serve_view_http(root.as_deref(), port, max_files).await?;
+            } else {
+                println!(
+                    "{}",
+                    ops::run_view(root.as_deref(), &format, out.as_deref(), max_files, max_nodes)?
+                );
+            }
         }
         Commands::Annotate {
             target_id,

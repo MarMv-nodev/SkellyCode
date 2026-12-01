@@ -1,0 +1,17 @@
+{
+  "name": "codeatlas-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-contained offline Cytoscape.js viewer bundle for CodeAtlas",
+  "scripts": {
+    "build": "esbuild src/app.js --bundle --minify --target=es2020 --outfile=../crates/codeatlas-view/assets/viewer.bundle.js --metafile=dist/meta-js.json && esbuild src/style.css --bundle --minify --outfile=../crates/codeatlas-view/assets/viewer.bundle.css"
+  },
+  "dependencies": {
+    "cytoscape": "^3.30.4",
+    "cytoscape-dagre": "^2.5.0",
+    "dagre": "^0.8.5"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

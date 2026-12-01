@@ -1037,6 +1037,36 @@ impl AtlasStore {
         Ok(map)
     }
 
+    /// Loads all indexed semantic annotations keyed by target_id.
+    pub fn load_indexed_annotations(&self) -> Result<HashMap<String, SemanticAnnotation>> {
+        let mut map = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT target_id, source_layer, summary, tags, invariants, content_hash, lamport, machine_id, updated_at, stale
+             FROM annotations_index",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tags_raw: String = r.get(3)?;
+            let inv_raw: String = r.get(4)?;
+            Ok(SemanticAnnotation {
+                target_id: r.get(0)?,
+                source_layer: r.get(1)?,
+                summary: r.get(2)?,
+                tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
+                invariants: serde_json::from_str(&inv_raw).unwrap_or_default(),
+                content_hash: r.get(5)?,
+                lamport: r.get::<_, i64>(6)? as u64,
+                machine_id: r.get(7)?,
+                updated_at: r.get(8)?,
+                stale: r.get::<_, i64>(9)? != 0,
+            })
+        })?;
+        for r in rows {
+            let ann = r?;
+            map.insert(ann.target_id.clone(), ann);
+        }
+        Ok(map)
+    }
+
     /// Returns top architectural hubs ranked by PageRank score.
     pub fn top_hubs(&self, limit: usize) -> Result<Vec<(String, String, String, f64)>> {
         let mut stmt = self.conn.prepare(

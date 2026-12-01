@@ -12,11 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 codeatlas-core = { path = "../codeatlas-core" }
 codeatlas-graph = { path = "../codeatlas-graph" }
 codeatlas-parse = { path = "../codeatlas-parse" }
+codeatlas-view = { path = "../codeatlas-view" }
 directories.workspace = true
 rmcp.workspace = true
 schemars.workspace = true

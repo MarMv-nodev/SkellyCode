@@ -171,6 +171,10 @@ pub fn index_repository(
 
                     let source = String::from_utf8_lossy(&bytes);
                     let line_count = source.lines().count() as u32;
+                    // Skip generated/minified single-line bundles (e.g. webpack/esbuild outputs)
+                    if bytes.len() > 8_192 && (bytes.len() / (line_count.max(1) as usize)) > 400 {
+                        return None;
+                    }
                     let lang_name = df.category.language_name().to_string();
                     let subsystem = subsystem_of(&df.rel_path);
                     let file_id = format!("file:{}", df.rel_path);
@@ -324,7 +328,7 @@ pub fn index_repository(
     let merged_annotations = load_merged_annotations(paths);
     store.sync_annotations(&merged_annotations)?;
 
-    let total_files = discovered.len();
+    let total_files = store.file_count()?;
     Ok(IndexStats {
         total_files,
         updated_files: total_updated,
@@ -387,5 +391,13 @@ mod tests {
         assert!(!store.search("VehiclePhysics", None, None, 5).unwrap().is_empty());
         assert!(!store.search("VehicleNearFoliage", None, None, 5).unwrap().is_empty());
         assert!(!store.search("FoliageBendVector", None, None, 5).unwrap().is_empty());
+
+        // Minified bundles must be skipped so vendor code never pollutes the graph
+        fs::write(root.join("src/vendor.bundle.js"), "function noise(){}").unwrap();
+        let minified_line = format!("function minNoise(){{}} {}", "a=1;".repeat(3000));
+        fs::write(root.join("src/packed.js"), minified_line).unwrap();
+        let s3 = index_repository(&id, &paths, &mut store).unwrap();
+        assert_eq!(s3.total_files, 5);
+        assert!(store.search("minNoise", None, None, 5).unwrap().is_empty());
     }
 }

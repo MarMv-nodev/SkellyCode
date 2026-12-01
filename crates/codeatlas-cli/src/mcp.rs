@@ -78,6 +78,20 @@ pub struct BridgeArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ViewArgs {
+    /// Output format: "html" (self-contained offline viewer), "mermaid" (vertical flowchart TD), or "compact".
+    pub format: Option<String>,
+    /// Optional explicit output file path (defaults to local cache view.html for html, inline for mermaid/compact).
+    pub output_path: Option<String>,
+    /// Optional project directory path.
+    pub project_root: Option<String>,
+    /// Max files included in HTML payload (default: 600).
+    pub max_files: Option<usize>,
+    /// Max subsystem nodes in Mermaid output (capped at 25, default: 20).
+    pub max_nodes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AnnotateArgs {
     /// Target node ID, directory ("dir:crates/foo"), or file path.
     pub target_id: String,
@@ -191,6 +205,28 @@ impl CodeAtlasMcp {
             args.max_paths.unwrap_or(5),
             args.token_budget.unwrap_or(1500),
             false,
+        )
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    /// Generate an on-demand visual map (offline Cytoscape HTML viewer or vertical Mermaid flowchart).
+    #[tool(
+        name = "map_view",
+        description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch Cytoscape HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree."
+    )]
+    pub async fn map_view(
+        &self,
+        Parameters(args): Parameters<ViewArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(args.project_root.as_deref());
+        let out_path = args.output_path.map(PathBuf::from);
+        let text = ops::run_view(
+            root.as_deref(),
+            args.format.as_deref().unwrap_or("html"),
+            out_path.as_deref(),
+            args.max_files.unwrap_or(600),
+            args.max_nodes.unwrap_or(20),
         )
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))

@@ -95,7 +95,11 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
     if matches!(
         fname_l.as_str(),
         "cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "poetry.lock"
-    ) {
+    ) || fname_l.ends_with(".min.js")
+        || fname_l.ends_with(".min.mjs")
+        || fname_l.ends_with(".bundle.js")
+        || fname_l.ends_with(".min.css")
+    {
         return None;
     }
 

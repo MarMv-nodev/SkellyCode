@@ -24,6 +24,12 @@ Use CodeAtlas to understand project architecture with minimal context tokens ins
    - When you uncover the real architectural purpose of a directory, file, or key symbol, save a concise 1–3 sentence summary + domain tags (including bilingual aliases if helpful).
    - Never include secrets or credentials; CodeAtlas also strips `<private>...</private>` blocks and obvious tokens automatically.
    - If a previously saved annotation shows `[STALE]`, re-verify the code and refresh it with `map_annotate`.
+6. **On-demand visualization ONLY when requested (`map_view` / `codeatlas view`):**
+   - Off by default (zero visual clutter). When the user asks to *visualize* the map:
+     - Desktop/local: `map_view(format="html")` generates a self-contained offline Cytoscape viewer.
+     - GitHub/chat summary: `map_view(format="mermaid")` emits a bounded vertical `flowchart TD` (≤ 25 nodes).
+     - Mobile/remote phone preview: run `codeatlas view --serve` (binds `127.0.0.1:7878`, pair with `tailscale serve --bg 7878` or IDE port-forwarding).
+   - Projects may opt into automatic HTML refreshes by setting `visual.auto_update = true` in `config.toml`.
 
 ## Project Modes
 
