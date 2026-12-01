@@ -1,0 +1,36 @@
+[package]
+name = "codeatlas-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["lang-rust", "lang-python", "lang-js", "lang-ts", "lang-bash"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-python = ["dep:tree-sitter-python"]
+lang-js = ["dep:tree-sitter-javascript"]
+lang-ts = ["dep:tree-sitter-typescript"]
+lang-bash = ["dep:tree-sitter-bash"]
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+codeatlas-core = { path = "../codeatlas-core" }
+ignore.workspace = true
+pulldown-cmark.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
