@@ -62,6 +62,22 @@ pub struct TraverseArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BridgeArgs {
+    /// Concept/symbol/module queries for Anchor A (e.g. ["vehicle velocity", "player speed"]).
+    pub from_queries: Vec<String>,
+    /// Concept/symbol/module queries for Anchor B (e.g. ["grass movement", "foliage bend"]).
+    pub to_queries: Vec<String>,
+    /// Optional project directory path.
+    pub project_root: Option<String>,
+    /// Maximum hop depth 1..=8 (default: 5).
+    pub max_hops: Option<usize>,
+    /// Maximum paths to return (default: 5).
+    pub max_paths: Option<usize>,
+    /// Maximum approximate token budget (default: 1500).
+    pub token_budget: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AnnotateArgs {
     /// Target node ID, directory ("dir:crates/foo"), or file path.
     pub target_id: String,
@@ -150,6 +166,29 @@ impl CodeAtlasMcp {
             args.edge_kinds.as_deref(),
             args.max_hops.unwrap_or(2),
             args.limit.unwrap_or(30),
+            args.token_budget.unwrap_or(1500),
+            false,
+        )
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    /// Find cross-subsystem architectural bridges or nearest shared substrates between two concept anchors.
+    #[tool(
+        name = "map_bridge",
+        description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet."
+    )]
+    pub async fn map_bridge(
+        &self,
+        Parameters(args): Parameters<BridgeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(args.project_root.as_deref());
+        let text = ops::run_bridge(
+            root.as_deref(),
+            &args.from_queries,
+            &args.to_queries,
+            args.max_hops.unwrap_or(5),
+            args.max_paths.unwrap_or(5),
             args.token_budget.unwrap_or(1500),
             false,
         )

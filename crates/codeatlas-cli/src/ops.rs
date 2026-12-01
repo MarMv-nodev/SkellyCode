@@ -5,6 +5,7 @@ use codeatlas_core::{
     format_traverse_compact, is_code_workspace, load_merged_annotations, resolve_project_identity,
     resolve_project_paths, switch_persistence_mode, write_annotation,
 };
+use codeatlas_graph::{find_bridge, format_bridge_compact, run_transient_analytics};
 use codeatlas_parse::{IndexStats, index_repository};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,9 @@ pub fn open_and_refresh(
     let paths = resolve_project_paths(&identity)?;
     let mut store = AtlasStore::open(&paths.db_path)?;
     let stats = index_repository(&identity, &paths, &mut store)?;
+    if stats.updated_files > 0 || stats.removed_files > 0 {
+        let _ = run_transient_analytics(&mut store);
+    }
     Ok((identity, paths, store, stats))
 }
 
@@ -112,6 +116,24 @@ pub fn run_traverse(
         Ok(serde_json::to_string_pretty(&report)?)
     } else {
         Ok(format_traverse_compact(&report, token_budget))
+    }
+}
+
+pub fn run_bridge(
+    root: Option<&Path>,
+    from_queries: &[String],
+    to_queries: &[String],
+    max_hops: usize,
+    max_paths: usize,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
+    let (_identity, _paths, store, _stats) = open_and_refresh(root)?;
+    let report = find_bridge(&store, from_queries, to_queries, max_hops, max_paths)?;
+    if json {
+        Ok(serde_json::to_string_pretty(&report)?)
+    } else {
+        Ok(format_bridge_compact(&report, token_budget))
     }
 }
 

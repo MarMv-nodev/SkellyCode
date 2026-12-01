@@ -8,6 +8,13 @@ pub enum CodeLang {
     TypeScript,
     Tsx,
     Bash,
+    C,
+    Cpp,
+    CSharp,
+    Go,
+    Java,
+    Ruby,
+    Php,
 }
 
 impl CodeLang {
@@ -19,6 +26,13 @@ impl CodeLang {
             Self::TypeScript => "typescript",
             Self::Tsx => "tsx",
             Self::Bash => "bash",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
+            Self::Go => "go",
+            Self::Java => "java",
+            Self::Ruby => "ruby",
+            Self::Php => "php",
         }
     }
 }
@@ -32,6 +46,7 @@ pub enum ConfigLang {
     Yaml,
     Markdown,
     Dockerfile,
+    Shader,
 }
 
 impl ConfigLang {
@@ -44,6 +59,7 @@ impl ConfigLang {
             Self::Yaml => "yaml",
             Self::Markdown => "markdown",
             Self::Dockerfile => "dockerfile",
+            Self::Shader => "shader",
         }
     }
 }
@@ -76,7 +92,6 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
     if fname_l == "dockerfile" || fname_l.starts_with("dockerfile.") {
         return Some(FileCategory::Config(ConfigLang::Dockerfile));
     }
-    // Skip lockfiles (huge, low architectural value)
     if matches!(
         fname_l.as_str(),
         "cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "poetry.lock"
@@ -96,6 +111,18 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
         "ts" | "mts" | "cts" => Some(FileCategory::Code(CodeLang::TypeScript)),
         "tsx" => Some(FileCategory::Code(CodeLang::Tsx)),
         "sh" | "bash" | "zsh" => Some(FileCategory::Code(CodeLang::Bash)),
+        "c" | "h" => Some(FileCategory::Code(CodeLang::C)),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => {
+            Some(FileCategory::Code(CodeLang::Cpp))
+        }
+        "cs" => Some(FileCategory::Code(CodeLang::CSharp)),
+        "go" => Some(FileCategory::Code(CodeLang::Go)),
+        "java" => Some(FileCategory::Code(CodeLang::Java)),
+        "rb" => Some(FileCategory::Code(CodeLang::Ruby)),
+        "php" => Some(FileCategory::Code(CodeLang::Php)),
+        "hlsl" | "glsl" | "wgsl" | "vert" | "frag" | "comp" | "fx" => {
+            Some(FileCategory::Config(ConfigLang::Shader))
+        }
         "toml" => Some(FileCategory::Config(ConfigLang::Toml)),
         "json" => Some(FileCategory::Config(ConfigLang::Json)),
         "yml" | "yaml" => Some(FileCategory::Config(ConfigLang::Yaml)),

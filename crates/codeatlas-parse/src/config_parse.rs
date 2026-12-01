@@ -28,6 +28,7 @@ pub fn parse_config_file(
         ConfigLang::Yaml => parse_generic_yaml(rel_path, &file_id, source, file_hash, subsystem, &mut out),
         ConfigLang::Markdown => parse_markdown(rel_path, &file_id, source, file_hash, subsystem, &mut out),
         ConfigLang::Dockerfile => parse_dockerfile(rel_path, &file_id, source, file_hash, subsystem, &mut out),
+        ConfigLang::Shader => parse_shader(rel_path, &file_id, source, file_hash, subsystem, &mut out),
     }
     out
 }
@@ -371,6 +372,117 @@ fn parse_dockerfile(
                 EdgeKind::Configures,
             );
         }
+    }
+}
+
+/// Deterministic lightweight parser for HLSL/GLSL/WGSL shaders:
+/// extracts `uniform` / `cbuffer` bindings as shared `chan:shader:<name>` DataChannels
+/// (linking CPU code like `SetUniform("FoliageBend")` directly to GPU shaders!)
+/// plus shader struct/entry functions.
+fn parse_shader(
+    rel_path: &str,
+    file_id: &str,
+    source: &str,
+    file_hash: &str,
+    subsystem: &str,
+    out: &mut ParsedConfig,
+) {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    struct ShaderRe {
+        uniform: Regex,
+        cbuffer: Regex,
+        func: Regex,
+    }
+    static RE: OnceLock<ShaderRe> = OnceLock::new();
+    let re = RE.get_or_init(|| ShaderRe {
+        uniform: Regex::new(r"(?m)^\s*uniform\s+[A-Za-z0-9_<>]+\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid regex"),
+        cbuffer: Regex::new(r"(?m)^\s*(?:cbuffer|struct)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid regex"),
+        func: Regex::new(
+            r"(?m)^\s*(?:void|float[234]?|vec[234]|half[234]?|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        )
+        .expect("valid regex"),
+    });
+
+    for cap in re.uniform.captures_iter(source) {
+        let name = &cap[1];
+        let chan_id = format!("chan:shader:{name}");
+        out.nodes.push(NodeRecord {
+            id: chan_id.clone(),
+            kind: NodeKind::DataChannel,
+            name: format!("shader:{name}"),
+            path: format!("channel/shader/{name}"),
+            language: "channel".to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("shader uniform {name}"),
+            doc: String::new(),
+            content_hash: String::new(),
+            rank_score: 0.8,
+            subsystem: "channel/shader".to_string(),
+        });
+        out.edges.push(EdgeRecord {
+            src_id: chan_id,
+            dst_id: file_id.to_string(),
+            kind: EdgeKind::Configures,
+            confidence: Confidence::ResolvedAst,
+            metadata: format!("uniform {name}"),
+        });
+    }
+
+    for cap in re.cbuffer.captures_iter(source) {
+        let name = &cap[1];
+        let chan_id = format!("chan:shader:{name}");
+        out.nodes.push(NodeRecord {
+            id: chan_id.clone(),
+            kind: NodeKind::DataChannel,
+            name: format!("shader:{name}"),
+            path: format!("channel/shader/{name}"),
+            language: "channel".to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("shader buffer/struct {name}"),
+            doc: String::new(),
+            content_hash: String::new(),
+            rank_score: 0.75,
+            subsystem: "channel/shader".to_string(),
+        });
+        out.edges.push(EdgeRecord {
+            src_id: chan_id,
+            dst_id: file_id.to_string(),
+            kind: EdgeKind::Configures,
+            confidence: Confidence::ResolvedAst,
+            metadata: format!("cbuffer {name}"),
+        });
+    }
+
+    for cap in re.func.captures_iter(source) {
+        let name = &cap[1];
+        let fn_id = format!("sym:{rel_path}#{name}");
+        out.nodes.push(NodeRecord {
+            id: fn_id.clone(),
+            kind: NodeKind::Callable,
+            name: name.to_string(),
+            path: rel_path.to_string(),
+            language: "shader".to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: cap[0].trim().to_string(),
+            doc: String::new(),
+            content_hash: file_hash.to_string(),
+            rank_score: 0.7,
+            subsystem: subsystem.to_string(),
+        });
+        out.edges.push(EdgeRecord {
+            src_id: file_id.to_string(),
+            dst_id: fn_id,
+            kind: EdgeKind::Contains,
+            confidence: Confidence::ResolvedAst,
+            metadata: String::new(),
+        });
     }
 }
 

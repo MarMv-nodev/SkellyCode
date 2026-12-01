@@ -15,6 +15,7 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 codeatlas-core = { path = "../codeatlas-core" }
+codeatlas-graph = { path = "../codeatlas-graph" }
 codeatlas-parse = { path = "../codeatlas-parse" }
 directories.workspace = true
 rmcp.workspace = true

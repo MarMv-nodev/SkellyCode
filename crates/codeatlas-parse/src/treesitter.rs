@@ -24,6 +24,20 @@ fn ts_language(lang: CodeLang) -> Option<Language> {
         CodeLang::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
         #[cfg(feature = "lang-bash")]
         CodeLang::Bash => Some(tree_sitter_bash::LANGUAGE.into()),
+        #[cfg(feature = "lang-c")]
+        CodeLang::C => Some(tree_sitter_c::LANGUAGE.into()),
+        #[cfg(feature = "lang-cpp")]
+        CodeLang::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+        #[cfg(feature = "lang-csharp")]
+        CodeLang::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
+        #[cfg(feature = "lang-go")]
+        CodeLang::Go => Some(tree_sitter_go::LANGUAGE.into()),
+        #[cfg(feature = "lang-java")]
+        CodeLang::Java => Some(tree_sitter_java::LANGUAGE.into()),
+        #[cfg(feature = "lang-ruby")]
+        CodeLang::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
+        #[cfg(feature = "lang-php")]
+        CodeLang::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
         #[allow(unreachable_patterns)]
         _ => None,
     }
@@ -61,7 +75,6 @@ pub fn parse_code_file(
         lang,
         rel_path,
         file_id: &file_id,
-        source,
         bytes,
         file_hash,
         subsystem,
@@ -77,7 +90,6 @@ struct WalkCtx<'a> {
     lang: CodeLang,
     rel_path: &'a str,
     file_id: &'a str,
-    source: &'a str,
     bytes: &'a [u8],
     file_hash: &'a str,
     subsystem: &'a str,
@@ -131,11 +143,23 @@ fn child_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
             return Some(s.to_string());
         }
     }
+    // C/C++ function_definition stores name inside `declarator`
+    if let Some(decl) = node.child_by_field_name("declarator") {
+        if let Some(inner) = extract_declarator_name(decl, bytes) {
+            return Some(inner);
+        }
+    }
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
         if matches!(
             ch.kind(),
-            "identifier" | "type_identifier" | "property_identifier" | "word"
+            "identifier"
+                | "type_identifier"
+                | "property_identifier"
+                | "field_identifier"
+                | "constant"
+                | "name"
+                | "word"
         ) {
             let s = node_text(ch, bytes).trim();
             if !s.is_empty() {
@@ -146,23 +170,122 @@ fn child_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn extract_calls_in_subtree(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx<'_>) {
+fn extract_declarator_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    let k = node.kind();
+    if matches!(
+        k,
+        "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name"
+    ) {
+        let s = node_text(node, bytes).trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(d) = node.child_by_field_name("declarator") {
+        if let Some(found) = extract_declarator_name(d, bytes) {
+            return Some(found);
+        }
+    }
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if let Some(found) = extract_declarator_name(ch, bytes) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn first_string_literal(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    let mut stack = vec![node];
+    while let Some(curr) = stack.pop() {
+        let k = curr.kind();
+        if k.contains("string") && !k.contains("content") {
+            let raw = node_text(curr, bytes).trim();
+            let stripped = raw
+                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .trim();
+            if stripped.len() >= 2 && stripped.len() <= 80 && !stripped.contains('\n') {
+                return Some(stripped.to_string());
+            }
+        }
+        let mut cursor = curr.walk();
+        let children: Vec<Node<'_>> = curr.children(&mut cursor).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+    None
+}
+
+fn emit_data_channel(
+    ctx: &mut WalkCtx<'_>,
+    caller_id: &str,
+    channel_prefix: &str,
+    topic: &str,
+    edge_kind: EdgeKind,
+) {
+    let clean_topic: String = topic
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+        .collect();
+    if clean_topic.len() < 2 {
+        return;
+    }
+    let chan_id = format!("chan:{channel_prefix}:{clean_topic}");
+    // Create a shared canonical DataChannel node so publishers and subscribers across
+    // completely different files/languages link through the EXACT same node ID!
+    if ctx.seen_ids.insert(chan_id.clone()) {
+        ctx.result.nodes.push(NodeRecord {
+            id: chan_id.clone(),
+            kind: NodeKind::DataChannel,
+            name: format!("{channel_prefix}:{clean_topic}"),
+            path: format!("channel/{channel_prefix}/{clean_topic}"),
+            language: "channel".to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("{channel_prefix} channel \"{clean_topic}\""),
+            doc: String::new(),
+            content_hash: String::new(),
+            rank_score: 0.75,
+            subsystem: format!("channel/{channel_prefix}"),
+        });
+    }
+    ctx.result.edges.push(EdgeRecord {
+        src_id: caller_id.to_string(),
+        dst_id: chan_id,
+        kind: edge_kind,
+        confidence: Confidence::HeuristicName,
+        metadata: clean_topic,
+    });
+}
+
+fn extract_calls_and_channels(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx<'_>) {
     let mut stack = vec![node];
     let mut local_seen: HashSet<String> = HashSet::new();
     while let Some(curr) = stack.pop() {
         let k = curr.kind();
-        if matches!(k, "call_expression" | "call" | "command") {
+        if matches!(
+            k,
+            "call_expression"
+                | "call"
+                | "command"
+                | "invocation_expression"
+                | "method_invocation"
+                | "function_call_expression"
+                | "member_call_expression"
+        ) {
             let callee = curr
                 .child_by_field_name("function")
                 .or_else(|| curr.child_by_field_name("name"))
+                .or_else(|| curr.child_by_field_name("method"))
                 .map(|n| node_text(n, ctx.bytes))
                 .unwrap_or("");
-            // Take the terminal identifier (e.g. `foo::bar` -> `bar`, `self.run` -> `run`)
             let terminal = callee
-                .rsplit([':', '.', ' '])
+                .rsplit([':', '.', ' ', '>'])
                 .next()
                 .unwrap_or("")
                 .trim();
+
             if terminal.len() >= 2
                 && terminal
                     .chars()
@@ -172,6 +295,51 @@ fn extract_calls_in_subtree(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx<'
                 ctx.result
                     .raw_calls
                     .push((caller_id.to_string(), terminal.to_string()));
+            }
+
+            // Cross-subsystem DataChannel extraction (event buses, env keys, shader uniforms)
+            let term_l = terminal.to_ascii_lowercase();
+            let args_node = curr.child_by_field_name("arguments").unwrap_or(curr);
+            if matches!(
+                term_l.as_str(),
+                "emit" | "publish" | "dispatch" | "broadcast" | "trigger" | "fire" | "send_event" | "post_event"
+            ) {
+                if let Some(topic) = first_string_literal(args_node, ctx.bytes) {
+                    emit_data_channel(ctx, caller_id, "event", &topic, EdgeKind::Emits);
+                }
+            } else if matches!(
+                term_l.as_str(),
+                "subscribe"
+                    | "on"
+                    | "once"
+                    | "listen"
+                    | "addeventlistener"
+                    | "register_handler"
+                    | "on_event"
+            ) {
+                if let Some(topic) = first_string_literal(args_node, ctx.bytes) {
+                    emit_data_channel(ctx, caller_id, "event", &topic, EdgeKind::Subscribes);
+                }
+            } else if matches!(
+                term_l.as_str(),
+                "setuniform"
+                    | "getuniformlocation"
+                    | "set_uniform"
+                    | "setvector"
+                    | "setfloat"
+                    | "setmatrix"
+                    | "set_shader_param"
+                    | "bind_uniform"
+            ) {
+                if let Some(uniform) = first_string_literal(args_node, ctx.bytes) {
+                    emit_data_channel(ctx, caller_id, "shader", &uniform, EdgeKind::ReadsWrites);
+                }
+            } else if matches!(term_l.as_str(), "getenv" | "var" | "env_var")
+                && callee.to_ascii_lowercase().contains("env")
+            {
+                if let Some(key) = first_string_literal(args_node, ctx.bytes) {
+                    emit_data_channel(ctx, caller_id, "env", &key, EdgeKind::ReadsWrites);
+                }
             }
         }
         let mut cursor = curr.walk();
@@ -186,7 +354,7 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
     let start_line = node.start_position().row as u32 + 1;
     let end_line = node.end_position().row as u32 + 1;
 
-    // 1. Imports
+    // 1. Imports across all 13 languages
     let is_import = match ctx.lang {
         CodeLang::Rust => matches!(kind, "use_declaration" | "mod_item"),
         CodeLang::Python => matches!(kind, "import_statement" | "import_from_statement"),
@@ -199,6 +367,16 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
                     .trim_start()
                     .starts_with("source ")
         }
+        CodeLang::C | CodeLang::Cpp => matches!(kind, "preproc_include"),
+        CodeLang::CSharp => matches!(kind, "using_directive"),
+        CodeLang::Go => matches!(kind, "import_spec" | "import_declaration"),
+        CodeLang::Java => matches!(kind, "import_declaration"),
+        CodeLang::Ruby => {
+            kind == "call"
+                && (node_text(node, ctx.bytes).starts_with("require")
+                    || node_text(node, ctx.bytes).starts_with("load"))
+        }
+        CodeLang::Php => matches!(kind, "namespace_use_declaration"),
     };
     if is_import {
         let raw = node_text(node, ctx.bytes)
@@ -238,7 +416,7 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
         return;
     }
 
-    // 3. Types & Callables
+    // 3. Types & Callables across all 13 languages
     let classified: Option<NodeKind> = match ctx.lang {
         CodeLang::Rust => match kind {
             "struct_item" | "enum_item" | "trait_item" | "type_item" => Some(NodeKind::Type),
@@ -262,12 +440,59 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
             "function_definition" => Some(NodeKind::Callable),
             _ => None,
         },
+        CodeLang::C => match kind {
+            "struct_specifier" | "enum_specifier" | "type_definition" => Some(NodeKind::Type),
+            "function_definition" => Some(NodeKind::Callable),
+            _ => None,
+        },
+        CodeLang::Cpp => match kind {
+            "class_specifier" | "struct_specifier" | "enum_specifier" => Some(NodeKind::Type),
+            "function_definition" => Some(NodeKind::Callable),
+            _ => None,
+        },
+        CodeLang::CSharp => match kind {
+            "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration" => Some(NodeKind::Type),
+            "method_declaration" | "constructor_declaration" => Some(NodeKind::Callable),
+            _ => None,
+        },
+        CodeLang::Go => match kind {
+            "type_spec" => Some(NodeKind::Type),
+            "function_declaration" | "method_declaration" => Some(NodeKind::Callable),
+            _ => None,
+        },
+        CodeLang::Java => match kind {
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration" => Some(NodeKind::Type),
+            "method_declaration" | "constructor_declaration" => Some(NodeKind::Callable),
+            _ => None,
+        },
+        CodeLang::Ruby => match kind {
+            "class" | "module" => Some(NodeKind::Type),
+            "method" | "singleton_method" => Some(NodeKind::Callable),
+            _ => None,
+        },
+        CodeLang::Php => match kind {
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => Some(NodeKind::Type),
+            "function_definition" | "method_declaration" => Some(NodeKind::Callable),
+            _ => None,
+        },
     };
 
     if let Some(nk) = classified {
         if let Some(name) = child_name(node, ctx.bytes) {
             let scoped_name = match parent_scope {
-                Some(scope) if nk == NodeKind::Callable => format!("{scope}::{name}"),
+                Some(scope) if nk == NodeKind::Callable && !name.contains("::") => {
+                    format!("{scope}::{name}")
+                }
                 _ => name.clone(),
             };
             let mut sym_id = format!("sym:{}#{scoped_name}", ctx.rel_path);
@@ -309,7 +534,7 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
             });
 
             if nk == NodeKind::Callable {
-                extract_calls_in_subtree(node, &sym_id, ctx);
+                extract_calls_and_channels(node, &sym_id, ctx);
                 return;
             }
 
@@ -322,7 +547,6 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
         }
     }
 
-    let _ = ctx.source;
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
         walk_node(ch, parent_scope, ctx);

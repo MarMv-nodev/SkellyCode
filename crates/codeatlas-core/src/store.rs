@@ -174,7 +174,7 @@ impl AtlasStore {
         for p in &dirty_paths {
             tx.execute(
                 "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE path = ?1)
-                 OR dst_id IN (SELECT id FROM nodes WHERE path = ?1)",
+                 OR (dst_id IN (SELECT id FROM nodes WHERE path = ?1) AND kind = 'configures' AND src_id LIKE 'chan:%')",
                 params![p],
             )?;
             tx.execute("DELETE FROM search_fts WHERE path = ?1", params![p])?;
@@ -894,7 +894,8 @@ impl AtlasStore {
         }
 
         let mut directories = Vec::new();
-        let truncated = dir_files.len() > max_dirs;
+        let total_dirs = dir_files.len();
+        let truncated = total_dirs > max_dirs;
         for (dir, files) in dir_files.into_iter().take(max_dirs) {
             let sym_count = dir_symbol_counts.get(&dir).copied().unwrap_or(0);
             let dir_id = format!("dir:{dir}");
@@ -939,6 +940,7 @@ impl AtlasStore {
             edge_count: edge_count as usize,
             languages,
             directories,
+            total_dirs,
             annotated_count: annotated_count as usize,
             stale_annotations,
             truncated,
@@ -951,6 +953,130 @@ impl AtlasStore {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         Ok(mode)
     }
+
+    /// Exports a compact snapshot of nodes and edges for transient `petgraph` analytics.
+    pub fn export_graph_snapshot(&self) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
+        let mut nodes = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, kind, name, path, start_line, signature, subsystem, rank_score
+                 FROM nodes
+                 WHERE kind IN ('file', 'type', 'callable', 'data_channel', 'directory')",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(GraphNodeLite {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    name: r.get(2)?,
+                    path: r.get(3)?,
+                    start_line: r.get::<_, i64>(4)? as u32,
+                    signature: r.get(5)?,
+                    subsystem: r.get(6)?,
+                    rank_score: r.get(7)?,
+                })
+            })?;
+            for r in rows {
+                nodes.push(r?);
+            }
+        }
+
+        let mut edges = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT src_id, dst_id, kind, confidence FROM edges")?;
+            let rows = stmt.query_map([], |r| {
+                Ok(GraphEdgeLite {
+                    src_id: r.get(0)?,
+                    dst_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    confidence: r.get(3)?,
+                })
+            })?;
+            for r in rows {
+                edges.push(r?);
+            }
+        }
+        Ok((nodes, edges))
+    }
+
+    /// Persists transient graph analytics (PPR rank_score + stabilized subsystem cluster IDs)
+    /// back into SQLite inside a single `BEGIN IMMEDIATE` transaction.
+    pub fn persist_graph_analytics(&mut self, updates: &[(String, f64, String)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE nodes SET rank_score = ?1, subsystem = ?2 WHERE id = ?3",
+            )?;
+            for (id, score, subsystem) in updates {
+                stmt.execute(params![score, subsystem, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up all known `(short_symbol_name -> node_id)` pairs already persisted in SQLite
+    /// so chunked Tier 2 streaming batches can still link cross-file calls cleanly.
+    pub fn load_symbol_lookup(&self) -> Result<HashMap<String, String>> {
+        let mut map = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT name, id FROM nodes WHERE kind IN ('callable', 'type')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (name, id) = r?;
+            let short = name.rsplit("::").next().unwrap_or(&name).to_string();
+            map.entry(short).or_insert(id);
+        }
+        Ok(map)
+    }
+
+    /// Returns top architectural hubs ranked by PageRank score.
+    pub fn top_hubs(&self, limit: usize) -> Result<Vec<(String, String, String, f64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, rank_score FROM nodes
+             WHERE kind IN ('file', 'type', 'callable', 'data_channel')
+             ORDER BY rank_score DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphNodeLite {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub path: String,
+    pub start_line: u32,
+    pub signature: String,
+    pub subsystem: String,
+    pub rank_score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphEdgeLite {
+    pub src_id: String,
+    pub dst_id: String,
+    pub kind: String,
+    pub confidence: String,
 }
 
 /// Formats an OverviewReport as compact narrow-screen Unicode text (<= 72 chars wide)
@@ -1026,9 +1152,10 @@ pub fn format_overview_compact(report: &OverviewReport, token_budget: usize) -> 
         out.push_str(&block);
     }
 
-    if omitted_dirs > 0 || report.truncated {
+    let total_omitted = report.total_dirs.saturating_sub(report.directories.len()) + omitted_dirs;
+    if total_omitted > 0 || report.truncated {
         out.push_str(&format!(
-            "... (+{omitted_dirs} more dirs omitted; pass scope/search to drill down)\n"
+            "... (+{total_omitted} more dirs omitted; pass scope/search to drill down)\n"
         ));
     }
     out

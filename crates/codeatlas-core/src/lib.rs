@@ -18,4 +18,7 @@ pub use notes::{
     load_merged_annotations, switch_persistence_mode, write_annotation,
 };
 pub use redact::redact_sensitive;
-pub use store::{AtlasStore, format_overview_compact, format_search_compact, format_traverse_compact};
+pub use store::{
+    AtlasStore, GraphEdgeLite, GraphNodeLite, format_overview_compact, format_search_compact,
+    format_traverse_compact,
+};

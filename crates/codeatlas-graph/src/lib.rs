@@ -1,3 +1,8 @@
-//! Transient petgraph analytics: PPR, k-core, stabilized Leiden clustering, and bridge pathfinding.
+pub mod analytics;
+pub mod bridge;
 
-pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use analytics::{AnalyticsSummary, TransientGraph, run_transient_analytics};
+pub use bridge::{
+    BridgeHop, BridgePath, BridgeReport, SeedSummary, SharedSubstrate, find_bridge,
+    format_bridge_compact,
+};

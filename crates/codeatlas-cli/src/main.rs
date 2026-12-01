@@ -80,6 +80,23 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Find cross-subsystem paths or nearest shared architectural substrates between two concepts.
+    Bridge {
+        #[arg(long = "from", required = true)]
+        from_queries: Vec<String>,
+        #[arg(long = "to", required = true)]
+        to_queries: Vec<String>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        max_hops: usize,
+        #[arg(long, default_value_t = 5)]
+        max_paths: usize,
+        #[arg(long, default_value_t = 1500)]
+        token_budget: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Save a hash-anchored semantic domain annotation (auto-redacts secrets and <private>).
     Annotate {
         target_id: String,
@@ -201,6 +218,28 @@ async fn main() -> Result<()> {
                     edges_opt,
                     max_hops,
                     limit,
+                    token_budget,
+                    json
+                )?
+            );
+        }
+        Commands::Bridge {
+            from_queries,
+            to_queries,
+            root,
+            max_hops,
+            max_paths,
+            token_budget,
+            json,
+        } => {
+            print!(
+                "{}",
+                ops::run_bridge(
+                    root.as_deref(),
+                    &from_queries,
+                    &to_queries,
+                    max_hops,
+                    max_paths,
                     token_budget,
                     json
                 )?

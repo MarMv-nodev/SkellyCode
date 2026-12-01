@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const STREAMING_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -94,7 +95,12 @@ fn discover_files(root: &Path) -> Vec<DiscoveredFile> {
 
 fn subsystem_of(rel_path: &str) -> String {
     let parts: Vec<&str> = rel_path.split('/').collect();
-    if parts.len() >= 3 && matches!(parts[0], "crates" | "packages" | "services" | "apps" | "libs") {
+    if parts.len() >= 3
+        && matches!(
+            parts[0],
+            "crates" | "packages" | "services" | "apps" | "libs" | "engine" | "src"
+        )
+    {
         format!("{}/{}", parts[0], parts[1])
     } else if parts.len() >= 2 {
         parts[0].to_string()
@@ -103,7 +109,9 @@ fn subsystem_of(rel_path: &str) -> String {
     }
 }
 
-/// Runs fast incremental indexing on `identity.worktree_root`, updating only new/changed/removed files.
+/// Runs streaming incremental indexing on `identity.worktree_root`, updating only
+/// new/changed/removed files in bounded chunks (`STREAMING_CHUNK_SIZE`) to keep
+/// peak RAM low even on massive Tier 2 repositories.
 pub fn index_repository(
     identity: &ProjectIdentity,
     paths: &ProjectPaths,
@@ -120,6 +128,17 @@ pub fn index_repository(
         .cloned()
         .collect();
 
+    // Lightweight global lookup tables (file stems + already-indexed symbols)
+    let mut stem_to_file: HashMap<String, String> = HashMap::with_capacity(discovered.len());
+    for df in &discovered {
+        if let Some(stem) = Path::new(&df.rel_path).file_stem().and_then(|s| s.to_str()) {
+            stem_to_file
+                .entry(stem.to_string())
+                .or_insert_with(|| format!("file:{}", df.rel_path));
+        }
+    }
+    let mut symbol_lookup: HashMap<String, String> = store.load_symbol_lookup()?;
+
     // Cap rayon thread pool gently for modest laptops (max 4 workers)
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get().min(4))
@@ -128,96 +147,98 @@ pub fn index_repository(
         .num_threads(worker_count)
         .build()?;
 
-    let parsed_opt: Vec<Option<ParsedFileBundle>> = pool.install(|| {
-        discovered
-            .par_iter()
-            .map(|df| {
-                let Ok(bytes) = fs::read(&df.abs_path) else {
-                    return None;
-                };
-                // Skip binary files containing NUL bytes
-                if bytes.iter().take(4096).any(|&b| b == 0) {
-                    return None;
-                }
-                let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
-                if existing_hashes.get(&df.rel_path).map(String::as_str) == Some(hash.as_str()) {
-                    return None; // Unchanged!
-                }
+    let mut total_updated = 0usize;
+    let mut pending_removed = removed_paths.clone();
 
-                let source = String::from_utf8_lossy(&bytes);
-                let line_count = source.lines().count() as u32;
-                let lang_name = df.category.language_name().to_string();
-                let subsystem = subsystem_of(&df.rel_path);
-                let file_id = format!("file:{}", df.rel_path);
-                let file_name = Path::new(&df.rel_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&df.rel_path)
-                    .to_string();
-
-                let mut nodes = vec![NodeRecord {
-                    id: file_id.clone(),
-                    kind: NodeKind::File,
-                    name: file_name,
-                    path: df.rel_path.clone(),
-                    language: lang_name.clone(),
-                    start_line: 1,
-                    end_line: line_count.max(1),
-                    signature: String::new(),
-                    doc: String::new(),
-                    content_hash: hash.clone(),
-                    rank_score: 0.7,
-                    subsystem: subsystem.clone(),
-                }];
-                let mut edges = Vec::new();
-                let mut raw_imports = Vec::new();
-                let mut raw_calls = Vec::new();
-
-                match df.category {
-                    FileCategory::Code(cl) => {
-                        let parsed = parse_code_file(cl, &df.rel_path, &source, &hash, &subsystem);
-                        nodes.extend(parsed.nodes);
-                        edges.extend(parsed.edges);
-                        raw_imports = parsed.raw_imports;
-                        raw_calls = parsed.raw_calls;
+    // Process discovered files in bounded streaming chunks so ASTs & parsed vectors
+    // are flushed to SQLite and dropped immediately.
+    for chunk in discovered.chunks(STREAMING_CHUNK_SIZE) {
+        let parsed_opt: Vec<Option<ParsedFileBundle>> = pool.install(|| {
+            chunk
+                .par_iter()
+                .map(|df| {
+                    let Ok(bytes) = fs::read(&df.abs_path) else {
+                        return None;
+                    };
+                    if bytes.iter().take(4096).any(|&b| b == 0) {
+                        return None;
                     }
-                    FileCategory::Config(cfg) => {
-                        let parsed = parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
-                        nodes.extend(parsed.nodes);
-                        edges.extend(parsed.edges);
+                    let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
+                    if existing_hashes.get(&df.rel_path).map(String::as_str) == Some(hash.as_str())
+                    {
+                        return None;
                     }
-                }
 
-                Some(ParsedFileBundle {
-                    file: FileRecord {
+                    let source = String::from_utf8_lossy(&bytes);
+                    let line_count = source.lines().count() as u32;
+                    let lang_name = df.category.language_name().to_string();
+                    let subsystem = subsystem_of(&df.rel_path);
+                    let file_id = format!("file:{}", df.rel_path);
+                    let file_name = Path::new(&df.rel_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&df.rel_path)
+                        .to_string();
+
+                    let mut nodes = vec![NodeRecord {
+                        id: file_id.clone(),
+                        kind: NodeKind::File,
+                        name: file_name,
                         path: df.rel_path.clone(),
-                        language: lang_name,
-                        content_hash: hash,
-                        size_bytes: df.size_bytes,
-                        line_count,
-                        mtime_secs: df.mtime_secs,
-                    },
-                    nodes,
-                    edges,
-                    raw_imports,
-                    raw_calls,
+                        language: lang_name.clone(),
+                        start_line: 1,
+                        end_line: line_count.max(1),
+                        signature: String::new(),
+                        doc: String::new(),
+                        content_hash: hash.clone(),
+                        rank_score: 0.7,
+                        subsystem: subsystem.clone(),
+                    }];
+                    let mut edges = Vec::new();
+                    let mut raw_imports = Vec::new();
+                    let mut raw_calls = Vec::new();
+
+                    match df.category {
+                        FileCategory::Code(cl) => {
+                            let parsed =
+                                parse_code_file(cl, &df.rel_path, &source, &hash, &subsystem);
+                            nodes.extend(parsed.nodes);
+                            edges.extend(parsed.edges);
+                            raw_imports = parsed.raw_imports;
+                            raw_calls = parsed.raw_calls;
+                        }
+                        FileCategory::Config(cfg) => {
+                            let parsed =
+                                parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
+                            nodes.extend(parsed.nodes);
+                            edges.extend(parsed.edges);
+                        }
+                    }
+
+                    Some(ParsedFileBundle {
+                        file: FileRecord {
+                            path: df.rel_path.clone(),
+                            language: lang_name,
+                            content_hash: hash,
+                            size_bytes: df.size_bytes,
+                            line_count,
+                            mtime_secs: df.mtime_secs,
+                        },
+                        nodes,
+                        edges,
+                        raw_imports,
+                        raw_calls,
+                    })
                 })
-            })
-            .collect()
-    });
+                .collect()
+        });
 
-    let changed_bundles: Vec<ParsedFileBundle> = parsed_opt.into_iter().flatten().collect();
-    let updated_files = changed_bundles.len();
-    let total_files = discovered.len();
-    let skipped_unchanged = total_files.saturating_sub(updated_files);
+        let changed_bundles: Vec<ParsedFileBundle> = parsed_opt.into_iter().flatten().collect();
+        if changed_bundles.is_empty() && pending_removed.is_empty() {
+            continue;
+        }
 
-    if updated_files > 0 || !removed_paths.is_empty() {
-        let mut all_files = Vec::with_capacity(updated_files);
-        let mut all_nodes = Vec::new();
-        let mut all_edges = Vec::new();
-
-        // Build lookup table of simple symbol names -> canonical IDs for heuristic call linking
-        let mut symbol_lookup: HashMap<String, String> = HashMap::new();
+        total_updated += changed_bundles.len();
         for b in &changed_bundles {
             for n in &b.nodes {
                 if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
@@ -227,20 +248,13 @@ pub fn index_repository(
             }
         }
 
-        // File stem lookup for import resolution
-        let mut stem_to_file: HashMap<String, String> = HashMap::new();
-        for df in &discovered {
-            if let Some(stem) = Path::new(&df.rel_path).file_stem().and_then(|s| s.to_str()) {
-                stem_to_file
-                    .entry(stem.to_string())
-                    .or_insert_with(|| format!("file:{}", df.rel_path));
-            }
-        }
+        let mut all_files = Vec::with_capacity(changed_bundles.len());
+        let mut all_nodes = Vec::new();
+        let mut all_edges = Vec::new();
 
         for b in changed_bundles {
             let file_id = format!("file:{}", b.file.path);
             for imp in &b.raw_imports {
-                // Match tokens in import statement against known repo file stems
                 let mut linked = false;
                 for tok in imp
                     .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
@@ -294,22 +308,28 @@ pub fn index_repository(
 
         store.apply_incremental_update(
             identity,
-            &removed_paths,
+            &pending_removed,
             &all_files,
             &all_nodes,
             &all_edges,
         )?;
+        pending_removed.clear();
     }
 
-    // Always synchronize merged Solo/Team semantic annotations & stale flags
+    // Handle case where repo has 0 files remaining but some were removed
+    if !pending_removed.is_empty() {
+        store.apply_incremental_update(identity, &pending_removed, &[], &[], &[])?;
+    }
+
     let merged_annotations = load_merged_annotations(paths);
     store.sync_annotations(&merged_annotations)?;
 
+    let total_files = discovered.len();
     Ok(IndexStats {
         total_files,
-        updated_files,
+        updated_files: total_updated,
         removed_files: removed_paths.len(),
-        skipped_unchanged,
+        skipped_unchanged: total_files.saturating_sub(total_updated),
         elapsed_ms: started.elapsed().as_millis(),
     })
 }
@@ -339,6 +359,16 @@ mod tests {
             "class VehicleTracker:\n    def compute_speed(self):\n        return 42\n",
         )
         .unwrap();
+        fs::write(
+            root.join("src/engine.cpp"),
+            "#include \"foliage.h\"\nclass VehiclePhysics {\npublic:\n    void UpdateVelocity() { Emit(\"VehicleNearFoliage\"); }\n};\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/grass_bend.hlsl"),
+            "uniform float4 FoliageBendVector;\nvoid BendGrassMain() {}\n",
+        )
+        .unwrap();
 
         let id = resolve_project_identity(&root).unwrap();
         let mut paths = resolve_project_paths(&id).unwrap();
@@ -347,18 +377,15 @@ mod tests {
 
         let mut store = AtlasStore::open(&paths.db_path).unwrap();
         let s1 = index_repository(&id, &paths, &mut store).unwrap();
-        assert_eq!(s1.total_files, 3);
-        assert_eq!(s1.updated_files, 3);
+        assert_eq!(s1.total_files, 5);
+        assert_eq!(s1.updated_files, 5);
 
-        // Second run with no changes -> 0 updated files!
         let s2 = index_repository(&id, &paths, &mut store).unwrap();
         assert_eq!(s2.updated_files, 0);
-        assert_eq!(s2.skipped_unchanged, 3);
+        assert_eq!(s2.skipped_unchanged, 5);
 
-        // Search finds Rust & Python symbols via camelCase/snake_case splitting
-        let hits = store.search("grass", None, None, 5).unwrap();
-        assert!(!hits.is_empty());
-        let py_hits = store.search("VehicleTracker", None, None, 5).unwrap();
-        assert!(!py_hits.is_empty());
+        assert!(!store.search("VehiclePhysics", None, None, 5).unwrap().is_empty());
+        assert!(!store.search("VehicleNearFoliage", None, None, 5).unwrap().is_empty());
+        assert!(!store.search("FoliageBendVector", None, None, 5).unwrap().is_empty());
     }
 }

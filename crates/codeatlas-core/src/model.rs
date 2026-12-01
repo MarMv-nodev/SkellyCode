@@ -272,6 +272,7 @@ pub struct OverviewReport {
     pub edge_count: usize,
     pub languages: Vec<(String, usize)>,
     pub directories: Vec<DirectorySummary>,
+    pub total_dirs: usize,
     pub annotated_count: usize,
     pub stale_annotations: Vec<String>,
     pub truncated: bool,
