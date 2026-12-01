@@ -230,9 +230,7 @@ dependencies = [
  "chrono",
  "clap",
  "codeatlas-core",
- "codeatlas-graph",
  "codeatlas-parse",
- "codeatlas-view",
  "directories",
  "rmcp",
  "schemars",
@@ -240,7 +238,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "toml",
  "toml_edit",
 ]
 
@@ -259,7 +256,6 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
- "thiserror",
  "toml",
  "ulid",
 ]

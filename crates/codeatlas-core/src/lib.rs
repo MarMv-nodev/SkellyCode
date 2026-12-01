@@ -1,3 +1,21 @@
-//! Core domain model, portable project identity, SQLite WAL+FTS5 store, and solo/team persistence.
+pub mod identity;
+pub mod model;
+pub mod notes;
+pub mod redact;
+pub mod store;
+pub mod tokenizer;
 
-pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use identity::{
+    ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, detect_unsafe_sqlite_fs,
+    is_code_workspace, resolve_project_identity, resolve_project_paths,
+};
+pub use model::{
+    Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
+    SearchHit, SemanticAnnotation, TraverseDirection, TraverseReport,
+};
+pub use notes::{
+    PersistenceMode, ProjectConfig, detect_active_mode, load_effective_config,
+    load_merged_annotations, switch_persistence_mode, write_annotation,
+};
+pub use redact::redact_sensitive;
+pub use store::{AtlasStore, format_overview_compact, format_search_compact, format_traverse_compact};

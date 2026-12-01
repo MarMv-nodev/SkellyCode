@@ -1,3 +1,7 @@
-//! Polyglot Tree-sitter + native config parsers and incremental git-aware file discovery.
+pub mod config_parse;
+pub mod indexer;
+pub mod languages;
+pub mod treesitter;
 
-pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use indexer::{IndexStats, index_repository};
+pub use languages::{CodeLang, ConfigLang, FileCategory, classify_file};

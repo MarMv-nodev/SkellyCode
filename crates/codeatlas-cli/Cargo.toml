@@ -15,16 +15,13 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 codeatlas-core = { path = "../codeatlas-core" }
-codeatlas-graph = { path = "../codeatlas-graph" }
 codeatlas-parse = { path = "../codeatlas-parse" }
-codeatlas-view = { path = "../codeatlas-view" }
 directories.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-toml.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]

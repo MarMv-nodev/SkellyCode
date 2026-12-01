@@ -1,5 +1,266 @@
-//! Dual-surface CLI + stdio MCP server for CodeAtlas.
+mod doctor;
+mod mcp;
+mod ops;
+mod setup;
 
-fn main() {
-    println!("codeatlas {}", env!("CARGO_PKG_VERSION"));
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use codeatlas_core::{PersistenceMode, base_data_dir};
+use std::io::Read;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "codeatlas",
+    version,
+    about = "Adaptive-scale polyglot codebase graph & architectural navigation engine for AI agents"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Solo,
+    Team,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Incrementally index a repository into the local project-isolated SQLite graph.
+    Index {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Show an adaptive-scale compact architectural atlas of the project.
+    Overview {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        max_dirs: usize,
+        #[arg(long)]
+        outlines: bool,
+        #[arg(long, default_value_t = 1500)]
+        token_budget: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search symbols, files, config channels, and semantic domain notes.
+    Search {
+        query: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        #[arg(long, default_value_t = 1500)]
+        token_budget: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Traverse incoming/outgoing graph edges from an entity with hub damping.
+    Traverse {
+        entity: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long, default_value = "both")]
+        direction: String,
+        #[arg(long = "edge-kind")]
+        edge_kinds: Vec<String>,
+        #[arg(long, default_value_t = 2)]
+        max_hops: u32,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long, default_value_t = 1500)]
+        token_budget: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a hash-anchored semantic domain annotation (auto-redacts secrets and <private>).
+    Annotate {
+        target_id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long = "invariant")]
+        invariants: Vec<String>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Switch project persistence between Solo Local (default) and Team Shared (.codeatlas/).
+    Mode {
+        #[arg(value_enum)]
+        target: ModeArg,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Run the stdio MCP server (official rmcp SDK).
+    Mcp {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Silent lifecycle hook handler (reads Antigravity hook JSON on stdin).
+    Hook,
+    /// Transactionally install/wire CodeAtlas for a coding harness (with backup & auto-rollback).
+    Setup {
+        /// Target harness: antigravity, codex, claude, pi
+        harness: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    /// List or restore a previous transactional setup backup.
+    Restore {
+        /// Backup ID or "latest"
+        backup_id: Option<String>,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Remove CodeAtlas entries from a coding harness cleanly.
+    Uninstall {
+        harness: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Strictly read-only diagnostics of binary, SQLite WAL, filesystem safety, and harnesses.
+    Doctor {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Index { root } => {
+            println!("{}", ops::run_index(root.as_deref())?);
+        }
+        Commands::Overview {
+            root,
+            max_dirs,
+            outlines,
+            token_budget,
+            json,
+        } => {
+            print!(
+                "{}",
+                ops::run_overview(root.as_deref(), max_dirs, outlines, token_budget, json)?
+            );
+        }
+        Commands::Search {
+            query,
+            root,
+            scope,
+            kind,
+            limit,
+            token_budget,
+            json,
+        } => {
+            print!(
+                "{}",
+                ops::run_search(
+                    root.as_deref(),
+                    &query,
+                    scope.as_deref(),
+                    kind.as_deref(),
+                    limit,
+                    token_budget,
+                    json
+                )?
+            );
+        }
+        Commands::Traverse {
+            entity,
+            root,
+            direction,
+            edge_kinds,
+            max_hops,
+            limit,
+            token_budget,
+            json,
+        } => {
+            let edges_opt = if edge_kinds.is_empty() {
+                None
+            } else {
+                Some(edge_kinds.as_slice())
+            };
+            print!(
+                "{}",
+                ops::run_traverse(
+                    root.as_deref(),
+                    &entity,
+                    &direction,
+                    edges_opt,
+                    max_hops,
+                    limit,
+                    token_budget,
+                    json
+                )?
+            );
+        }
+        Commands::Annotate {
+            target_id,
+            summary,
+            tags,
+            invariants,
+            root,
+        } => {
+            println!(
+                "{}",
+                ops::run_annotate(root.as_deref(), &target_id, &summary, &tags, &invariants)?
+            );
+        }
+        Commands::Mode { target, root } => {
+            let mode = match target {
+                ModeArg::Solo => PersistenceMode::Solo,
+                ModeArg::Team => PersistenceMode::Team,
+            };
+            println!("{}", ops::run_mode(root.as_deref(), mode)?);
+        }
+        Commands::Mcp { root } => {
+            mcp::serve_stdio(root).await?;
+        }
+        Commands::Hook => {
+            let mut buf = String::new();
+            let _ = std::io::stdin().read_to_string(&mut buf);
+            println!("{}", ops::run_hook_from_stdin(&buf)?);
+        }
+        Commands::Setup {
+            harness,
+            dry_run,
+            binary,
+        } => {
+            let h = setup::Harness::parse(&harness)?;
+            let paths = setup::resolve_harness_paths(h)?;
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe()?
+                    .to_string_lossy()
+                    .to_string(),
+            };
+            let backups_root = base_data_dir()?.join("backups");
+            println!("{}", setup::run_setup(&paths, &bin, dry_run, &backups_root)?);
+        }
+        Commands::Restore { backup_id, list } => {
+            println!("{}", setup::run_restore(backup_id.as_deref(), list)?);
+        }
+        Commands::Uninstall { harness, dry_run } => {
+            let h = setup::Harness::parse(&harness)?;
+            let paths = setup::resolve_harness_paths(h)?;
+            println!("{}", setup::run_uninstall(&paths, dry_run)?);
+        }
+        Commands::Doctor { root } => {
+            println!("{}", doctor::run_doctor(root.as_deref())?);
+        }
+    }
+
+    Ok(())
 }
