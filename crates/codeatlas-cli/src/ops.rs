@@ -26,7 +26,8 @@ pub fn open_and_refresh(
     let mut store = AtlasStore::open(&paths.db_path)?;
     let stats = index_repository(&identity, &paths, &mut store)?;
     if stats.updated_files > 0 || stats.removed_files > 0 {
-        let _ = run_transient_analytics(&mut store);
+        run_transient_analytics(&mut store)
+            .context("failed to refresh transient graph analytics")?;
     }
     Ok((identity, paths, store, stats))
 }
