@@ -4,6 +4,7 @@ pub mod notes;
 pub mod redact;
 pub mod store;
 pub mod tokenizer;
+pub mod vault;
 
 pub use identity::{
     ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, detect_unsafe_sqlite_fs,
@@ -21,4 +22,8 @@ pub use redact::redact_sensitive;
 pub use store::{
     AtlasStore, GraphEdgeLite, GraphNodeLite, format_overview_compact, format_search_compact,
     format_traverse_compact,
+};
+pub use vault::{
+    MergeOutcome, VaultStatus, default_vault_dir, is_vault_initialized, merge_domain_markdown,
+    vault_init, vault_status, vault_sync,
 };

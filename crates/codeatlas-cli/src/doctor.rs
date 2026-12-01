@@ -2,8 +2,8 @@ use crate::ops;
 use crate::setup::{Harness, resolve_harness_paths, resolve_write_target};
 use anyhow::Result;
 use codeatlas_core::{
-    AtlasStore, base_cache_dir, detect_active_mode, detect_unsafe_sqlite_fs, is_code_workspace,
-    resolve_project_identity, resolve_project_paths,
+    AtlasStore, base_cache_dir, default_vault_dir, detect_active_mode, detect_unsafe_sqlite_fs,
+    is_code_workspace, resolve_project_identity, resolve_project_paths, vault_status,
 };
 use std::fs;
 use std::path::Path;
@@ -73,6 +73,23 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
                         paths.db_path.display()
                     ));
                 }
+            }
+        }
+    }
+
+    // 3b. Personal Vault status (read-only)
+    if let Ok(vdir) = default_vault_dir() {
+        if let Ok(st) = vault_status(&vdir) {
+            if st.initialized {
+                lines.push(format!(
+                    "[OK]   vault: {} (remote={}, projects={}, dirty={})",
+                    st.vault_dir.display(),
+                    st.remote_url.as_deref().unwrap_or("none"),
+                    st.project_count,
+                    st.dirty
+                ));
+            } else {
+                lines.push("[INFO] vault: not configured (optional multi-PC sync: `codeatlas vault init <private-repo>`)".to_string());
             }
         }
     }

@@ -5,7 +5,9 @@ mod setup;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use codeatlas_core::{PersistenceMode, base_data_dir};
+use codeatlas_core::{
+    PersistenceMode, base_data_dir, default_vault_dir, vault_init, vault_status, vault_sync,
+};
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -24,6 +26,19 @@ struct Cli {
 enum ModeArg {
     Solo,
     Team,
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultAction {
+    /// Initialize or connect the personal private Git vault (reads CODEATLAS_VAULT_REPO if omitted).
+    Init {
+        /// Private Git repository URL (SSH or HTTPS; use CODEATLAS_VAULT_TOKEN for ephemeral sandboxes)
+        remote_url: Option<String>,
+    },
+    /// Commit local notes, semantically merge remote updates (Lamport clock), and push.
+    Sync,
+    /// Show read-only status of the personal vault.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -138,6 +153,11 @@ enum Commands {
         target: ModeArg,
         #[arg(long)]
         root: Option<PathBuf>,
+    },
+    /// Manage personal multi-machine/remote sync via a private companion Git repo (CodeAtlas Vault).
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
     },
     /// Run the stdio MCP server (official rmcp SDK).
     Mcp {
@@ -304,6 +324,41 @@ async fn main() -> Result<()> {
                 ModeArg::Team => PersistenceMode::Team,
             };
             println!("{}", ops::run_mode(root.as_deref(), mode)?);
+        }
+        Commands::Vault { action } => {
+            let vault_dir = default_vault_dir()?;
+            match action {
+                VaultAction::Init { remote_url } => {
+                    let url = match remote_url {
+                        Some(u) => u,
+                        None => std::env::var("CODEATLAS_VAULT_REPO").map_err(|_| {
+                            anyhow::anyhow!(
+                                "provide <remote_url> or set CODEATLAS_VAULT_REPO environment variable"
+                            )
+                        })?,
+                    };
+                    println!("{}", vault_init(&vault_dir, &url)?);
+                }
+                VaultAction::Sync => {
+                    println!("{}", vault_sync(&vault_dir)?);
+                }
+                VaultAction::Status => {
+                    let st = vault_status(&vault_dir)?;
+                    if st.initialized {
+                        println!(
+                            "VAULT ACTIVE | dir={} | remote={} | projects={} | dirty={}",
+                            st.vault_dir.display(),
+                            st.remote_url.as_deref().unwrap_or("none"),
+                            st.project_count,
+                            st.dirty
+                        );
+                    } else {
+                        println!(
+                            "VAULT NOT INITIALIZED (optional: run `codeatlas vault init <private-git-url>`)"
+                        );
+                    }
+                }
+            }
         }
         Commands::Mcp { root } => {
             mcp::serve_stdio(root).await?;

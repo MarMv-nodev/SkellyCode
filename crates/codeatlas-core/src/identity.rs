@@ -27,6 +27,7 @@ pub struct ProjectPaths {
     pub worktree_cache_dir: PathBuf,
     pub db_path: PathBuf,
     pub solo_data_dir: PathBuf,
+    pub vault_project_dir: PathBuf,
     pub team_data_dir: PathBuf,
     pub backups_dir: PathBuf,
     pub fs_relocated_warning: Option<String>,
@@ -372,6 +373,10 @@ pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths>
         .join(&identity.worktree_hash);
     let db_path = worktree_cache_dir.join("graph.db");
     let solo_data_dir = data_root.join("projects").join(&identity.project_id);
+    let vault_project_dir = data_root
+        .join("vault")
+        .join("projects")
+        .join(&identity.project_id);
     let team_data_dir = identity.worktree_root.join(".codeatlas");
     let backups_dir = data_root.join("backups");
 
@@ -382,6 +387,7 @@ pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths>
         worktree_cache_dir,
         db_path,
         solo_data_dir,
+        vault_project_dir,
         team_data_dir,
         backups_dir,
         fs_relocated_warning,

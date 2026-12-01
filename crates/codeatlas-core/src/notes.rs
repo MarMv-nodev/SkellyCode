@@ -227,10 +227,14 @@ fn read_annotations_from_dir(dir: &Path, source_layer: &str) -> Vec<SemanticAnno
     list
 }
 
-/// Loads unified overlay of annotations: Team (`.codeatlas/`) overlaid by Solo Local personal notes.
+/// Loads unified 3-tier overlay of annotations:
+/// Tier 3 (Team `.codeatlas/`) -> overlaid by Tier 2 (Personal Vault) -> overlaid by Tier 1 (Solo Local).
 pub fn load_merged_annotations(paths: &ProjectPaths) -> Vec<SemanticAnnotation> {
     let mut merged: BTreeMap<String, SemanticAnnotation> = BTreeMap::new();
     for ann in read_annotations_from_dir(&paths.team_data_dir, "team") {
+        merged.insert(ann.target_id.clone(), ann);
+    }
+    for ann in read_annotations_from_dir(&paths.vault_project_dir, "vault") {
         merged.insert(ann.target_id.clone(), ann);
     }
     for ann in read_annotations_from_dir(&paths.solo_data_dir, "solo") {
@@ -239,8 +243,8 @@ pub fn load_merged_annotations(paths: &ProjectPaths) -> Vec<SemanticAnnotation> 
     merged.into_values().collect()
 }
 
-/// Writes an annotation to the currently active persistence layer (Solo Local or Team `.codeatlas/`),
-/// applying mandatory `<private>` and secret redaction and appending to the per-machine JSONL event log.
+/// Writes an annotation to the currently active persistence layer (Solo Local, Personal Vault when
+/// initialized, or Team `.codeatlas/`), applying mandatory `<private>` and secret redaction.
 pub fn write_annotation(
     identity: &ProjectIdentity,
     paths: &ProjectPaths,
@@ -251,9 +255,17 @@ pub fn write_annotation(
     content_hash: &str,
 ) -> Result<(SemanticAnnotation, PathBuf)> {
     let mode = detect_active_mode(paths);
-    let base_dir = match mode {
-        PersistenceMode::Solo => &paths.solo_data_dir,
-        PersistenceMode::Team => &paths.team_data_dir,
+    let vault_root = paths
+        .vault_project_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&paths.vault_project_dir);
+    let (base_dir, layer_label) = match mode {
+        PersistenceMode::Team => (&paths.team_data_dir, "team"),
+        PersistenceMode::Solo if crate::vault::is_vault_initialized(vault_root) => {
+            (&paths.vault_project_dir, "vault")
+        }
+        PersistenceMode::Solo => (&paths.solo_data_dir, "solo"),
     };
     ensure_manifest(identity, base_dir)?;
 
@@ -322,7 +334,7 @@ pub fn write_annotation(
 
     let ann = SemanticAnnotation {
         target_id: target_id.to_string(),
-        source_layer: mode.as_str().to_string(),
+        source_layer: layer_label.to_string(),
         summary: clean_summary,
         tags: clean_tags,
         invariants: clean_invariants,
