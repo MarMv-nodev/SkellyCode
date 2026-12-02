@@ -39,7 +39,6 @@ function init() {
   const cy = cytoscape({
     container: document.getElementById("cy"),
     elements: [],
-    wheelSensitivity: 0.25,
     minZoom: 0.15,
     maxZoom: 3.5,
     style: [
@@ -52,12 +51,12 @@ function init() {
           "text-valign": "center",
           "text-halign": "center",
           "text-wrap": "ellipsis",
-          "text-max-width": 140,
+          "text-max-width": 150,
           "background-color": "#1f2937",
           "border-color": "#4b5563",
           "border-width": 1.5,
           shape: "round-rectangle",
-          width: "label",
+          width: (ele) => Math.min(180, Math.max(80, String(ele.data("label") || "").length * 7 + 22)),
           height: 30,
           padding: "10px",
         },
@@ -264,10 +263,13 @@ function init() {
     }
   }
 
+  let currentInspectorId = null;
+
   function openInspector(nodeId) {
     const n = nodeMap.get(nodeId);
     const panel = document.getElementById("inspector");
     if (!n || !panel) return;
+    currentInspectorId = nodeId;
 
     const kids = childrenByParent.get(n.id) || [];
     const isSub = n.kind === "subsystem" && kids.length > 0;
@@ -298,7 +300,10 @@ function init() {
     closeBtn.className = "btn";
     closeBtn.textContent = "✕";
     closeBtn.setAttribute("aria-label", "Close inspector");
-    closeBtn.onclick = () => panel.classList.remove("open");
+    closeBtn.onclick = () => {
+      currentInspectorId = null;
+      panel.classList.remove("open");
+    };
     head.append(titleWrap, closeBtn);
     panel.append(head);
 
@@ -476,6 +481,7 @@ function init() {
   document.getElementById("btn-collapse").onclick = () => {
     expanded.clear();
     renderGraph();
+    if (currentInspectorId) openInspector(currentInspectorId);
   };
   document.getElementById("btn-expand").onclick = () => {
     let added = 0;
@@ -487,6 +493,7 @@ function init() {
       }
     }
     renderGraph();
+    if (currentInspectorId) openInspector(currentInspectorId);
   };
   document.getElementById("btn-fit").onclick = () => cy.fit(undefined, 36);
 
