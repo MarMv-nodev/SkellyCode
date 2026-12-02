@@ -388,6 +388,7 @@ dependencies = [
  "anyhow",
  "codeatlas-core",
  "flate2",
+ "petgraph",
  "serde",
  "serde_json",
  "tempfile",

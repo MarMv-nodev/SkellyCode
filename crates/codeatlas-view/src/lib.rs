@@ -3,8 +3,10 @@
 use anyhow::{Context, Result};
 use codeatlas_core::{AtlasStore, ProjectIdentity, ScaleTier};
 use flate2::read::GzDecoder;
+use petgraph::algo::kosaraju_scc;
+use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 
 pub const MAX_MERMAID_NODES: usize = 25;
@@ -22,6 +24,16 @@ pub struct ViewerNode {
     pub kind: String,
     pub path: String,
     pub subsystem: String,
+    pub language: String,
+    pub subtitle: String,
+    pub role: String,
+    pub connectivity_status: String,
+    pub connectivity_note: String,
+    pub in_dock: bool,
+    pub file_count: usize,
+    pub in_degree: usize,
+    pub out_degree: usize,
+    pub internal_edges: usize,
     pub rank_score: f64,
     pub symbols: Vec<String>,
     pub annotation: Option<String>,
@@ -36,8 +48,24 @@ pub struct ViewerEdge {
     pub source: String,
     pub target: String,
     pub kind: String,
+    pub layer: String,
     pub confidence: String,
     pub weight: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewEdge {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub layer: String,
+    pub primary_kind: String,
+    pub weight: usize,
+    pub reverse_weight: usize,
+    pub bidirectional: bool,
+    pub in_cycle: bool,
+    pub transitive: bool,
+    pub kinds_breakdown: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,8 +77,11 @@ pub struct ViewerPayload {
     pub file_count: usize,
     pub total_nodes: usize,
     pub total_edges: usize,
+    pub auto_promote_files: bool,
+    pub shared_hubs: Vec<String>,
     pub nodes: Vec<ViewerNode>,
     pub edges: Vec<ViewerEdge>,
+    pub overview_edges: Vec<OverviewEdge>,
 }
 
 fn gunzip_to_string(bytes: &[u8]) -> Result<String> {
@@ -62,8 +93,196 @@ fn gunzip_to_string(bytes: &[u8]) -> Result<String> {
     Ok(out)
 }
 
-/// Builds a bounded hierarchical payload (`Subsystem -> File` + shared `DataChannels`,
-/// with symbols attached as side-panel metadata) so Cytoscape stays responsive on any repo scale.
+fn edge_layer(kind: &str) -> &'static str {
+    match kind {
+        "imports" | "implements" | "extends" | "configures" => "backbone",
+        "emits" | "subscribes" | "reads_writes" => "channel",
+        _ => "detail",
+    }
+}
+
+fn is_backbone_kind(kind: &str) -> bool {
+    edge_layer(kind) == "backbone"
+}
+
+fn pretty_lang(lang: &str) -> &'static str {
+    match lang {
+        "rust" => "Rust",
+        "python" => "Python",
+        "javascript" => "JS",
+        "typescript" => "TS",
+        "tsx" => "TSX",
+        "c" => "C",
+        "cpp" => "C++",
+        "csharp" => "C#",
+        "go" => "Go",
+        "java" => "Java",
+        "ruby" => "Ruby",
+        "php" => "PHP",
+        "bash" => "Bash",
+        "shader" => "Shader",
+        "cargo_toml" => "Cargo",
+        "package_json" => "npm",
+        "markdown" => "Docs",
+        "json" => "JSON",
+        "yaml" => "YAML",
+        "toml" => "TOML",
+        "dockerfile" => "Docker",
+        "channel" => "Channel",
+        _ => "Code",
+    }
+}
+
+fn is_code_language(lang: &str) -> bool {
+    matches!(
+        lang,
+        "rust"
+            | "python"
+            | "javascript"
+            | "typescript"
+            | "tsx"
+            | "c"
+            | "cpp"
+            | "csharp"
+            | "go"
+            | "java"
+            | "ruby"
+            | "php"
+            | "shader"
+    )
+}
+
+fn has_alternate_scc_path(adj: &[HashSet<usize>], start: usize, target: usize) -> bool {
+    let mut queue = VecDeque::new();
+    let mut visited = vec![false; adj.len()];
+    visited[start] = true;
+    for &nbr in &adj[start] {
+        if nbr != target && !visited[nbr] {
+            visited[nbr] = true;
+            queue.push_back(nbr);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if curr == target {
+            return true;
+        }
+        for &nbr in &adj[curr] {
+            if !visited[nbr] {
+                visited[nbr] = true;
+                queue.push_back(nbr);
+            }
+        }
+    }
+    false
+}
+
+fn classify_subsystem_role(
+    sub_name: &str,
+    dominant_lang: &str,
+    in_deg: usize,
+    out_deg: usize,
+    internal_edges: usize,
+    has_code_files: bool,
+) -> (&'static str, &'static str, String, bool) {
+    let lower = sub_name.to_ascii_lowercase();
+    let is_docs_dir = lower == "docs"
+        || lower == "doc"
+        || lower == "skills"
+        || lower.starts_with("docs/")
+        || lower.starts_with("skills/")
+        || (!has_code_files && dominant_lang == "markdown");
+    let is_infra_dir = lower == "root"
+        || lower.starts_with(".devcontainer")
+        || lower.starts_with("devcontainer")
+        || lower.starts_with(".github")
+        || lower == "scripts"
+        || lower == "infra"
+        || lower == "deploy"
+        || (!has_code_files
+            && matches!(
+                dominant_lang,
+                "cargo_toml" | "package_json" | "json" | "yaml" | "toml" | "dockerfile" | "bash"
+            ));
+    let is_ui_hint = lower.contains("viewer")
+        || lower.contains("frontend")
+        || lower.contains("web")
+        || lower.ends_with("/ui")
+        || lower == "ui"
+        || matches!(dominant_lang, "tsx");
+
+    if in_deg == 0 && out_deg == 0 {
+        if internal_edges > 0 {
+            return (
+                "standalone",
+                "standalone",
+                format!(
+                    "Self-contained subsystem ({internal_edges} internal connections, 0 static imports to other subsystems)."
+                ),
+                true,
+            );
+        }
+        if is_docs_dir {
+            return (
+                "docs",
+                "docs_assets",
+                "Documentation or static skills/assets — outside the static code import graph."
+                    .to_string(),
+                true,
+            );
+        }
+        if is_infra_dir {
+            return (
+                "infra",
+                "infra_config",
+                "Build, packaging, or environment configuration — invoked by tooling rather than code imports."
+                    .to_string(),
+                true,
+            );
+        }
+        return (
+            "unlinked",
+            "unlinked",
+            "No static imports or calls detected — may be loaded dynamically, an entry script, or standalone code."
+                .to_string(),
+            true,
+        );
+    }
+
+    if in_deg == 0 && out_deg > 0 {
+        return (
+            "entry",
+            "entrypoint",
+            format!("Entrypoint — depends on {out_deg} subsystem(s) with no upstream callers."),
+            false,
+        );
+    }
+    if out_deg == 0 && in_deg >= 2 {
+        return (
+            "shared",
+            "shared_foundation",
+            format!("Shared foundation — depended on by {in_deg} subsystems."),
+            false,
+        );
+    }
+    if is_ui_hint {
+        return (
+            "ui",
+            "connected",
+            format!("UI/frontend subsystem — {in_deg} upstream, {out_deg} downstream."),
+            false,
+        );
+    }
+    (
+        "core",
+        "connected",
+        format!("Core subsystem — {in_deg} upstream dependent(s), {out_deg} downstream dependenc(y/ies)."),
+        false,
+    )
+}
+
+/// Builds a bounded hierarchical payload (`Subsystem -> File` + cross-subsystem `DataChannels`)
+/// enriched with a deterministic 4-stage human projection (`overview_edges`, SCC + transitive
+/// reduction, bidirectional merging, role & dock classification) while leaving SQLite untouched.
 pub fn build_viewer_payload(
     store: &AtlasStore,
     identity: &ProjectIdentity,
@@ -78,18 +297,28 @@ pub fn build_viewer_payload(
     // Map symbol IDs -> enclosing file ID, and attach symbol outlines to files
     let mut symbol_to_file: HashMap<String, String> = HashMap::new();
     let mut file_symbols: HashMap<String, Vec<String>> = HashMap::new();
+    let mut file_short_names: HashMap<String, Vec<String>> = HashMap::new();
     let mut file_nodes = Vec::new();
-    let mut channel_nodes = Vec::new();
+    let mut raw_channel_nodes = Vec::new();
 
     for n in &raw_nodes {
         match n.kind.as_str() {
             "file" => file_nodes.push(n),
-            "data_channel" if n.id.starts_with("chan:event:") || n.id.starts_with("chan:shader:") || n.id.starts_with("chan:env:") => {
-                channel_nodes.push(n);
+            "data_channel"
+                if n.id.starts_with("chan:event:")
+                    || n.id.starts_with("chan:shader:")
+                    || n.id.starts_with("chan:env:") =>
+            {
+                raw_channel_nodes.push(n);
             }
             "type" | "callable" => {
                 let fid = format!("file:{}", n.path);
                 symbol_to_file.insert(n.id.clone(), fid.clone());
+                let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
+                let short_entry = file_short_names.entry(fid.clone()).or_default();
+                if short_entry.len() < 4 && !short_entry.contains(&short) {
+                    short_entry.push(short);
+                }
                 let entry = file_symbols.entry(fid).or_default();
                 if entry.len() < 24 {
                     let display = if !n.signature.is_empty() && n.signature.len() <= 72 {
@@ -113,8 +342,10 @@ pub fn build_viewer_payload(
     });
     file_nodes.truncate(max_files.max(1));
 
-    let mut nodes_out: Vec<ViewerNode> = Vec::new();
-    let mut subsystem_rank: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut file_to_sub: HashMap<String, String> = HashMap::with_capacity(file_nodes.len());
+    let mut sub_rank_count: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut sub_lang_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut sub_top_syms: HashMap<String, Vec<String>> = HashMap::new();
     let mut included_ids: HashSet<String> = HashSet::new();
 
     for f in &file_nodes {
@@ -123,86 +354,85 @@ pub fn build_viewer_payload(
         } else {
             f.subsystem.clone()
         };
-        let entry = subsystem_rank.entry(sub.clone()).or_insert((0.0, 0));
+        let sub_id = format!("sub:{sub}");
+        file_to_sub.insert(f.id.clone(), sub_id.clone());
+        included_ids.insert(f.id.clone());
+        included_ids.insert(sub_id.clone());
+
+        let entry = sub_rank_count.entry(sub.clone()).or_insert((0.0, 0));
         entry.0 = entry.0.max(f.rank_score);
         entry.1 += 1;
+
+        *sub_lang_counts
+            .entry(sub.clone())
+            .or_default()
+            .entry(f.language.clone())
+            .or_insert(0) += 1;
+
+        if let Some(shorts) = file_short_names.get(&f.id) {
+            let syms = sub_top_syms.entry(sub.clone()).or_default();
+            for s in shorts {
+                if syms.len() < 3 && !syms.contains(s) {
+                    syms.push(s.clone());
+                }
+            }
+        }
     }
 
-    // Emit Subsystem compound parent nodes
-    for (sub, (rank, count)) in &subsystem_rank {
-        let sub_id = format!("sub:{sub}");
-        let ann = annotations
-            .get(&sub_id)
-            .or_else(|| annotations.get(&format!("dir:{sub}")))
-            .or_else(|| annotations.get(&format!("dir:{sub}/src")))
-            .or_else(|| annotations.get(sub));
-
-        included_ids.insert(sub_id.clone());
-        nodes_out.push(ViewerNode {
-            id: sub_id,
-            parent: None,
-            label: sub.clone(),
-            kind: "subsystem".to_string(),
-            path: format!("{sub} ({count} files)"),
-            subsystem: sub.clone(),
-            rank_score: *rank,
-            symbols: Vec::new(),
-            annotation: ann.map(|a| a.summary.clone()),
-            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
-            invariants: ann.map(|a| a.invariants.clone()).unwrap_or_default(),
-            stale: ann.map(|a| a.stale).unwrap_or(false),
-        });
-    }
-
-    // Emit File child nodes attached to their Subsystem parent
-    for f in &file_nodes {
-        let sub = if f.subsystem.is_empty() {
-            "root".to_string()
+    // Stage 1: Filter DataChannels strictly to those bridging >= 2 distinct subsystems
+    let mut channel_subsystems: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for e in &raw_edges {
+        if e.kind == "contains" {
+            continue;
+        }
+        let src_f = if included_ids.contains(&e.src_id) {
+            Some(e.src_id.as_str())
         } else {
-            f.subsystem.clone()
+            symbol_to_file.get(&e.src_id).map(String::as_str)
         };
-        let parent_id = format!("sub:{sub}");
-        let ann = annotations.get(&f.id).or_else(|| annotations.get(&f.path));
-
-        included_ids.insert(f.id.clone());
-        nodes_out.push(ViewerNode {
-            id: f.id.clone(),
-            parent: Some(parent_id),
-            label: f.name.clone(),
-            kind: "file".to_string(),
-            path: f.path.clone(),
-            subsystem: sub,
-            rank_score: f.rank_score,
-            symbols: file_symbols.remove(&f.id).unwrap_or_default(),
-            annotation: ann.map(|a| a.summary.clone()),
-            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
-            invariants: ann.map(|a| a.invariants.clone()).unwrap_or_default(),
-            stale: ann.map(|a| a.stale).unwrap_or(false),
-        });
+        let dst_f = if included_ids.contains(&e.dst_id) {
+            Some(e.dst_id.as_str())
+        } else {
+            symbol_to_file.get(&e.dst_id).map(String::as_str)
+        };
+        if e.dst_id.starts_with("chan:") {
+            if let Some(sf) = src_f {
+                if let Some(sub) = file_to_sub.get(sf) {
+                    channel_subsystems
+                        .entry(e.dst_id.as_str())
+                        .or_default()
+                        .insert(sub.as_str());
+                }
+            }
+        }
+        if e.src_id.starts_with("chan:") {
+            if let Some(df) = dst_f {
+                if let Some(sub) = file_to_sub.get(df) {
+                    channel_subsystems
+                        .entry(e.src_id.as_str())
+                        .or_default()
+                        .insert(sub.as_str());
+                }
+            }
+        }
     }
 
-    // Emit shared architectural DataChannels (events/shaders/env) capped cleanly
-    channel_nodes.truncate(60);
-    for ch in channel_nodes {
-        let ann = annotations.get(&ch.id);
+    let mut kept_channels: Vec<_> = raw_channel_nodes
+        .into_iter()
+        .filter(|ch| {
+            channel_subsystems
+                .get(ch.id.as_str())
+                .map(|s| s.len() >= 2)
+                .unwrap_or(false)
+        })
+        .collect();
+    kept_channels.sort_by(|a, b| a.id.cmp(&b.id));
+    kept_channels.truncate(40);
+    for ch in &kept_channels {
         included_ids.insert(ch.id.clone());
-        nodes_out.push(ViewerNode {
-            id: ch.id.clone(),
-            parent: None,
-            label: ch.name.clone(),
-            kind: "data_channel".to_string(),
-            path: ch.path.clone(),
-            subsystem: ch.subsystem.clone(),
-            rank_score: ch.rank_score,
-            symbols: Vec::new(),
-            annotation: ann.map(|a| a.summary.clone()),
-            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
-            invariants: ann.map(|a| a.invariants.clone()).unwrap_or_default(),
-            stale: ann.map(|a| a.stale).unwrap_or(false),
-        });
     }
 
-    // Lift symbol-level edges up to file/channel endpoints and aggregate duplicates
+    // Lift symbol-level edges up to file/kept-channel endpoints and aggregate duplicates
     let mut agg_edges: BTreeMap<(String, String, String), (String, usize)> = BTreeMap::new();
     for e in &raw_edges {
         if e.kind == "contains" {
@@ -243,15 +473,429 @@ pub fn build_viewer_payload(
     let edges_out: Vec<ViewerEdge> = agg_edges
         .into_iter()
         .enumerate()
-        .map(|(idx, ((source, target, kind), (confidence, weight)))| ViewerEdge {
-            id: format!("ve_{idx}"),
-            source,
-            target,
-            kind,
-            confidence,
-            weight,
+        .map(|(idx, ((source, target, kind), (confidence, weight)))| {
+            let layer = edge_layer(&kind).to_string();
+            ViewerEdge {
+                id: format!("ve_{idx}"),
+                source,
+                target,
+                kind,
+                layer,
+                confidence,
+                weight,
+            }
         })
         .collect();
+
+    // Stage 2: Lift to subsystem-level pairs, count internal edges, merge multi-kind & bidirectional
+    let mut sub_internal_edges: HashMap<String, usize> = HashMap::new();
+    let mut pair_kinds: BTreeMap<(String, String), BTreeMap<String, usize>> = BTreeMap::new();
+    let mut chan_pairs: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut file_in_deg: HashMap<String, usize> = HashMap::new();
+    let mut file_out_deg: HashMap<String, usize> = HashMap::new();
+
+    for e in &edges_out {
+        if e.layer == "backbone" {
+            *file_out_deg.entry(e.source.clone()).or_insert(0) += 1;
+            *file_in_deg.entry(e.target.clone()).or_insert(0) += 1;
+        }
+        let src_is_chan = e.source.starts_with("chan:");
+        let dst_is_chan = e.target.starts_with("chan:");
+        if src_is_chan || dst_is_chan {
+            let src_end = if src_is_chan {
+                e.source.clone()
+            } else if let Some(sub) = file_to_sub.get(&e.source) {
+                sub.clone()
+            } else {
+                continue;
+            };
+            let dst_end = if dst_is_chan {
+                e.target.clone()
+            } else if let Some(sub) = file_to_sub.get(&e.target) {
+                sub.clone()
+            } else {
+                continue;
+            };
+            if src_end != dst_end {
+                *chan_pairs
+                    .entry((src_end, dst_end, e.kind.clone()))
+                    .or_insert(0) += e.weight.max(1);
+            }
+            continue;
+        }
+
+        let (Some(src_sub), Some(dst_sub)) = (file_to_sub.get(&e.source), file_to_sub.get(&e.target))
+        else {
+            continue;
+        };
+        if src_sub == dst_sub {
+            *sub_internal_edges.entry(src_sub.clone()).or_insert(0) += 1;
+        } else {
+            *pair_kinds
+                .entry((src_sub.clone(), dst_sub.clone()))
+                .or_default()
+                .entry(e.kind.clone())
+                .or_insert(0) += e.weight.max(1);
+        }
+    }
+
+    // Identify directed backbone pairs (any pair with >=1 backbone kind)
+    let mut backbone_directed: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for ((u, v), kinds) in &pair_kinds {
+        let bw: usize = kinds
+            .iter()
+            .filter(|(k, _)| is_backbone_kind(k))
+            .map(|(_, w)| *w)
+            .sum();
+        if bw > 0 {
+            backbone_directed.insert((u.clone(), v.clone()), bw);
+        }
+    }
+
+    // Stage 3: SCC Condensation + Transitive Reduction on the backbone subsystem graph
+    let mut sub_ids: Vec<String> = sub_rank_count.keys().map(|s| format!("sub:{s}")).collect();
+    sub_ids.sort();
+    let mut g: DiGraph<String, ()> = DiGraph::new();
+    let mut sub_to_idx: HashMap<String, NodeIndex> = HashMap::with_capacity(sub_ids.len());
+    for sid in &sub_ids {
+        let idx = g.add_node(sid.clone());
+        sub_to_idx.insert(sid.clone(), idx);
+    }
+    for (u, v) in backbone_directed.keys() {
+        if let (Some(&ui), Some(&vi)) = (sub_to_idx.get(u), sub_to_idx.get(v)) {
+            g.add_edge(ui, vi, ());
+        }
+    }
+
+    let sccs = kosaraju_scc(&g);
+    let mut node_to_scc: HashMap<String, usize> = HashMap::with_capacity(sub_ids.len());
+    for (scc_id, comp) in sccs.iter().enumerate() {
+        for &ni in comp {
+            node_to_scc.insert(g[ni].clone(), scc_id);
+        }
+    }
+    let mut scc_adj: Vec<HashSet<usize>> = vec![HashSet::new(); sccs.len()];
+    for (u, v) in backbone_directed.keys() {
+        if let (Some(&su), Some(&sv)) = (node_to_scc.get(u), node_to_scc.get(v)) {
+            if su != sv {
+                scc_adj[su].insert(sv);
+            }
+        }
+    }
+
+    // Compute true direct backbone fan-in / fan-out degrees per subsystem
+    let mut sub_in_deg: HashMap<String, usize> = HashMap::new();
+    let mut sub_out_deg: HashMap<String, usize> = HashMap::new();
+    for (u, v) in backbone_directed.keys() {
+        *sub_out_deg.entry(u.clone()).or_insert(0) += 1;
+        *sub_in_deg.entry(v.clone()).or_insert(0) += 1;
+    }
+
+    // Emit merged OverviewEdges (backbone + detail-only + cross-subsystem channels)
+    let mut overview_edges: Vec<OverviewEdge> = Vec::new();
+    let mut handled_pairs: HashSet<(String, String)> = HashSet::new();
+
+    for ((u, v), &w_uv) in &backbone_directed {
+        let canon = if u <= v {
+            (u.clone(), v.clone())
+        } else {
+            (v.clone(), u.clone())
+        };
+        if !handled_pairs.insert(canon) {
+            continue;
+        }
+        let w_vu = backbone_directed.get(&(v.clone(), u.clone())).copied().unwrap_or(0);
+        let (src, dst, weight, rev_weight, bidirectional) = if w_vu > 0 {
+            if w_uv > w_vu || (w_uv == w_vu && u <= v) {
+                (u.clone(), v.clone(), w_uv, w_vu, true)
+            } else {
+                (v.clone(), u.clone(), w_vu, w_uv, true)
+            }
+        } else {
+            (u.clone(), v.clone(), w_uv, 0, false)
+        };
+
+        let mut breakdown_map: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(km) = pair_kinds.get(&(src.clone(), dst.clone())) {
+            for (k, c) in km {
+                *breakdown_map.entry(k.clone()).or_insert(0) += *c;
+            }
+        }
+        if bidirectional {
+            if let Some(km) = pair_kinds.get(&(dst.clone(), src.clone())) {
+                for (k, c) in km {
+                    *breakdown_map.entry(k.clone()).or_insert(0) += *c;
+                }
+            }
+        }
+        let primary_kind = if breakdown_map.contains_key("imports") {
+            "imports"
+        } else if breakdown_map.contains_key("implements") {
+            "implements"
+        } else if breakdown_map.contains_key("extends") {
+            "extends"
+        } else {
+            "configures"
+        }
+        .to_string();
+
+        let su = node_to_scc.get(&src).copied().unwrap_or(0);
+        let sv = node_to_scc.get(&dst).copied().unwrap_or(1);
+        let in_cycle = su == sv;
+        let transitive = if in_cycle {
+            false
+        } else {
+            has_alternate_scc_path(&scc_adj, su, sv)
+        };
+
+        let eid = format!("oe_{}", overview_edges.len());
+        overview_edges.push(OverviewEdge {
+            id: eid,
+            source: src,
+            target: dst,
+            layer: "backbone".to_string(),
+            primary_kind,
+            weight,
+            reverse_weight: rev_weight,
+            bidirectional,
+            in_cycle,
+            transitive,
+            kinds_breakdown: breakdown_map.into_iter().collect(),
+        });
+    }
+
+    // Detail-only subsystem pairs (calls with no backbone edge between them)
+    for ((u, v), km) in &pair_kinds {
+        if backbone_directed.contains_key(&(u.clone(), v.clone()))
+            || backbone_directed.contains_key(&(v.clone(), u.clone()))
+        {
+            continue;
+        }
+        let detail_w: usize = km.values().sum();
+        if detail_w == 0 {
+            continue;
+        }
+        let eid = format!("oe_{}", overview_edges.len());
+        overview_edges.push(OverviewEdge {
+            id: eid,
+            source: u.clone(),
+            target: v.clone(),
+            layer: "detail".to_string(),
+            primary_kind: "calls".to_string(),
+            weight: detail_w,
+            reverse_weight: 0,
+            bidirectional: false,
+            in_cycle: false,
+            transitive: false,
+            kinds_breakdown: km.iter().map(|(k, w)| (k.clone(), *w)).collect(),
+        });
+    }
+
+    // Cross-subsystem channel edges
+    for ((src, dst, kind), w) in chan_pairs {
+        let eid = format!("oe_{}", overview_edges.len());
+        overview_edges.push(OverviewEdge {
+            id: eid,
+            source: src,
+            target: dst,
+            layer: "channel".to_string(),
+            primary_kind: kind.clone(),
+            weight: w,
+            reverse_weight: 0,
+            bidirectional: false,
+            in_cycle: false,
+            transitive: false,
+            kinds_breakdown: vec![(kind, w)],
+        });
+    }
+
+    // Stage 4: Role, Connectivity Status, Subtitle, Dock & Shared-Hub classification
+    let mut nodes_out: Vec<ViewerNode> = Vec::new();
+    let mut connected_subsystems = 0usize;
+    let mut shared_hubs: Vec<String> = Vec::new();
+
+    for (sub, (rank, count)) in &sub_rank_count {
+        let sub_id = format!("sub:{sub}");
+        let in_d = sub_in_deg.get(&sub_id).copied().unwrap_or(0);
+        let out_d = sub_out_deg.get(&sub_id).copied().unwrap_or(0);
+        let int_e = sub_internal_edges.get(&sub_id).copied().unwrap_or(0);
+        if in_d > 0 || out_d > 0 {
+            connected_subsystems += 1;
+        }
+
+        // Dominant language (prefer code languages over manifests like Cargo.toml/package.json)
+        let lang_map = sub_lang_counts.get(sub);
+        let has_code_files = lang_map
+            .map(|m| m.keys().any(|l| is_code_language(l)))
+            .unwrap_or(false);
+        let dominant_lang = lang_map
+            .and_then(|m| {
+                m.iter()
+                    .max_by(|(l1, c1), (l2, c2)| {
+                        is_code_language(l1)
+                            .cmp(&is_code_language(l2))
+                            .then_with(|| c1.cmp(c2))
+                            .then_with(|| l2.cmp(l1))
+                    })
+                    .map(|(l, _)| l.clone())
+            })
+            .unwrap_or_else(|| "code".to_string());
+
+        let (role, status, note, in_dock) =
+            classify_subsystem_role(sub, &dominant_lang, in_d, out_d, int_e, has_code_files);
+
+        let ann = annotations
+            .get(&sub_id)
+            .or_else(|| annotations.get(&format!("dir:{sub}")))
+            .or_else(|| annotations.get(&format!("dir:{sub}/src")))
+            .or_else(|| annotations.get(sub));
+
+        let subtitle = if let Some(a) = ann {
+            a.summary.chars().take(48).collect()
+        } else if let Some(syms) = sub_top_syms.get(sub).filter(|v| !v.is_empty()) {
+            format!("{} · {}", pretty_lang(&dominant_lang), syms.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+        } else {
+            format!("{} · {count} file(s)", pretty_lang(&dominant_lang))
+        };
+
+        nodes_out.push(ViewerNode {
+            id: sub_id,
+            parent: None,
+            label: sub.clone(),
+            kind: "subsystem".to_string(),
+            path: format!("{sub} ({count} files)"),
+            subsystem: sub.clone(),
+            language: dominant_lang,
+            subtitle,
+            role: role.to_string(),
+            connectivity_status: status.to_string(),
+            connectivity_note: note,
+            in_dock,
+            file_count: *count,
+            in_degree: in_d,
+            out_degree: out_d,
+            internal_edges: int_e,
+            rank_score: *rank,
+            symbols: Vec::new(),
+            annotation: ann.map(|a| a.summary.clone()),
+            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
+            invariants: ann.map(|a| a.invariants.clone()).unwrap_or_default(),
+            stale: ann.map(|a| a.stale).unwrap_or(false),
+        });
+    }
+
+    // Detect ubiquitous leaf hubs (>= 60% fan-in across >= 5 connected subsystems)
+    if connected_subsystems >= 5 {
+        for n in &nodes_out {
+            if n.kind == "subsystem"
+                && !n.in_dock
+                && n.out_degree == 0
+                && n.in_degree * 100 >= connected_subsystems * 60
+            {
+                shared_hubs.push(n.id.clone());
+            }
+        }
+    }
+
+    // Emit File child nodes attached to their Subsystem parent
+    for f in &file_nodes {
+        let sub = if f.subsystem.is_empty() {
+            "root".to_string()
+        } else {
+            f.subsystem.clone()
+        };
+        let parent_id = format!("sub:{sub}");
+        let ann = annotations.get(&f.id).or_else(|| annotations.get(&f.path));
+        let in_d = file_in_deg.get(&f.id).copied().unwrap_or(0);
+        let out_d = file_out_deg.get(&f.id).copied().unwrap_or(0);
+        let syms_out = file_symbols.remove(&f.id).unwrap_or_default();
+        let subtitle = if let Some(a) = ann {
+            a.summary.chars().take(48).collect()
+        } else if let Some(shorts) = file_short_names.get(&f.id).filter(|v| !v.is_empty()) {
+            format!(
+                "{} · {}",
+                pretty_lang(&f.language),
+                shorts.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
+            )
+        } else {
+            pretty_lang(&f.language).to_string()
+        };
+
+        nodes_out.push(ViewerNode {
+            id: f.id.clone(),
+            parent: Some(parent_id),
+            label: f.name.clone(),
+            kind: "file".to_string(),
+            path: f.path.clone(),
+            subsystem: sub,
+            language: f.language.clone(),
+            subtitle,
+            role: if is_code_language(&f.language) {
+                "core".to_string()
+            } else if f.language == "markdown" {
+                "docs".to_string()
+            } else {
+                "infra".to_string()
+            },
+            connectivity_status: if in_d > 0 || out_d > 0 {
+                "connected".to_string()
+            } else {
+                "unlinked".to_string()
+            },
+            connectivity_note: if in_d > 0 || out_d > 0 {
+                format!("{in_d} incoming, {out_d} outgoing static dependency edges.")
+            } else {
+                "No direct file-level import edges in this view.".to_string()
+            },
+            in_dock: false,
+            file_count: 1,
+            in_degree: in_d,
+            out_degree: out_d,
+            internal_edges: 0,
+            rank_score: f.rank_score,
+            symbols: syms_out,
+            annotation: ann.map(|a| a.summary.clone()),
+            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
+            invariants: ann.map(|a| a.invariants.clone()).unwrap_or_default(),
+            stale: ann.map(|a| a.stale).unwrap_or(false),
+        });
+    }
+
+    // Emit only cross-subsystem DataChannels (>= 2 subsystems)
+    for ch in kept_channels {
+        let ann = annotations.get(&ch.id);
+        let touched = channel_subsystems
+            .get(ch.id.as_str())
+            .map(HashSet::len)
+            .unwrap_or(0);
+        nodes_out.push(ViewerNode {
+            id: ch.id.clone(),
+            parent: None,
+            label: ch.name.clone(),
+            kind: "data_channel".to_string(),
+            path: ch.path.clone(),
+            subsystem: ch.subsystem.clone(),
+            language: "channel".to_string(),
+            subtitle: format!("Cross-subsystem · {touched} subsystems"),
+            role: "channel".to_string(),
+            connectivity_status: "connected".to_string(),
+            connectivity_note: format!("Shared channel bridging {touched} distinct subsystems."),
+            in_dock: false,
+            file_count: 0,
+            in_degree: touched,
+            out_degree: 0,
+            internal_edges: 0,
+            rank_score: ch.rank_score,
+            symbols: Vec::new(),
+            annotation: ann.map(|a| a.summary.clone()),
+            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
+            invariants: ann.map(|a| a.invariants.clone()).unwrap_or_default(),
+            stale: ann.map(|a| a.stale).unwrap_or(false),
+        });
+    }
+
+    let total_internal: usize = sub_internal_edges.values().sum();
+    let auto_promote_files = connected_subsystems <= 1 && total_internal > 0;
 
     let root_name = identity
         .worktree_root
@@ -268,8 +912,11 @@ pub fn build_viewer_payload(
         file_count,
         total_nodes: raw_nodes.len(),
         total_edges: raw_edges.len(),
+        auto_promote_files,
+        shared_hubs,
         nodes: nodes_out,
         edges: edges_out,
+        overview_edges,
     })
 }
 
@@ -289,51 +936,32 @@ fn sanitize_mermaid_label(raw: &str) -> String {
         .collect()
 }
 
-/// Renders an executive vertical Mermaid `flowchart TD` diagram strictly capped to
-/// `<= MAX_MERMAID_NODES`, `<= MAX_MERMAID_EDGES`, and `<= MAX_MERMAID_BYTES`,
-/// safe for both GitHub README rendering and portrait mobile screens.
+/// Renders an executive vertical Mermaid `flowchart TD` diagram using the same clean 4-stage
+/// backbone projection (excluding dock/non-code nodes and redundant transitive shortcuts),
+/// strictly capped to `<= MAX_MERMAID_NODES`, `<= MAX_MERMAID_EDGES`, and `<= MAX_MERMAID_BYTES`.
 pub fn render_mermaid(payload: &ViewerPayload, max_nodes: usize) -> String {
     let node_cap = max_nodes.clamp(1, MAX_MERMAID_NODES);
 
-    // Select top-ranked subsystems first, plus cross-subsystem DataChannels (connecting >= 2 subsystems)
-    let mut node_to_sub_pre: HashMap<&str, &str> = HashMap::new();
-    for n in &payload.nodes {
-        if let Some(ref p) = n.parent {
-            node_to_sub_pre.insert(n.id.as_str(), p.as_str());
-        } else {
-            node_to_sub_pre.insert(n.id.as_str(), n.id.as_str());
-        }
-    }
-    let mut channel_subsystems: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for e in &payload.edges {
-        if e.source.starts_with("chan:") {
-            if let Some(&sub) = node_to_sub_pre.get(e.target.as_str()) {
-                if sub.starts_with("sub:") {
-                    channel_subsystems.entry(e.source.as_str()).or_default().insert(sub);
-                }
-            }
-        }
-        if e.target.starts_with("chan:") {
-            if let Some(&sub) = node_to_sub_pre.get(e.source.as_str()) {
-                if sub.starts_with("sub:") {
-                    channel_subsystems.entry(e.target.as_str()).or_default().insert(sub);
-                }
-            }
-        }
-    }
+    let dock_count = payload
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "subsystem" && n.in_dock)
+        .count();
 
     let mut top_nodes: Vec<&ViewerNode> = payload
         .nodes
         .iter()
-        .filter(|n| {
-            n.kind == "subsystem"
-                || (n.kind == "data_channel"
-                    && channel_subsystems
-                        .get(n.id.as_str())
-                        .map(|s| s.len() >= 2)
-                        .unwrap_or(false))
-        })
+        .filter(|n| (n.kind == "subsystem" && !n.in_dock) || n.kind == "data_channel")
         .collect();
+    // If every subsystem is standalone/unlinked (e.g. tiny repo), fall back to showing subsystems
+    if top_nodes.is_empty() {
+        top_nodes = payload
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "subsystem")
+            .collect();
+    }
+
     top_nodes.sort_by(|a, b| {
         let a_is_sub = a.kind == "subsystem";
         let b_is_sub = b.kind == "subsystem";
@@ -348,16 +976,6 @@ pub fn render_mermaid(payload: &ViewerPayload, max_nodes: usize) -> String {
     });
     let omitted_nodes = top_nodes.len().saturating_sub(node_cap);
     top_nodes.truncate(node_cap);
-
-    // Map every file/node ID to its owning subsystem/channel Mermaid ID
-    let mut node_to_sub: HashMap<&str, &str> = HashMap::new();
-    for n in &payload.nodes {
-        if let Some(ref p) = n.parent {
-            node_to_sub.insert(n.id.as_str(), p.as_str());
-        } else {
-            node_to_sub.insert(n.id.as_str(), n.id.as_str());
-        }
-    }
 
     let mut id_to_alias: HashMap<&str, String> = HashMap::new();
     let mut out = String::from("flowchart TD\n");
@@ -376,36 +994,44 @@ pub fn render_mermaid(payload: &ViewerPayload, max_nodes: usize) -> String {
         }
     }
 
-    // Aggregate inter-subsystem edges
-    let mut agg: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for e in &payload.edges {
-        let Some(&src_sub) = node_to_sub.get(e.source.as_str()) else {
-            continue;
-        };
-        let Some(&dst_sub) = node_to_sub.get(e.target.as_str()) else {
-            continue;
-        };
-        if src_sub == dst_sub {
-            continue;
-        }
-        let (Some(sa), Some(da)) = (id_to_alias.get(src_sub), id_to_alias.get(dst_sub)) else {
-            continue;
-        };
-        *agg.entry((sa.clone(), da.clone())).or_insert(0) += e.weight.max(1);
-    }
-
-    let mut ranked_edges: Vec<((String, String), usize)> = agg.into_iter().collect();
-    ranked_edges.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Use clean backbone edges (preferring non-transitive reduced backbone + cross-subsystem channels)
+    let has_non_transitive = payload
+        .overview_edges
+        .iter()
+        .any(|e| e.layer == "backbone" && !e.transitive);
+    let mut selected_edges: Vec<&OverviewEdge> = payload
+        .overview_edges
+        .iter()
+        .filter(|e| {
+            (e.layer == "backbone" && (!has_non_transitive || !e.transitive))
+                || e.layer == "channel"
+        })
+        .collect();
+    selected_edges.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.target.cmp(&b.target))
+    });
 
     let mut emitted_edges = 0usize;
-    for ((src, dst), weight) in ranked_edges {
+    for e in selected_edges {
         if emitted_edges >= MAX_MERMAID_EDGES {
             break;
         }
-        let line = if weight > 1 {
-            format!("  {src} -->|\"{weight} refs\"| {dst}\n")
+        let (Some(sa), Some(da)) = (
+            id_to_alias.get(e.source.as_str()),
+            id_to_alias.get(e.target.as_str()),
+        ) else {
+            continue;
+        };
+        let arrow = if e.bidirectional { "<-->" } else { "-->" };
+        let line = if e.bidirectional {
+            format!("  {sa} {arrow}|\"{} / {}\"| {da}\n", e.weight, e.reverse_weight)
+        } else if e.weight > 1 {
+            format!("  {sa} {arrow}|\"{} refs\"| {da}\n", e.weight)
         } else {
-            format!("  {src} --> {dst}\n")
+            format!("  {sa} {arrow} {da}\n")
         };
         if out.len() + line.len() > MAX_MERMAID_BYTES - 128 {
             break;
@@ -415,7 +1041,16 @@ pub fn render_mermaid(payload: &ViewerPayload, max_nodes: usize) -> String {
     }
 
     if omitted_nodes > 0 {
-        let comment = format!("  %% +{omitted_nodes} lower-rank subsystems omitted to stay readable\n");
+        let comment =
+            format!("  %% +{omitted_nodes} lower-rank subsystems omitted to stay readable\n");
+        if out.len() + comment.len() <= MAX_MERMAID_BYTES {
+            out.push_str(&comment);
+        }
+    }
+    if dock_count > 0 && !top_nodes.iter().all(|n| n.in_dock) {
+        let comment = format!(
+            "  %% +{dock_count} standalone/config/docs subsystems omitted from backbone diagram\n"
+        );
         if out.len() + comment.len() <= MAX_MERMAID_BYTES {
             out.push_str(&comment);
         }
@@ -675,5 +1310,215 @@ mod tests {
         assert!(html.contains("touch-action:none") || html.contains("touch-action: none"));
         assert!(!html.contains("</script><script>alert(1)</script>"));
         assert!(html.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn projection_applies_transitive_reduction_preserves_cycles_and_merges_bidirectional() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("graph.db");
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&db).unwrap();
+
+        let subs = ["sub_a", "sub_b", "sub_c", "sub_d", "sub_e"];
+        let mut files = Vec::new();
+        let mut nodes = Vec::new();
+        for s in subs {
+            let path = format!("{s}/lib.rs");
+            files.push(FileRecord {
+                path: path.clone(),
+                language: "rust".into(),
+                content_hash: format!("h_{s}"),
+                size_bytes: 50,
+                line_count: 5,
+                mtime_secs: 0,
+            });
+            nodes.push(NodeRecord {
+                id: format!("file:{path}"),
+                kind: NodeKind::File,
+                name: "lib.rs".into(),
+                path,
+                language: "rust".into(),
+                start_line: 1,
+                end_line: 5,
+                signature: String::new(),
+                doc: String::new(),
+                content_hash: format!("h_{s}"),
+                rank_score: 0.8,
+                subsystem: s.into(),
+            });
+        }
+
+        let edges = vec![
+            // Chain A -> B -> C plus redundant transitive shortcut A -> C
+            EdgeRecord {
+                src_id: "file:sub_a/lib.rs".into(),
+                dst_id: "file:sub_b/lib.rs".into(),
+                kind: EdgeKind::Imports,
+                confidence: Confidence::ResolvedAst,
+                metadata: String::new(),
+            },
+            // Parallel Calls edge between A -> B should merge into same backbone edge
+            EdgeRecord {
+                src_id: "file:sub_a/lib.rs".into(),
+                dst_id: "file:sub_b/lib.rs".into(),
+                kind: EdgeKind::Calls,
+                confidence: Confidence::HeuristicName,
+                metadata: String::new(),
+            },
+            EdgeRecord {
+                src_id: "file:sub_b/lib.rs".into(),
+                dst_id: "file:sub_c/lib.rs".into(),
+                kind: EdgeKind::Imports,
+                confidence: Confidence::ResolvedAst,
+                metadata: String::new(),
+            },
+            EdgeRecord {
+                src_id: "file:sub_a/lib.rs".into(),
+                dst_id: "file:sub_c/lib.rs".into(),
+                kind: EdgeKind::Imports,
+                confidence: Confidence::ResolvedAst,
+                metadata: String::new(),
+            },
+            // Mutual cycle D <-> E (must merge into 1 bidirectional edge, never marked transitive)
+            EdgeRecord {
+                src_id: "file:sub_d/lib.rs".into(),
+                dst_id: "file:sub_e/lib.rs".into(),
+                kind: EdgeKind::Imports,
+                confidence: Confidence::ResolvedAst,
+                metadata: String::new(),
+            },
+            EdgeRecord {
+                src_id: "file:sub_e/lib.rs".into(),
+                dst_id: "file:sub_d/lib.rs".into(),
+                kind: EdgeKind::Imports,
+                confidence: Confidence::ResolvedAst,
+                metadata: String::new(),
+            },
+        ];
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &edges)
+            .unwrap();
+
+        let payload = build_viewer_payload(&store, &id, "solo", 100).unwrap();
+
+        let ab = payload
+            .overview_edges
+            .iter()
+            .find(|e| e.source == "sub:sub_a" && e.target == "sub:sub_b" && e.layer == "backbone")
+            .expect("A->B backbone edge");
+        assert!(!ab.transitive);
+        assert!(ab.kinds_breakdown.iter().any(|(k, _)| k == "imports"));
+        assert!(ab.kinds_breakdown.iter().any(|(k, _)| k == "calls"));
+
+        let ac = payload
+            .overview_edges
+            .iter()
+            .find(|e| e.source == "sub:sub_a" && e.target == "sub:sub_c" && e.layer == "backbone")
+            .expect("A->C transitive edge preserved in payload");
+        assert!(ac.transitive, "A->C must be tagged transitive=true");
+
+        let cycle_edges: Vec<&OverviewEdge> = payload
+            .overview_edges
+            .iter()
+            .filter(|e| {
+                e.layer == "backbone"
+                    && ((e.source == "sub:sub_d" && e.target == "sub:sub_e")
+                        || (e.source == "sub:sub_e" && e.target == "sub:sub_d"))
+            })
+            .collect();
+        assert_eq!(cycle_edges.len(), 1, "Mutual D<->E must collapse to 1 edge");
+        assert!(cycle_edges[0].bidirectional);
+        assert!(cycle_edges[0].in_cycle);
+        assert!(!cycle_edges[0].transitive);
+    }
+
+    #[test]
+    fn projection_filters_single_subsystem_channels_and_classifies_dock_roles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("graph.db");
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&db).unwrap();
+
+        let files = vec![
+            FileRecord { path: "crates/cli/src/main.rs".into(), language: "rust".into(), content_hash: "1".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: "crates/svc/src/lib.rs".into(), language: "rust".into(), content_hash: "2".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: "crates/core/src/lib.rs".into(), language: "rust".into(), content_hash: "3".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: "viewer/src/a.js".into(), language: "javascript".into(), content_hash: "4".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: "viewer/src/b.js".into(), language: "javascript".into(), content_hash: "5".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: "skills/SKILL.md".into(), language: "markdown".into(), content_hash: "6".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: ".devcontainer/devcontainer.json".into(), language: "json".into(), content_hash: "7".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+        ];
+        let nodes = vec![
+            NodeRecord { id: "file:crates/cli/src/main.rs".into(), kind: NodeKind::File, name: "main.rs".into(), path: "crates/cli/src/main.rs".into(), language: "rust".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "1".into(), rank_score: 0.9, subsystem: "crates/cli".into() },
+            NodeRecord { id: "file:crates/svc/src/lib.rs".into(), kind: NodeKind::File, name: "lib.rs".into(), path: "crates/svc/src/lib.rs".into(), language: "rust".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "2".into(), rank_score: 0.8, subsystem: "crates/svc".into() },
+            NodeRecord { id: "file:crates/core/src/lib.rs".into(), kind: NodeKind::File, name: "lib.rs".into(), path: "crates/core/src/lib.rs".into(), language: "rust".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "3".into(), rank_score: 0.95, subsystem: "crates/core".into() },
+            NodeRecord { id: "file:viewer/src/a.js".into(), kind: NodeKind::File, name: "a.js".into(), path: "viewer/src/a.js".into(), language: "javascript".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "4".into(), rank_score: 0.5, subsystem: "viewer".into() },
+            NodeRecord { id: "file:viewer/src/b.js".into(), kind: NodeKind::File, name: "b.js".into(), path: "viewer/src/b.js".into(), language: "javascript".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "5".into(), rank_score: 0.5, subsystem: "viewer".into() },
+            NodeRecord { id: "file:skills/SKILL.md".into(), kind: NodeKind::File, name: "SKILL.md".into(), path: "skills/SKILL.md".into(), language: "markdown".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "6".into(), rank_score: 0.2, subsystem: "skills".into() },
+            NodeRecord { id: "file:.devcontainer/devcontainer.json".into(), kind: NodeKind::File, name: "devcontainer.json".into(), path: ".devcontainer/devcontainer.json".into(), language: "json".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "7".into(), rank_score: 0.2, subsystem: ".devcontainer".into() },
+            // Single-subsystem channel (must be filtered out)
+            NodeRecord { id: "chan:event:click".into(), kind: NodeKind::DataChannel, name: "event:click".into(), path: "channel/event/click".into(), language: "channel".into(), start_line: 1, end_line: 1, signature: String::new(), doc: String::new(), content_hash: String::new(), rank_score: 0.7, subsystem: "channel/event".into() },
+            // Cross-subsystem channel (must be kept)
+            NodeRecord { id: "chan:event:sync".into(), kind: NodeKind::DataChannel, name: "event:sync".into(), path: "channel/event/sync".into(), language: "channel".into(), start_line: 1, end_line: 1, signature: String::new(), doc: String::new(), content_hash: String::new(), rank_score: 0.7, subsystem: "channel/event".into() },
+        ];
+        let edges = vec![
+            EdgeRecord { src_id: "file:crates/cli/src/main.rs".into(), dst_id: "file:crates/svc/src/lib.rs".into(), kind: EdgeKind::Imports, confidence: Confidence::ResolvedAst, metadata: String::new() },
+            EdgeRecord { src_id: "file:crates/cli/src/main.rs".into(), dst_id: "file:crates/core/src/lib.rs".into(), kind: EdgeKind::Imports, confidence: Confidence::ResolvedAst, metadata: String::new() },
+            EdgeRecord { src_id: "file:crates/svc/src/lib.rs".into(), dst_id: "file:crates/core/src/lib.rs".into(), kind: EdgeKind::Imports, confidence: Confidence::ResolvedAst, metadata: String::new() },
+            // Internal-only edge inside viewer
+            EdgeRecord { src_id: "file:viewer/src/a.js".into(), dst_id: "file:viewer/src/b.js".into(), kind: EdgeKind::Imports, confidence: Confidence::ResolvedAst, metadata: String::new() },
+            // Local event inside viewer only
+            EdgeRecord { src_id: "file:viewer/src/a.js".into(), dst_id: "chan:event:click".into(), kind: EdgeKind::Subscribes, confidence: Confidence::HeuristicName, metadata: String::new() },
+            // Cross-subsystem event between cli and svc
+            EdgeRecord { src_id: "file:crates/cli/src/main.rs".into(), dst_id: "chan:event:sync".into(), kind: EdgeKind::Emits, confidence: Confidence::HeuristicName, metadata: String::new() },
+            EdgeRecord { src_id: "file:crates/svc/src/lib.rs".into(), dst_id: "chan:event:sync".into(), kind: EdgeKind::Subscribes, confidence: Confidence::HeuristicName, metadata: String::new() },
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+
+        let payload = build_viewer_payload(&store, &id, "solo", 100).unwrap();
+        assert!(!payload.nodes.iter().any(|n| n.id == "chan:event:click"), "Single-subsystem event channel must be filtered out");
+        assert!(payload.nodes.iter().any(|n| n.id == "chan:event:sync"), "Cross-subsystem event channel must be kept");
+
+        let find = |id: &str| payload.nodes.iter().find(|n| n.id == id).unwrap();
+        assert_eq!(find("sub:crates/cli").role, "entry");
+        assert!(!find("sub:crates/cli").in_dock);
+        assert_eq!(find("sub:crates/core").role, "shared");
+        assert!(!find("sub:crates/core").in_dock);
+        assert_eq!(find("sub:viewer").role, "standalone");
+        assert!(find("sub:viewer").in_dock);
+        assert_eq!(find("sub:viewer").internal_edges, 1);
+        assert_eq!(find("sub:skills").role, "docs");
+        assert!(find("sub:skills").in_dock);
+        assert_eq!(find("sub:.devcontainer").role, "infra");
+        assert!(find("sub:.devcontainer").in_dock);
+
+        // Mermaid must exclude dock nodes (.devcontainer, skills, viewer)
+        let mermaid = render_mermaid(&payload, 25);
+        assert!(!mermaid.contains(".devcontainer"));
+        assert!(!mermaid.contains("\"skills\""));
+    }
+
+    #[test]
+    fn projection_auto_promotes_files_for_single_subsystem_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("graph.db");
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&db).unwrap();
+
+        let files = vec![
+            FileRecord { path: "src/main.rs".into(), language: "rust".into(), content_hash: "1".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+            FileRecord { path: "src/app.rs".into(), language: "rust".into(), content_hash: "2".into(), size_bytes: 10, line_count: 2, mtime_secs: 0 },
+        ];
+        let nodes = vec![
+            NodeRecord { id: "file:src/main.rs".into(), kind: NodeKind::File, name: "main.rs".into(), path: "src/main.rs".into(), language: "rust".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "1".into(), rank_score: 0.9, subsystem: "src".into() },
+            NodeRecord { id: "file:src/app.rs".into(), kind: NodeKind::File, name: "app.rs".into(), path: "src/app.rs".into(), language: "rust".into(), start_line: 1, end_line: 2, signature: String::new(), doc: String::new(), content_hash: "2".into(), rank_score: 0.8, subsystem: "src".into() },
+        ];
+        let edges = vec![
+            EdgeRecord { src_id: "file:src/main.rs".into(), dst_id: "file:src/app.rs".into(), kind: EdgeKind::Imports, confidence: Confidence::ResolvedAst, metadata: String::new() },
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+
+        let payload = build_viewer_payload(&store, &id, "solo", 100).unwrap();
+        assert!(payload.auto_promote_files, "Single-subsystem repo with internal edges should auto-promote files");
     }
 }

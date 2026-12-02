@@ -10,6 +10,7 @@ authors.workspace = true
 anyhow.workspace = true
 codeatlas-core = { path = "../codeatlas-core" }
 flate2.workspace = true
+petgraph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
