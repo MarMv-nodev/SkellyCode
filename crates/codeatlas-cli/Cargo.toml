@@ -5,10 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+description = "Adaptive-scale polyglot codebase graph & architectural navigation engine for AI coding agents"
 
 [[bin]]
 name = "codeatlas"
 path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/codeatlas-{ target }{ archive-suffix }"
+bin-dir = "codeatlas{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 anyhow.workspace = true

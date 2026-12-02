@@ -1,0 +1,8 @@
+{
+  "name": "CodeAtlas Dev",
+  "image": "mcr.microsoft.com/devcontainers/rust:1",
+  "mounts": [
+    "source=codeatlas-cache-${devcontainerId},target=/home/vscode/.cache/codeatlas,type=volume"
+  ],
+  "updateContentCommand": "cargo build --release -p codeatlas-cli && ./target/release/codeatlas index --quiet || true"
+}

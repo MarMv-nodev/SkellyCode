@@ -28,6 +28,18 @@ pub enum Harness {
 }
 
 impl Harness {
+    pub fn all() -> [Self; 4] {
+        [Self::Antigravity, Self::Codex, Self::Claude, Self::Pi]
+    }
+
+    pub fn parse_many(s: &str) -> Result<Vec<Self>> {
+        if s.eq_ignore_ascii_case("all") {
+            Ok(Self::all().to_vec())
+        } else {
+            Ok(vec![Self::parse(s)?])
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "antigravity" | "agy" => Ok(Self::Antigravity),
@@ -685,5 +697,27 @@ mod tests {
         let reverted = fs::read_to_string(&real_mcp).unwrap();
         assert!(reverted.contains("\"keep\""));
         assert!(!reverted.contains("\"codeatlas\""));
+    }
+
+    #[test]
+    fn setup_all_and_uninstall_all_work_cleanly_across_four_harnesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let backups = tmp.path().join("backups");
+        let all = Harness::parse_many("all").unwrap();
+        assert_eq!(all.len(), 4);
+
+        for h in &all {
+            let p = resolve_harness_paths_with_home(*h, &home);
+            let res = run_setup(&p, "/usr/local/bin/codeatlas", false, &backups).unwrap();
+            assert!(res.contains("SETUP OK"));
+            assert!(p.skill_file.exists());
+            assert!(p.config_file.exists());
+        }
+        for h in &all {
+            let p = resolve_harness_paths_with_home(*h, &home);
+            let res = run_uninstall(&p, false).unwrap();
+            assert!(res.contains("UNINSTALLED"));
+        }
     }
 }

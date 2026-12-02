@@ -462,8 +462,7 @@ async fn main() -> Result<()> {
             dry_run,
             binary,
         } => {
-            let h = setup::Harness::parse(&harness)?;
-            let paths = setup::resolve_harness_paths(h)?;
+            let harnesses = setup::Harness::parse_many(&harness)?;
             let bin = match binary {
                 Some(b) => b,
                 None => std::env::current_exe()?
@@ -471,15 +470,20 @@ async fn main() -> Result<()> {
                     .to_string(),
             };
             let backups_root = base_data_dir()?.join("backups");
-            println!("{}", setup::run_setup(&paths, &bin, dry_run, &backups_root)?);
+            for h in harnesses {
+                let paths = setup::resolve_harness_paths(h)?;
+                println!("{}", setup::run_setup(&paths, &bin, dry_run, &backups_root)?);
+            }
         }
         Commands::Restore { backup_id, list } => {
             println!("{}", setup::run_restore(backup_id.as_deref(), list)?);
         }
         Commands::Uninstall { harness, dry_run } => {
-            let h = setup::Harness::parse(&harness)?;
-            let paths = setup::resolve_harness_paths(h)?;
-            println!("{}", setup::run_uninstall(&paths, dry_run)?);
+            let harnesses = setup::Harness::parse_many(&harness)?;
+            for h in harnesses {
+                let paths = setup::resolve_harness_paths(h)?;
+                println!("{}", setup::run_uninstall(&paths, dry_run)?);
+            }
         }
         Commands::Doctor { root } => {
             println!("{}", doctor::run_doctor(root.as_deref())?);
