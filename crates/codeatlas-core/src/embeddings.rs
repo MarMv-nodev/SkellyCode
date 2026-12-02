@@ -1,14 +1,7 @@
 //! Lazy on-demand local CPU embeddings (Tier 2 Massive repos) + Reciprocal Rank Fusion (RRF).
-//! - Tier 0 (Micro) and Tier 1 (Medium): ZERO downloads, ZERO embedding overhead.
-//! - Tier 2 (Massive, >5,000 files) or explicit `embeddings = "on"`: downloads a compact
-//!   Model2Vec static model (`minishlab/potion-base-8M`, 28.8 MB, gated=False) once into
-//!   `~/.cache/codeatlas/models/` and runs WordPiece + safetensors lookup in 100% pure Rust
-//!   (zero C++, zero ONNX Runtime, zero clang/g++, ~35-50 MB RAM, thousands of cards/sec on CPU).
 
 use crate::identity::base_cache_dir;
 use crate::model::{ScaleTier, SearchHit};
-#[cfg(test)]
-use crate::notes::atomic_write;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs;
@@ -18,8 +11,6 @@ use std::process::Command;
 pub const DEFAULT_LOCAL_MODEL: &str = "minishlab/potion-base-8M";
 pub const RRF_K: f64 = 60.0;
 
-/// Decides whether local embeddings should activate for a repository.
-/// In `auto` mode: strictly OFF for Micro/Medium repos (0 MB downloaded), ON for Massive Tier 2.
 pub fn should_activate_embeddings(tier: ScaleTier, policy: &str) -> bool {
     match policy.trim().to_ascii_lowercase().as_str() {
         "off" | "false" | "disabled" | "none" => false,
@@ -28,127 +19,59 @@ pub fn should_activate_embeddings(tier: ScaleTier, policy: &str) -> bool {
     }
 }
 
-pub fn models_cache_dir() -> Result<PathBuf> {
-    Ok(base_cache_dir()?.join("models"))
-}
+pub fn models_cache_dir() -> Result<PathBuf> { Ok(base_cache_dir()?.join("models")) }
 
 pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vec.len() * 4);
-    for &v in vec {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+    vec.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 pub fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 pub fn l2_normalize(vec: &mut [f32]) {
-    let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 1e-12 {
-        for v in vec.iter_mut() {
-            *v /= norm;
-        }
-    }
+    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-12 { for v in vec { *v /= norm; } }
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
+    if a.len() != b.len() || a.is_empty() { return 0.0; }
+    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+    for (&x, &y) in a.iter().zip(b) { dot += x * y; na += x * x; nb += y * y; }
     let denom = na.sqrt() * nb.sqrt();
     if denom > 1e-12 { dot / denom } else { 0.0 }
 }
 
-/// Fuses BM25 ranked hits with vector ranked `(entity_id, similarity)` results
-/// using Reciprocal Rank Fusion: `RRF(d) = 1/(k + r_bm25) + 1/(k + r_vec)`.
 pub fn rrf_fuse_hits(
-    bm25_hits: Vec<SearchHit>,
-    vec_ranked: &[(String, f32)],
-    extra_lookup: impl Fn(&str) -> Option<SearchHit>,
-    limit: usize,
+    bm25_hits: Vec<SearchHit>, vec_ranked: &[(String, f32)],
+    extra_lookup: impl Fn(&str) -> Option<SearchHit>, limit: usize,
 ) -> Vec<SearchHit> {
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    let mut hit_map: HashMap<String, SearchHit> = HashMap::new();
-
-    for (rank, hit) in bm25_hits.into_iter().enumerate() {
-        let contrib = 1.0 / (RRF_K + (rank as f64) + 1.0);
-        *scores.entry(hit.id.clone()).or_insert(0.0) += contrib;
-        hit_map.insert(hit.id.clone(), hit);
+    let (mut scores, mut map) = (HashMap::<String, f64>::new(), HashMap::<String, SearchHit>::new());
+    for (r, hit) in bm25_hits.into_iter().enumerate() {
+        *scores.entry(hit.id.clone()).or_default() += 1.0 / (RRF_K + r as f64 + 1.0);
+        map.insert(hit.id.clone(), hit);
     }
-
-    for (rank, (id, sim)) in vec_ranked.iter().enumerate() {
-        if *sim <= 0.08 {
-            continue;
-        }
-        let contrib = 1.0 / (RRF_K + (rank as f64) + 1.0);
-        *scores.entry(id.clone()).or_insert(0.0) += contrib;
-        if !hit_map.contains_key(id) {
-            if let Some(h) = extra_lookup(id) {
-                hit_map.insert(id.clone(), h);
-            }
+    for (r, (id, sim)) in vec_ranked.iter().enumerate() {
+        if *sim <= 0.08 { continue; }
+        *scores.entry(id.clone()).or_default() += 1.0 / (RRF_K + r as f64 + 1.0);
+        if !map.contains_key(id) {
+            if let Some(h) = extra_lookup(id) { map.insert(id.clone(), h); }
         }
     }
-
-    let mut fused: Vec<SearchHit> = hit_map
-        .into_values()
-        .map(|mut h| {
-            h.score = scores.get(&h.id).copied().unwrap_or(0.0);
-            h
-        })
-        .collect();
-    fused.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let mut fused: Vec<SearchHit> = map.into_values().map(|mut h| { h.score = scores[&h.id]; h }).collect();
+    fused.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     fused.truncate(limit);
     fused
 }
 
-fn model_slug(model_id: &str) -> String {
-    model_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 fn download_file_atomic(url: &str, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
     let tmp = dest.with_extension("download.tmp");
-    let output = Command::new("curl")
-        .args(["-fsSL", "--retry", "2", "-o"])
-        .arg(&tmp)
-        .arg(url)
-        .output()
-        .context("failed to execute `curl` to download embedding model; ensure curl is installed")?;
-    if !output.status.success() {
+    let out = Command::new("curl").args(["-fsSL", "--retry", "2", "-o"]).arg(&tmp).arg(url)
+        .output().context("failed to execute `curl` to download embedding model")?;
+    if !out.status.success() {
         let _ = fs::remove_file(&tmp);
-        bail!(
-            "failed downloading {url}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        bail!("failed downloading {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     fs::rename(&tmp, dest)?;
     Ok(())
@@ -156,204 +79,81 @@ fn download_file_atomic(url: &str, dest: &Path) -> Result<()> {
 
 /// Pure-Rust Model2Vec inference engine (WordPiece tokenizer + F32 safetensors lookup table).
 pub struct LocalEmbedder {
-    pub model_id: String,
-    vocab: HashMap<String, usize>,
-    subword_prefix: String,
-    unk_id: Option<usize>,
-    dims: usize,
-    vocab_size: usize,
-    weights: Vec<f32>,
+    pub model_id: String, vocab: HashMap<String, usize>, subword_prefix: String,
+    unk_id: Option<usize>, dims: usize, vocab_size: usize, weights: Vec<f32>,
 }
 
 impl LocalEmbedder {
-    /// Loads a Model2Vec model from `~/.cache/codeatlas/models/<slug>/`, downloading
-    /// `tokenizer.json` + `model.safetensors` from HuggingFace once on demand if missing.
     pub fn load_or_download(model_id: &str) -> Result<Self> {
-        let dir = models_cache_dir()?.join(model_slug(model_id));
-        let tok_path = dir.join("tokenizer.json");
-        let weights_path = dir.join("model.safetensors");
-
-        if !tok_path.exists() {
-            let url = format!("https://huggingface.co/{model_id}/resolve/main/tokenizer.json");
-            download_file_atomic(&url, &tok_path)?;
+        let slug: String = model_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+        let dir = models_cache_dir()?.join(slug);
+        for fname in ["tokenizer.json", "model.safetensors"] {
+            let p = dir.join(fname);
+            if !p.exists() { download_file_atomic(&format!("https://huggingface.co/{model_id}/resolve/main/{fname}"), &p)?; }
         }
-        if !weights_path.exists() {
-            let url = format!("https://huggingface.co/{model_id}/resolve/main/model.safetensors");
-            download_file_atomic(&url, &weights_path)?;
-        }
-
         Self::load_from_dir(model_id, &dir)
     }
 
     pub fn load_from_dir(model_id: &str, dir: &Path) -> Result<Self> {
-        let tok_raw = fs::read_to_string(dir.join("tokenizer.json"))
-            .context("failed reading tokenizer.json")?;
-        let tok_json: serde_json::Value =
-            serde_json::from_str(&tok_raw).context("invalid tokenizer.json")?;
-        let model_obj = tok_json
-            .get("model")
-            .context("tokenizer.json missing `model` object")?;
-
-        let subword_prefix = model_obj
-            .get("continuing_subword_prefix")
-            .and_then(|v| v.as_str())
-            .unwrap_or("##")
-            .to_string();
-
-        let mut vocab = HashMap::new();
-        if let Some(obj) = model_obj.get("vocab").and_then(|v| v.as_object()) {
-            vocab.reserve(obj.len());
-            for (k, v) in obj {
-                if let Some(id) = v.as_u64() {
-                    vocab.insert(k.clone(), id as usize);
-                }
-            }
-        } else {
-            bail!("unsupported tokenizer.json vocab format (expected WordPiece map)");
-        }
+        let tok: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("tokenizer.json")).context("failed reading tokenizer.json")?).context("invalid tokenizer.json")?;
+        let model_obj = tok.get("model").context("tokenizer.json missing `model` object")?;
+        let subword_prefix = model_obj.get("continuing_subword_prefix").and_then(|v| v.as_str()).unwrap_or("##").to_string();
+        let vocab_obj = model_obj.get("vocab").and_then(|v| v.as_object()).context("unsupported tokenizer.json vocab format")?;
+        let vocab: HashMap<String, usize> = vocab_obj.iter().filter_map(|(k, v)| v.as_u64().map(|id| (k.clone(), id as usize))).collect();
         let unk_id = vocab.get("[UNK]").copied();
 
-        // Parse safetensors binary layout: [8-byte LE header len][UTF-8 JSON header][tensor bytes]
-        let raw = fs::read(dir.join("model.safetensors"))
-            .context("failed reading model.safetensors")?;
-        if raw.len() < 16 {
-            bail!("corrupt model.safetensors (too small)");
-        }
-        let hdr_len = u64::from_le_bytes(raw[0..8].try_into()?) as usize;
-        let data_start = 8usize
-            .checked_add(hdr_len)
-            .context("overflow in safetensors header length")?;
-        if data_start > raw.len() {
-            bail!("corrupt model.safetensors (header exceeds file size)");
-        }
-        let hdr: serde_json::Value = serde_json::from_slice(&raw[8..data_start])
-            .context("invalid safetensors JSON header")?;
-        let emb_meta = hdr
-            .get("embeddings")
-            .context("safetensors missing `embeddings` tensor")?;
-        let dtype = emb_meta
-            .get("dtype")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if dtype != "F32" {
-            bail!("unsupported embeddings dtype '{dtype}' (expected F32)");
-        }
-        let shape = emb_meta
-            .get("shape")
-            .and_then(|v| v.as_array())
-            .context("embeddings tensor missing shape")?;
-        if shape.len() != 2 {
-            bail!("expected 2D embeddings tensor");
-        }
-        let vocab_size = shape[0].as_u64().context("invalid vocab_size")? as usize;
-        let dims = shape[1].as_u64().context("invalid dims")? as usize;
-        let offsets = emb_meta
-            .get("data_offsets")
-            .and_then(|v| v.as_array())
-            .context("embeddings tensor missing data_offsets")?;
-        let off_start = offsets[0].as_u64().context("invalid start offset")? as usize;
-        let off_end = offsets[1].as_u64().context("invalid end offset")? as usize;
+        let raw = fs::read(dir.join("model.safetensors")).context("failed reading model.safetensors")?;
+        if raw.len() < 16 { bail!("corrupt model.safetensors (too small)"); }
+        let data_start = 8usize.checked_add(u64::from_le_bytes(raw[0..8].try_into()?) as usize).context("safetensors header overflow")?;
+        if data_start > raw.len() { bail!("corrupt model.safetensors (header exceeds file size)"); }
+        let hdr: serde_json::Value = serde_json::from_slice(&raw[8..data_start]).context("invalid safetensors JSON header")?;
+        let emb = hdr.get("embeddings").context("safetensors missing `embeddings` tensor")?;
+        let dtype = emb.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
+        if dtype != "F32" { bail!("unsupported embeddings dtype '{dtype}' (expected F32)"); }
+        let shape = emb.get("shape").and_then(|v| v.as_array()).filter(|a| a.len() == 2).context("expected 2D embeddings tensor")?;
+        let (vocab_size, dims) = (shape[0].as_u64().context("vocab_size")? as usize, shape[1].as_u64().context("dims")? as usize);
+        let offs = emb.get("data_offsets").and_then(|v| v.as_array()).context("missing data_offsets")?;
+        let (s, e) = (offs[0].as_u64().context("off0")? as usize, offs[1].as_u64().context("off1")? as usize);
+        let slice = raw.get(data_start + s..data_start + e).context("safetensors data_offsets out of bounds")?;
+        if slice.len() != vocab_size * dims * 4 { bail!("embeddings byte length mismatch"); }
 
-        let slice = raw
-            .get(data_start + off_start..data_start + off_end)
-            .context("safetensors data_offsets out of bounds")?;
-        let expected_bytes = vocab_size * dims * 4;
-        if slice.len() != expected_bytes {
-            bail!(
-                "embeddings byte length mismatch: got {}, expected {expected_bytes}",
-                slice.len()
-            );
-        }
-
-        let mut weights = Vec::with_capacity(vocab_size * dims);
-        for chunk in slice.chunks_exact(4) {
-            weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-
-        Ok(Self {
-            model_id: model_id.to_string(),
-            vocab,
-            subword_prefix,
-            unk_id,
-            dims,
-            vocab_size,
-            weights,
-        })
+        Ok(Self { model_id: model_id.into(), vocab, subword_prefix, unk_id, dims, vocab_size, weights: decode_f32_blob(slice) })
     }
 
-    pub fn dims(&self) -> usize {
-        self.dims
-    }
+    pub fn dims(&self) -> usize { self.dims }
 
-    /// Greedy longest-match WordPiece tokenization for lowercase/code-tokenized text.
     fn tokenize_ids(&self, text: &str) -> Vec<usize> {
         let mut ids = Vec::new();
-        for raw_word in text.split(|c: char| !c.is_alphanumeric()) {
-            if raw_word.is_empty() {
-                continue;
-            }
-            let lower = raw_word.to_ascii_lowercase();
-            if let Some(&id) = self.vocab.get(&lower) {
-                ids.push(id);
-                continue;
-            }
-            // Greedy longest-match WordPiece splitting
+        for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            let lower = w.to_ascii_lowercase();
+            if let Some(&id) = self.vocab.get(&lower) { ids.push(id); continue; }
             let chars: Vec<char> = lower.chars().collect();
-            let mut start = 0usize;
-            let mut word_ids = Vec::new();
-            let mut matched_all = true;
+            let (mut start, mut word_ids, mut ok) = (0, Vec::new(), true);
             while start < chars.len() {
-                let mut end = chars.len();
-                let mut found = None;
-                while end > start {
+                let found = (start + 1..=chars.len()).rev().find_map(|end| {
                     let piece: String = chars[start..end].iter().collect();
-                    let candidate = if start == 0 {
-                        piece
-                    } else {
-                        format!("{}{piece}", self.subword_prefix)
-                    };
-                    if let Some(&id) = self.vocab.get(&candidate) {
-                        found = Some((id, end));
-                        break;
-                    }
-                    end -= 1;
-                }
-                if let Some((id, next_start)) = found {
-                    word_ids.push(id);
-                    start = next_start;
-                } else {
-                    matched_all = false;
-                    break;
-                }
+                    let cand = if start == 0 { piece } else { format!("{}{piece}", self.subword_prefix) };
+                    self.vocab.get(&cand).map(|&id| (id, end))
+                });
+                if let Some((id, next)) = found { word_ids.push(id); start = next; } else { ok = false; break; }
             }
-            if matched_all {
-                ids.extend(word_ids);
-            } else if let Some(u) = self.unk_id {
-                ids.push(u);
-            }
+            if ok { ids.extend(word_ids); } else if let Some(u) = self.unk_id { ids.push(u); }
         }
         ids
     }
 
     pub fn embed_one(&self, text: &str) -> Vec<f32> {
-        let ids = self.tokenize_ids(text);
         let mut acc = vec![0.0f32; self.dims];
         let mut count = 0usize;
-        for id in ids {
+        for id in self.tokenize_ids(text) {
             if id < self.vocab_size {
-                let base = id * self.dims;
-                let row = &self.weights[base..base + self.dims];
-                for (a, &w) in acc.iter_mut().zip(row.iter()) {
-                    *a += w;
-                }
+                for (a, &w) in acc.iter_mut().zip(&self.weights[id * self.dims..(id + 1) * self.dims]) { *a += w; }
                 count += 1;
             }
         }
         if count > 0 {
             let inv = 1.0 / count as f32;
-            for a in &mut acc {
-                *a *= inv;
-            }
+            for a in &mut acc { *a *= inv; }
             l2_normalize(&mut acc);
         }
         acc
@@ -365,132 +165,56 @@ impl LocalEmbedder {
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            total += dir_size_bytes(&p);
-        } else if let Ok(m) = entry.metadata() {
-            total += m.len();
-        }
-    }
-    total
-}
-
-/// Saves a tiny synthetic safetensors+tokenizer pair (used in unit tests).
-#[cfg(test)]
-fn write_synthetic_model(dir: &Path) {
-    fs::create_dir_all(dir).unwrap();
-    let tok = serde_json::json!({
-        "model": {
-            "type": "WordPiece",
-            "continuing_subword_prefix": "##",
-            "vocab": {
-                "[UNK]": 0,
-                "grass": 1,
-                "foliage": 2,
-                "vehicle": 3,
-                "##bend": 4
-            }
-        }
-    });
-    atomic_write(&dir.join("tokenizer.json"), tok.to_string().as_bytes()).unwrap();
-
-    // 5 x 4 F32 matrix where "grass" and "foliage" point in nearly identical directions
-    let rows: [[f32; 4]; 5] = [
-        [0.0, 0.0, 0.0, 1.0],
-        [0.95, 0.30, 0.0, 0.0],
-        [0.92, 0.38, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.85, 0.50, 0.0, 0.0],
-    ];
-    let mut tensor_bytes = Vec::new();
-    for r in rows {
-        for f in r {
-            tensor_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-    }
-    let hdr = serde_json::json!({
-        "embeddings": {
-            "dtype": "F32",
-            "shape": [5, 4],
-            "data_offsets": [0, tensor_bytes.len()]
-        }
-    })
-    .to_string();
-    let mut file_bytes = Vec::new();
-    file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-    file_bytes.extend_from_slice(hdr.as_bytes());
-    file_bytes.extend_from_slice(&tensor_bytes);
-    atomic_write(&dir.join("model.safetensors"), &file_bytes).unwrap();
+    let Ok(rd) = fs::read_dir(dir) else { return 0; };
+    rd.flatten().map(|e| {
+        let p = e.path();
+        if p.is_dir() { dir_size_bytes(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }
+    }).sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::atomic_write;
 
     fn mk_hit(id: &str, name: &str, score: f64) -> SearchHit {
         SearchHit {
-            id: id.into(),
-            kind: "file".into(),
-            name: name.into(),
-            path: format!("src/{name}"),
-            start_line: 1,
-            end_line: 10,
-            signature: String::new(),
-            score,
-            subsystem: "src".into(),
-            annotation_summary: None,
-            annotation_stale: false,
+            id: id.into(), kind: "file".into(), name: name.into(), path: format!("src/{name}"),
+            start_line: 1, end_line: 10, signature: String::new(), score, subsystem: "src".into(),
+            annotation_summary: None, annotation_stale: false,
         }
     }
 
     #[test]
     fn auto_policy_keeps_tier0_and_tier1_at_zero_downloads() {
-        assert!(!should_activate_embeddings(ScaleTier::Micro, "auto"));
-        assert!(!should_activate_embeddings(ScaleTier::Medium, "auto"));
-        assert!(should_activate_embeddings(ScaleTier::Massive, "auto"));
-        assert!(should_activate_embeddings(ScaleTier::Micro, "on"));
-        assert!(!should_activate_embeddings(ScaleTier::Massive, "off"));
+        assert!(!should_activate_embeddings(ScaleTier::Micro, "auto") && !should_activate_embeddings(ScaleTier::Medium, "auto"));
+        assert!(should_activate_embeddings(ScaleTier::Massive, "auto") && should_activate_embeddings(ScaleTier::Micro, "on") && !should_activate_embeddings(ScaleTier::Massive, "off"));
     }
 
     #[test]
     fn pure_rust_model2vec_loader_tokenizes_and_ranks_semantics() {
         let tmp = tempfile::tempdir().unwrap();
-        write_synthetic_model(tmp.path());
+        let tok = serde_json::json!({"model":{"type":"WordPiece","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"grass":1,"foliage":2,"vehicle":3,"##bend":4}}});
+        atomic_write(&tmp.path().join("tokenizer.json"), tok.to_string().as_bytes()).unwrap();
+        let rows: [[f32; 4]; 5] = [[0.,0.,0.,1.],[0.95,0.3,0.,0.],[0.92,0.38,0.,0.],[0.,0.,1.,0.],[0.85,0.5,0.,0.]];
+        let tensor: Vec<u8> = rows.into_iter().flatten().flat_map(f32::to_le_bytes).collect();
+        let hdr = serde_json::json!({"embeddings":{"dtype":"F32","shape":[5,4],"data_offsets":[0,tensor.len()]}}).to_string();
+        let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(hdr.as_bytes()); bytes.extend_from_slice(&tensor);
+        atomic_write(&tmp.path().join("model.safetensors"), &bytes).unwrap();
+
         let emb = LocalEmbedder::load_from_dir("test-model", tmp.path()).unwrap();
         assert_eq!(emb.dims(), 4);
-
-        let v_grass = emb.embed_one("grass");
-        let v_foliage = emb.embed_one("foliagebend");
-        let v_vehicle = emb.embed_one("vehicle");
-        assert!(cosine_similarity(&v_grass, &v_foliage) > 0.9);
-        assert!(cosine_similarity(&v_grass, &v_vehicle) < 0.1);
+        assert!(cosine_similarity(&emb.embed_one("grass"), &emb.embed_one("foliagebend")) > 0.9);
+        assert!(cosine_similarity(&emb.embed_one("grass"), &emb.embed_one("vehicle")) < 0.1);
     }
 
     #[test]
     fn rrf_fusion_boosts_consensus_and_surfaces_semantic_only_hits() {
-        let bm25 = vec![
-            mk_hit("file:a.rs", "a.rs", 10.0),
-            mk_hit("file:b.rs", "b.rs", 8.0),
-        ];
-        let vec_hits = vec![
-            ("file:b.rs".to_string(), 0.85),
-            ("file:foliage.rs".to_string(), 0.82),
-        ];
         let fused = rrf_fuse_hits(
-            bm25,
-            &vec_hits,
-            |id| {
-                if id == "file:foliage.rs" {
-                    Some(mk_hit("file:foliage.rs", "foliage.rs", 0.0))
-                } else {
-                    None
-                }
-            },
+            vec![mk_hit("file:a.rs", "a.rs", 10.0), mk_hit("file:b.rs", "b.rs", 8.0)],
+            &[("file:b.rs".into(), 0.85), ("file:foliage.rs".into(), 0.82)],
+            |id| (id == "file:foliage.rs").then(|| mk_hit("file:foliage.rs", "foliage.rs", 0.0)),
             5,
         );
         assert_eq!(fused[0].id, "file:b.rs");

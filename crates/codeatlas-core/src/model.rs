@@ -2,34 +2,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ScaleTier {
-    Micro,
-    Medium,
-    Massive,
-}
+pub enum ScaleTier { Micro, Medium, Massive }
 
 impl ScaleTier {
-    pub fn from_file_count(count: usize) -> Self {
-        if count < 100 {
-            Self::Micro
-        } else if count <= 5_000 {
-            Self::Medium
-        } else {
-            Self::Massive
-        }
+    pub fn from_file_count(n: usize) -> Self {
+        if n < 100 { Self::Micro } else if n <= 5_000 { Self::Medium } else { Self::Massive }
     }
-
     pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Micro => "tier0_micro",
-            Self::Medium => "tier1_medium",
-            Self::Massive => "tier2_massive",
-        }
+        match self { Self::Micro => "tier0_micro", Self::Medium => "tier1_medium", Self::Massive => "tier2_massive" }
     }
-
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
-            "tier0_micro" | "micro" => Self::Micro,
             "tier1_medium" | "medium" => Self::Medium,
             "tier2_massive" | "massive" => Self::Massive,
             _ => Self::Micro,
@@ -39,107 +22,62 @@ impl ScaleTier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NodeKind {
-    Repo,
-    Subsystem,
-    Directory,
-    File,
-    Type,
-    Callable,
-    DataChannel,
-}
+pub enum NodeKind { Repo, Subsystem, Directory, File, Type, Callable, DataChannel }
 
 impl NodeKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Repo => "repo",
-            Self::Subsystem => "subsystem",
-            Self::Directory => "directory",
-            Self::File => "file",
-            Self::Type => "type",
-            Self::Callable => "callable",
-            Self::DataChannel => "data_channel",
+            Self::Repo => "repo", Self::Subsystem => "subsystem", Self::Directory => "directory",
+            Self::File => "file", Self::Type => "type", Self::Callable => "callable", Self::DataChannel => "data_channel",
         }
     }
-
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "repo" => Some(Self::Repo),
-            "subsystem" | "domain" => Some(Self::Subsystem),
-            "directory" | "dir" => Some(Self::Directory),
-            "file" => Some(Self::File),
-            "type" | "class" | "struct" | "enum" | "trait" | "interface" => Some(Self::Type),
-            "callable" | "function" | "method" | "fn" => Some(Self::Callable),
-            "data_channel" | "channel" | "config" | "event" => Some(Self::DataChannel),
-            _ => None,
-        }
+        Some(match s.to_ascii_lowercase().as_str() {
+            "repo" => Self::Repo,
+            "subsystem" | "domain" => Self::Subsystem,
+            "directory" | "dir" => Self::Directory,
+            "file" => Self::File,
+            "type" | "class" | "struct" | "enum" | "trait" | "interface" => Self::Type,
+            "callable" | "function" | "method" | "fn" => Self::Callable,
+            "data_channel" | "channel" | "config" | "event" => Self::DataChannel,
+            _ => return None,
+        })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EdgeKind {
-    Contains,
-    Imports,
-    Extends,
-    Implements,
-    Calls,
-    ReadsWrites,
-    Emits,
-    Subscribes,
-    Configures,
-}
+pub enum EdgeKind { Contains, Imports, Extends, Implements, Calls, ReadsWrites, Emits, Subscribes, Configures }
 
 impl EdgeKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Contains => "contains",
-            Self::Imports => "imports",
-            Self::Extends => "extends",
-            Self::Implements => "implements",
-            Self::Calls => "calls",
-            Self::ReadsWrites => "reads_writes",
-            Self::Emits => "emits",
-            Self::Subscribes => "subscribes",
-            Self::Configures => "configures",
+            Self::Contains => "contains", Self::Imports => "imports", Self::Extends => "extends",
+            Self::Implements => "implements", Self::Calls => "calls", Self::ReadsWrites => "reads_writes",
+            Self::Emits => "emits", Self::Subscribes => "subscribes", Self::Configures => "configures",
         }
     }
-
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "contains" => Some(Self::Contains),
-            "imports" => Some(Self::Imports),
-            "extends" => Some(Self::Extends),
-            "implements" => Some(Self::Implements),
-            "calls" => Some(Self::Calls),
-            "reads_writes" => Some(Self::ReadsWrites),
-            "emits" => Some(Self::Emits),
-            "subscribes" => Some(Self::Subscribes),
-            "configures" => Some(Self::Configures),
-            _ => None,
-        }
+        Some(match s.to_ascii_lowercase().as_str() {
+            "contains" => Self::Contains, "imports" => Self::Imports, "extends" => Self::Extends,
+            "implements" => Self::Implements, "calls" => Self::Calls, "reads_writes" => Self::ReadsWrites,
+            "emits" => Self::Emits, "subscribes" => Self::Subscribes, "configures" => Self::Configures,
+            _ => return None,
+        })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Confidence {
-    ExactScip,
-    ResolvedAst,
-    HeuristicName,
-    DynamicUncertain,
-}
+pub enum Confidence { ExactScip, ResolvedAst, HeuristicName, DynamicUncertain }
 
 impl Confidence {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::ExactScip => "exact_scip",
-            Self::ResolvedAst => "resolved_ast",
-            Self::HeuristicName => "heuristic_name",
-            Self::DynamicUncertain => "dynamic_uncertain",
+            Self::ExactScip => "exact_scip", Self::ResolvedAst => "resolved_ast",
+            Self::HeuristicName => "heuristic_name", Self::DynamicUncertain => "dynamic_uncertain",
         }
     }
-
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
             "exact_scip" => Self::ExactScip,
@@ -150,48 +88,9 @@ impl Confidence {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileRecord {
-    pub path: String,
-    pub language: String,
-    pub content_hash: String,
-    pub size_bytes: u64,
-    pub line_count: u32,
-    pub mtime_secs: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeRecord {
-    pub id: String,
-    pub kind: NodeKind,
-    pub name: String,
-    pub path: String,
-    pub language: String,
-    pub start_line: u32,
-    pub end_line: u32,
-    pub signature: String,
-    pub doc: String,
-    pub content_hash: String,
-    pub rank_score: f64,
-    pub subsystem: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EdgeRecord {
-    pub src_id: String,
-    pub dst_id: String,
-    pub kind: EdgeKind,
-    pub confidence: Confidence,
-    pub metadata: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TraverseDirection {
-    Outgoing,
-    Incoming,
-    Both,
-}
+pub enum TraverseDirection { Outgoing, Incoming, Both }
 
 impl TraverseDirection {
     pub fn parse(s: &str) -> Self {
@@ -203,91 +102,123 @@ impl TraverseDirection {
     }
 }
 
+/// Shared canonical subsystem classifier for file and directory paths.
+pub fn subsystem_of(rel_path: &str, is_dir: bool) -> String {
+    if rel_path.is_empty() || rel_path == "." { return "root".into(); }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let min_parts = if is_dir { 2 } else { 3 };
+    if parts.len() >= min_parts
+        && matches!(parts[0], "crates" | "packages" | "services" | "apps" | "libs" | "engine" | "src")
+    {
+        format!("{}/{}", parts[0], parts[1])
+    } else if is_dir || parts.len() >= 2 {
+        parts[0].to_string()
+    } else {
+        "root".into()
+    }
+}
+
+/// Zero-dependency RFC 4648 Base64 encoder shared by Vault HTTP auth and HTML asset embedding.
+pub fn base64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for c in input.chunks(3) {
+        let v = ((c[0] as u32) << 16)
+            | ((*c.get(1).unwrap_or(&0) as u32) << 8)
+            | (*c.get(2).unwrap_or(&0) as u32);
+        out.push(T[((v >> 18) & 63) as usize] as char);
+        out.push(T[((v >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[((v >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(v & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub path: String, pub language: String, pub content_hash: String,
+    pub size_bytes: u64, pub line_count: u32, pub mtime_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub id: String, pub kind: NodeKind, pub name: String, pub path: String,
+    pub language: String, pub start_line: u32, pub end_line: u32,
+    pub signature: String, pub doc: String, pub content_hash: String,
+    pub rank_score: f64, pub subsystem: String,
+}
+
+impl NodeRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn simple(
+        id: impl Into<String>, kind: NodeKind, name: impl Into<String>, path: impl Into<String>,
+        language: impl Into<String>, content_hash: impl Into<String>, rank_score: f64, subsystem: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(), kind, name: name.into(), path: path.into(), language: language.into(),
+            start_line: 1, end_line: 1, signature: String::new(), doc: String::new(),
+            content_hash: content_hash.into(), rank_score, subsystem: subsystem.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRecord {
+    pub src_id: String, pub dst_id: String, pub kind: EdgeKind,
+    pub confidence: Confidence, pub metadata: String,
+}
+
+impl EdgeRecord {
+    pub fn new(
+        src: impl Into<String>, dst: impl Into<String>, kind: EdgeKind,
+        confidence: Confidence, metadata: impl Into<String>,
+    ) -> Self {
+        Self { src_id: src.into(), dst_id: dst.into(), kind, confidence, metadata: metadata.into() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
-    pub id: String,
-    pub kind: String,
-    pub name: String,
-    pub path: String,
-    pub start_line: u32,
-    pub end_line: u32,
-    pub signature: String,
-    pub score: f64,
-    pub subsystem: String,
-    pub annotation_summary: Option<String>,
-    pub annotation_stale: bool,
+    pub id: String, pub kind: String, pub name: String, pub path: String,
+    pub start_line: u32, pub end_line: u32, pub signature: String, pub score: f64,
+    pub subsystem: String, pub annotation_summary: Option<String>, pub annotation_stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraverseItem {
-    pub depth: u32,
-    pub direction: String,
-    pub edge_kind: String,
-    pub confidence: String,
-    pub node_id: String,
-    pub node_kind: String,
-    pub name: String,
-    pub path: String,
-    pub start_line: u32,
-    pub signature: String,
-    pub in_degree: u32,
+    pub depth: u32, pub direction: String, pub edge_kind: String, pub confidence: String,
+    pub node_id: String, pub node_kind: String, pub name: String, pub path: String,
+    pub start_line: u32, pub signature: String, pub in_degree: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraverseReport {
-    pub root_id: String,
-    pub root_name: String,
-    pub root_path: String,
-    pub items: Vec<TraverseItem>,
-    pub omitted_count: usize,
-    pub has_uncertain_edges: bool,
+    pub root_id: String, pub root_name: String, pub root_path: String,
+    pub items: Vec<TraverseItem>, pub omitted_count: usize, pub has_uncertain_edges: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectorySummary {
-    pub path: String,
-    pub file_count: usize,
-    pub symbol_count: usize,
-    pub annotation: Option<String>,
-    pub stale: bool,
-    pub key_files: Vec<FileOutline>,
+    pub path: String, pub file_count: usize, pub symbol_count: usize,
+    pub annotation: Option<String>, pub stale: bool, pub key_files: Vec<FileOutline>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileOutline {
-    pub path: String,
-    pub language: String,
-    pub line_count: u32,
-    pub symbols: Vec<String>,
+    pub path: String, pub language: String, pub line_count: u32, pub symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewReport {
-    pub project_id: String,
-    pub root_path: String,
-    pub scale_tier: ScaleTier,
-    pub persistence_mode: String,
-    pub file_count: usize,
-    pub node_count: usize,
-    pub edge_count: usize,
-    pub languages: Vec<(String, usize)>,
-    pub directories: Vec<DirectorySummary>,
-    pub total_dirs: usize,
-    pub annotated_count: usize,
-    pub stale_annotations: Vec<String>,
-    pub truncated: bool,
+    pub project_id: String, pub root_path: String, pub scale_tier: ScaleTier,
+    pub persistence_mode: String, pub file_count: usize, pub node_count: usize,
+    pub edge_count: usize, pub languages: Vec<(String, usize)>, pub directories: Vec<DirectorySummary>,
+    pub total_dirs: usize, pub annotated_count: usize, pub stale_annotations: Vec<String>, pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticAnnotation {
-    pub target_id: String,
-    pub source_layer: String,
-    pub summary: String,
-    pub tags: Vec<String>,
-    pub invariants: Vec<String>,
-    pub content_hash: String,
-    pub lamport: u64,
-    pub machine_id: String,
-    pub updated_at: String,
-    pub stale: bool,
+    pub target_id: String, pub source_layer: String, pub summary: String,
+    pub tags: Vec<String>, pub invariants: Vec<String>, pub content_hash: String,
+    pub lamport: u64, pub machine_id: String, pub updated_at: String, pub stale: bool,
 }
