@@ -1,15 +1,13 @@
 {
   "name": "codeatlas-viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Self-contained offline Cytoscape.js viewer bundle for CodeAtlas",
+  "description": "Self-contained offline ELK.js orthogonal SVG architecture viewer for CodeAtlas",
   "scripts": {
-    "build": "esbuild src/app.js --bundle --minify --target=es2020 --outfile=../crates/codeatlas-view/assets/viewer.bundle.js --metafile=dist/meta-js.json && esbuild src/style.css --bundle --minify --outfile=../crates/codeatlas-view/assets/viewer.bundle.css"
+    "build": "esbuild src/app.js --bundle --minify --target=es2020 --outfile=../crates/codeatlas-view/assets/viewer.bundle.js && esbuild src/style.css --bundle --minify --outfile=../crates/codeatlas-view/assets/viewer.bundle.css && cp node_modules/elkjs/lib/elk-worker.min.js ../crates/codeatlas-view/assets/elk-worker.min.js"
   },
   "dependencies": {
-    "cytoscape": "^3.30.4",
-    "cytoscape-dagre": "^2.5.0",
-    "dagre": "^0.8.5"
+    "elkjs": "0.12.2"
   },
   "devDependencies": {
     "esbuild": "^0.25.0"

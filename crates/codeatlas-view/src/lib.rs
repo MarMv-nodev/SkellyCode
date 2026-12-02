@@ -15,6 +15,7 @@ pub const MAX_MERMAID_BYTES: usize = 10_000;
 
 static VIEWER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.js.gz"));
 static VIEWER_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.css.gz"));
+static ELK_WORKER_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elk-worker.min.js.gz"));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewerNode {
@@ -176,6 +177,14 @@ fn has_alternate_scc_path(adj: &[HashSet<usize>], start: usize, target: usize) -
     false
 }
 
+fn plural(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("{n} {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
 fn classify_subsystem_role(
     sub_name: &str,
     dominant_lang: &str,
@@ -216,8 +225,18 @@ fn classify_subsystem_role(
                 "standalone",
                 "standalone",
                 format!(
-                    "Self-contained subsystem ({internal_edges} internal connections, 0 static imports to other subsystems)."
+                    "Self-contained subsystem ({}, 0 static imports to other subsystems).",
+                    plural(internal_edges, "internal connection", "internal connections")
                 ),
+                true,
+            );
+        }
+        if is_ui_hint && has_code_files {
+            return (
+                "standalone",
+                "standalone",
+                "Standalone UI/frontend subsystem — 0 static code imports to backend crates (connects via build/runtime assets)."
+                    .to_string(),
                 true,
             );
         }
@@ -252,7 +271,10 @@ fn classify_subsystem_role(
         return (
             "entry",
             "entrypoint",
-            format!("Entrypoint — depends on {out_deg} subsystem(s) with no upstream callers."),
+            format!(
+                "Entrypoint — depends on {} with no upstream callers.",
+                plural(out_deg, "subsystem", "subsystems")
+            ),
             false,
         );
     }
@@ -260,7 +282,10 @@ fn classify_subsystem_role(
         return (
             "shared",
             "shared_foundation",
-            format!("Shared foundation — depended on by {in_deg} subsystems."),
+            format!(
+                "Shared foundation — depended on by {}.",
+                plural(in_deg, "subsystem", "subsystems")
+            ),
             false,
         );
     }
@@ -275,7 +300,11 @@ fn classify_subsystem_role(
     (
         "core",
         "connected",
-        format!("Core subsystem — {in_deg} upstream dependent(s), {out_deg} downstream dependenc(y/ies)."),
+        format!(
+            "Core subsystem — {}, {}.",
+            plural(in_deg, "upstream dependent", "upstream dependents"),
+            plural(out_deg, "downstream dependency", "downstream dependencies")
+        ),
         false,
     )
 }
@@ -1083,18 +1112,43 @@ fn escape_html_text(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Renders a standalone, 100% offline, mobile-touch HTML viewer embedding the gzip-decompressed
-/// Cytoscape+Dagre bundle and XSS-safe JSON payload.
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Renders a standalone, 100% offline, mobile-touch HTML viewer powered by an inline
+/// gzip-inflated ELK.js Blob Web Worker and pure SVG architectural card renderer.
 pub fn render_html(payload: &ViewerPayload) -> Result<String> {
     let js = gunzip_to_string(VIEWER_JS_GZ)?;
     let css = gunzip_to_string(VIEWER_CSS_GZ)?;
+    let worker_b64 = encode_base64(ELK_WORKER_GZ);
     let raw_json = serde_json::to_string(payload)?;
     let safe_json = escape_json_for_script_tag(&raw_json);
     let title = escape_html_text(&payload.root_name);
 
     Ok(format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
+        r##"<!DOCTYPE html>
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
@@ -1103,33 +1157,109 @@ pub fn render_html(payload: &ViewerPayload) -> Result<String> {
 <style>{css}</style>
 </head>
 <body>
-<div class="topbar">
+<header class="topbar">
   <div class="brand">
+    <span class="brand-dot" aria-hidden="true"></span>
     <span id="proj-title">{title}</span>
     <span class="pill" id="proj-meta"></span>
   </div>
   <div class="search-wrap">
-    <input id="search-input" type="search" placeholder="Search files, symbols, notes (Ctrl+K)..." autocomplete="off">
+    <input id="search-input" type="search" placeholder="Search subsystems, files, symbols (Ctrl+K)..." autocomplete="off">
     <div id="search-results"></div>
   </div>
   <div class="controls">
-    <button class="btn" id="btn-collapse" title="Collapse to subsystems">Subsystems</button>
-    <button class="btn" id="btn-expand" title="Expand files">Files</button>
-    <button class="btn" id="btn-fit" title="Fit to screen">Fit</button>
-    <button class="btn active" data-filter="all">All</button>
-    <button class="btn" data-filter="imports">Imports</button>
-    <button class="btn" data-filter="calls">Calls</button>
-    <button class="btn" data-filter="channels">Channels</button>
+    <div class="ctl-group" role="group" aria-label="Granularity">
+      <button class="btn active" id="btn-collapse" title="Collapsed subsystem overview">Subsystems</button>
+      <button class="btn" id="btn-expand" title="Expand all subsystem files">Files</button>
+    </div>
+    <div class="ctl-group" role="group" aria-label="Layers">
+      <button class="btn" id="btn-transitive" title="Toggle folded transitive dependency shortcuts">Transitive</button>
+      <button class="btn" id="btn-calls" title="Toggle fine-grained call edges">Calls</button>
+      <button class="btn" id="btn-channels" title="Toggle cross-subsystem event/env/shader channels">Channels</button>
+    </div>
+    <button class="btn standalone-btn" id="btn-dir" title="Switch layout direction (Top-Bottom / Left-Right)">Flow: TB ↕</button>
+    <button class="btn standalone-btn" id="btn-fit" title="Fit diagram to viewport">Fit</button>
+    <button class="btn standalone-btn" id="btn-theme" title="Toggle light/dark theme">Light</button>
   </div>
-</div>
-<div id="cy"></div>
-<aside id="inspector" aria-label="Node Inspector"></aside>
-<div class="hint-bar">Tap node to inspect · Double-tap subsystem to expand/collapse · Pinch/scroll to zoom</div>
+</header>
+
+<main class="stage-wrap">
+  <div class="canvas-banner" id="canvas-banner"></div>
+  <div id="loading-overlay"><span class="spinner"></span><span>Routing orthogonal architecture layout…</span></div>
+  <svg id="canvas-svg" aria-label="CodeAtlas architecture diagram">
+    <defs>
+      <marker id="arrow-default" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+      </marker>
+      <marker id="arrow-transitive" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 1 2 L 9 5 L 1 8 z" fill="#475569"/>
+      </marker>
+      <marker id="arrow-in" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#38bdf8"/>
+      </marker>
+      <marker id="arrow-out" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f59e0b"/>
+      </marker>
+      <marker id="arrow-cycle" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#f472b6"/>
+      </marker>
+      <marker id="arrow-cycle-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 9 1.5 L 1 5 L 9 8.5 z" fill="#f472b6"/>
+      </marker>
+      <marker id="arrow-channel" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#eab308"/>
+      </marker>
+    </defs>
+    <g id="svg-viewport">
+      <g id="svg-compounds"></g>
+      <g id="svg-edges"></g>
+      <g id="svg-nodes"></g>
+    </g>
+  </svg>
+  <aside id="inspector" aria-label="Node Inspector"></aside>
+  <div class="hint-bar">Hover to spotlight · Click to inspect &amp; isolate trail · Double-click subsystem to expand · Scroll/pinch to zoom</div>
+  <div class="legend-wrap">
+    <div id="legend-popover" role="dialog" aria-label="Diagram Legend">
+      <div class="leg-title"><span>Map Legend</span><span style="color:var(--muted);font-weight:400;">Deterministic</span></div>
+      <div class="leg-rule"><strong>A → B</strong> means <em>A depends on B</em></div>
+      <div class="leg-sec">
+        <div class="leg-sec-h">Focus Highlighting</div>
+        <div class="leg-row"><span class="leg-swatch" style="background:var(--upstream)"></span>Upstream (who uses this)</div>
+        <div class="leg-row"><span class="leg-swatch" style="background:var(--downstream)"></span>Downstream (what this uses)</div>
+        <div class="leg-row"><span class="leg-swatch" style="background:var(--cycle)"></span>Mutual cycle (A ⇄ B)</div>
+        <div class="leg-row"><span class="leg-swatch" style="border-top:2px dashed var(--edge-transitive);background:transparent;"></span>Transitive shortcut (folded by default)</div>
+        <div class="leg-row"><span class="leg-swatch" style="border-top:2px dashed var(--channel);background:transparent;"></span>Cross-subsystem channel</div>
+      </div>
+      <div class="leg-sec">
+        <div class="leg-sec-h">Card Roles</div>
+        <div class="leg-row"><span class="leg-dot" style="background:var(--role-entry)"></span>Entrypoint (CLI / App)</div>
+        <div class="leg-row"><span class="leg-dot" style="background:var(--role-core)"></span>Core / Service module</div>
+        <div class="leg-row"><span class="leg-dot" style="background:var(--role-shared)"></span>Shared Foundation</div>
+        <div class="leg-row"><span class="leg-dot" style="background:var(--role-standalone)"></span>Standalone / Docked item</div>
+      </div>
+    </div>
+    <button id="legend-btn" title="Show diagram legend">?</button>
+  </div>
+</main>
+
+<section id="dock" aria-label="Standalone, Config, and Docs Dock">
+  <div class="dock-bar" id="dock-bar">
+    <div class="dock-bar-title">
+      <span id="dock-title">Standalone, Config &amp; Docs</span>
+      <span style="font-weight:400;color:var(--muted);font-size:11px;">(0 static cross-subsystem imports · click any item for explanation)</span>
+    </div>
+    <span style="font-size:11px;">Toggle ▾</span>
+  </div>
+  <div class="dock-body" id="dock-body"></div>
+</section>
+
+<div id="edge-tooltip" role="tooltip"></div>
 <script id="codeatlas-data" type="application/json">{safe_json}</script>
+<script id="codeatlas-elk-worker-gz" type="application/octet-stream">{worker_b64}</script>
 <script>{js}</script>
 </body>
 </html>
-"#
+"##
     ))
 }
 

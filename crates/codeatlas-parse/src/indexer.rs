@@ -17,8 +17,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 500;
-/// Bumped whenever import/call resolution rules change so stale cached graphs auto-rebuild.
-pub const PARSER_VERSION: &str = "2";
+/// Bumped whenever import/call/subsystem resolution rules change so stale cached graphs auto-rebuild.
+pub const PARSER_VERSION: &str = "3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexStats {

@@ -19,4 +19,5 @@ fn compress_asset(src_rel: &str, out_name: &str) {
 fn main() {
     compress_asset("assets/viewer.bundle.js", "viewer.bundle.js.gz");
     compress_asset("assets/viewer.bundle.css", "viewer.bundle.css.gz");
+    compress_asset("assets/elk-worker.min.js", "elk-worker.min.js.gz");
 }
