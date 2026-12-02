@@ -1,23 +1,14 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use codeatlas_core::base_data_dir;
-use codeatlas_core::notes::atomic_write;
+use codeatlas_core::{base_data_dir, notes::atomic_write};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{fs, path::{Path, PathBuf}};
 
 const CANONICAL_SKILL_MD: &str = include_str!("../../../skills/codeatlas/SKILL.md");
-
 const MARKER_START: &str = "<!-- codeatlas:start -->";
 const MARKER_END: &str = "<!-- codeatlas:end -->";
-
-const MICRO_RULE_BODY: &str = r#"# CodeAtlas Navigation
-
-When exploring or modifying an unfamiliar or multi-file repository, consult CodeAtlas before broad grepping:
-- Call `map_overview` (or `codeatlas overview`) first to orient on subsystems, scale tier, and existing/stale domain notes.
-- Use `map_search` for concepts/symbols and `map_traverse` for callers, callees, and imports within tight token budgets.
-- Optionally call `map_annotate` when you uncover a module's real architectural role or refresh a `[STALE]` note (never include secrets)."#;
+const MICRO_RULE_BODY: &str = "# CodeAtlas Navigation\n\nWhen exploring or modifying an unfamiliar or multi-file repository, consult CodeAtlas before broad grepping:\n- Call `map_overview` (or `codeatlas overview`) first to orient on subsystems, scale tier, and existing/stale domain notes.\n- Use `map_search` for concepts/symbols and `map_traverse` for callers, callees, and imports within tight token budgets.\n- Optionally call `map_annotate` when you uncover a module's real architectural role or refresh a `[STALE]` note (never include secrets).";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
@@ -31,15 +22,9 @@ impl Harness {
     pub fn all() -> [Self; 4] {
         [Self::Antigravity, Self::Codex, Self::Claude, Self::Pi]
     }
-
     pub fn parse_many(s: &str) -> Result<Vec<Self>> {
-        if s.eq_ignore_ascii_case("all") {
-            Ok(Self::all().to_vec())
-        } else {
-            Ok(vec![Self::parse(s)?])
-        }
+        if s.eq_ignore_ascii_case("all") { Ok(Self::all().to_vec()) } else { Ok(vec![Self::parse(s)?]) }
     }
-
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "antigravity" | "agy" => Ok(Self::Antigravity),
@@ -49,7 +34,6 @@ impl Harness {
             other => bail!("unsupported harness '{other}'; expected: antigravity, codex, claude, pi"),
         }
     }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
@@ -60,7 +44,6 @@ impl Harness {
     }
 }
 
-/// Single shared path-resolver used identically by `setup`, `verify`, `doctor`, `restore`, and `uninstall`.
 #[derive(Debug, Clone)]
 pub struct HarnessPaths {
     pub harness: Harness,
@@ -73,157 +56,87 @@ pub struct HarnessPaths {
 }
 
 pub fn resolve_harness_paths_with_home(harness: Harness, home: &Path) -> HarnessPaths {
-    match harness {
+    let (root_dir, config_file, rules_file, hooks_file, plugin_manifest) = match harness {
         Harness::Antigravity => {
-            let plugin_dir = home.join(".gemini/config/plugins/codeatlas");
-            HarnessPaths {
-                harness,
-                root_dir: plugin_dir.clone(),
-                config_file: plugin_dir.join("mcp_config.json"),
-                skill_file: plugin_dir.join("skills/codeatlas/SKILL.md"),
-                rules_file: Some(plugin_dir.join("rules/AGENTS.md")),
-                hooks_file: Some(plugin_dir.join("hooks.json")),
-                plugin_manifest: Some(plugin_dir.join("plugin.json")),
-            }
+            let d = home.join(".gemini/config/plugins/codeatlas");
+            (d.clone(), d.join("mcp_config.json"), Some(d.join("rules/AGENTS.md")), Some(d.join("hooks.json")), Some(d.join("plugin.json")))
         }
         Harness::Codex => {
-            let codex_dir = home.join(".codex");
-            HarnessPaths {
-                harness,
-                root_dir: codex_dir.clone(),
-                config_file: codex_dir.join("config.toml"),
-                skill_file: codex_dir.join("skills/codeatlas/SKILL.md"),
-                rules_file: None,
-                hooks_file: None,
-                plugin_manifest: None,
-            }
+            let d = home.join(".codex");
+            (d.clone(), d.join("config.toml"), None, None, None)
         }
-        Harness::Claude => {
-            let claude_dir = home.join(".claude");
-            HarnessPaths {
-                harness,
-                root_dir: claude_dir.clone(),
-                config_file: home.join(".claude.json"),
-                skill_file: claude_dir.join("skills/codeatlas/SKILL.md"),
-                rules_file: None,
-                hooks_file: None,
-                plugin_manifest: None,
-            }
-        }
+        Harness::Claude => (home.join(".claude"), home.join(".claude.json"), None, None, None),
         Harness::Pi => {
-            let pi_dir = home.join(".pi/agent");
-            HarnessPaths {
-                harness,
-                root_dir: pi_dir.clone(),
-                config_file: pi_dir.join("mcp.json"),
-                skill_file: pi_dir.join("skills/codeatlas/SKILL.md"),
-                rules_file: None,
-                hooks_file: None,
-                plugin_manifest: None,
-            }
+            let d = home.join(".pi/agent");
+            (d.clone(), d.join("mcp.json"), None, None, None)
         }
+    };
+    HarnessPaths {
+        harness, skill_file: root_dir.join("skills/codeatlas/SKILL.md"),
+        root_dir, config_file, rules_file, hooks_file, plugin_manifest,
     }
 }
 
 pub fn resolve_harness_paths(harness: Harness) -> Result<HarnessPaths> {
-    let base = BaseDirs::new().context("failed to determine user home directory")?;
-    Ok(resolve_harness_paths_with_home(harness, base.home_dir()))
+    Ok(resolve_harness_paths_with_home(harness, BaseDirs::new().context("failed to determine user home directory")?.home_dir()))
 }
 
-/// Resolves symlinks cleanly before reading/writing so symlinked harness configs
-/// (e.g., Antigravity's `mcp_config.json`) are never broken or overwritten as regular files.
+/// Resolves symlinks before reading/writing so symlinked harness configs are never replaced as regular files.
 pub fn resolve_write_target(path: &Path) -> PathBuf {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            if let Ok(canonical) = fs::canonicalize(path) {
-                return canonical;
-            }
-        }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(canon) = fs::canonicalize(path)
+    {
+        return canon;
     }
     path.to_path_buf()
 }
 
 pub fn upsert_marked_markdown(existing: &str, body: &str) -> String {
     let block = format!("{MARKER_START}\n{body}\n{MARKER_END}");
-    if let (Some(start), Some(end)) = (existing.find(MARKER_START), existing.find(MARKER_END)) {
-        if start <= end {
-            let after_end = end + MARKER_END.len();
-            let mut out = String::new();
-            out.push_str(&existing[..start]);
-            out.push_str(&block);
-            out.push_str(&existing[after_end..]);
-            return out;
-        }
+    if let (Some(s), Some(e)) = (existing.find(MARKER_START), existing.find(MARKER_END))
+        && s <= e
+    {
+        return format!("{}{block}{}", &existing[..s], &existing[e + MARKER_END.len()..]);
     }
-    if existing.trim().is_empty() {
-        format!("{block}\n")
-    } else {
-        format!("{}\n\n{block}\n", existing.trim_end())
-    }
+    if existing.trim().is_empty() { format!("{block}\n") } else { format!("{}\n\n{block}\n", existing.trim_end()) }
 }
 
 pub fn remove_marked_markdown(existing: &str) -> String {
-    if let (Some(start), Some(end)) = (existing.find(MARKER_START), existing.find(MARKER_END)) {
-        if start <= end {
-            let after_end = end + MARKER_END.len();
-            let before = existing[..start].trim_end();
-            let after = existing[after_end..].trim_start();
-            return match (before.is_empty(), after.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => format!("{before}\n"),
-                (true, false) => format!("{after}\n"),
-                (false, false) => format!("{before}\n\n{after}\n"),
-            };
-        }
+    if let (Some(s), Some(e)) = (existing.find(MARKER_START), existing.find(MARKER_END))
+        && s <= e
+    {
+        let (before, after) = (existing[..s].trim_end(), existing[e + MARKER_END.len()..].trim_start());
+        return match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("{before}\n"),
+            (true, false) => format!("{after}\n"),
+            (false, false) => format!("{before}\n\n{after}\n"),
+        };
     }
     existing.to_string()
 }
 
-/// Key-scoped JSON upsert touching ONLY `mcpServers.codeatlas` without modifying other entries.
 pub fn upsert_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
     let mut root: serde_json::Value = match existing {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(s)
-            .context("existing MCP JSON config is invalid; refusing to overwrite")?,
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(s).context("existing MCP JSON config is invalid; refusing to overwrite")?,
         _ => serde_json::json!({}),
     };
-    let obj = root
-        .as_object_mut()
-        .context("MCP JSON root must be a JSON object")?;
-    let servers = obj
-        .entry("mcpServers")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .context("mcpServers must be a JSON object")?;
-
-    servers.insert(
-        "codeatlas".to_string(),
-        serde_json::json!({
-            "command": binary_path,
-            "args": ["mcp"]
-        }),
-    );
-
+    let servers = root.as_object_mut().context("MCP JSON root must be a JSON object")?
+        .entry("mcpServers").or_insert_with(|| serde_json::json!({}))
+        .as_object_mut().context("mcpServers must be a JSON object")?;
+    servers.insert("codeatlas".into(), serde_json::json!({ "command": binary_path, "args": ["mcp"] }));
     Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
 }
 
 pub fn remove_mcp_json(existing: &str) -> Result<Option<String>> {
     let mut root: serde_json::Value = serde_json::from_str(existing)?;
-    let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
-        return Ok(None);
-    };
-    if servers.remove("codeatlas").is_none() {
-        return Ok(None);
-    }
-    Ok(Some(format!("{}\n", serde_json::to_string_pretty(&root)?)))
+    let removed = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()).and_then(|m| m.remove("codeatlas"));
+    Ok(removed.map(|_| format!("{}\n", serde_json::to_string_pretty(&root).unwrap_or_default())))
 }
 
-/// Format-preserving TOML upsert (`toml_edit`) touching ONLY `[mcp_servers.codeatlas]`.
-/// Never modifies permissions, sandbox settings, or user comments.
 pub fn upsert_codex_toml(existing: Option<&str>, binary_path: &str) -> Result<String> {
     let mut doc = match existing {
-        Some(s) if !s.trim().is_empty() => s
-            .parse::<toml_edit::DocumentMut>()
-            .context("existing Codex config.toml is invalid TOML")?,
+        Some(s) if !s.trim().is_empty() => s.parse::<toml_edit::DocumentMut>().context("existing Codex config.toml is invalid TOML")?,
         _ => toml_edit::DocumentMut::new(),
     };
     if !doc.contains_key("mcp_servers") {
@@ -231,29 +144,20 @@ pub fn upsert_codex_toml(existing: Option<&str>, binary_path: &str) -> Result<St
         tbl.set_implicit(true);
         doc["mcp_servers"] = toml_edit::Item::Table(tbl);
     }
-    let servers = doc["mcp_servers"]
-        .as_table_mut()
-        .context("mcp_servers in config.toml must be a table")?;
-
+    let servers = doc["mcp_servers"].as_table_mut().context("mcp_servers in config.toml must be a table")?;
     let mut entry = toml_edit::Table::new();
     entry["command"] = toml_edit::value(binary_path);
     let mut args = toml_edit::Array::new();
     args.push("mcp");
     entry["args"] = toml_edit::value(args);
     servers.insert("codeatlas", toml_edit::Item::Table(entry));
-
     Ok(doc.to_string())
 }
 
 pub fn remove_codex_toml(existing: &str) -> Result<Option<String>> {
     let mut doc = existing.parse::<toml_edit::DocumentMut>()?;
-    let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_mut()) else {
-        return Ok(None);
-    };
-    if servers.remove("codeatlas").is_none() {
-        return Ok(None);
-    }
-    Ok(Some(doc.to_string()))
+    let removed = doc.get_mut("mcp_servers").and_then(|i| i.as_table_mut()).and_then(|t| t.remove("codeatlas"));
+    Ok(removed.map(|_| doc.to_string()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,184 +177,79 @@ struct BackupManifest {
     entries: Vec<BackupEntry>,
 }
 
-#[derive(Debug, Clone)]
-struct PlannedWrite {
-    original_path: PathBuf,
-    content: String,
-    kind: WriteValidation,
-}
-
 #[derive(Debug, Clone, Copy)]
-enum WriteValidation {
-    Json,
-    Toml,
-    Markdown,
+enum Kind { Json, Toml, Md }
+
+struct PlannedWrite {
+    path: PathBuf,
+    content: String,
+    kind: Kind,
 }
 
-fn plan_setup_writes(paths: &HarnessPaths, binary_path: &str) -> Result<Vec<PlannedWrite>> {
-    let mut writes = Vec::new();
+fn plan_setup_writes(paths: &HarnessPaths, bin: &str) -> Result<Vec<PlannedWrite>> {
+    let mut w = Vec::new();
+    let existing_cfg = fs::read_to_string(resolve_write_target(&paths.config_file)).ok();
     match paths.harness {
         Harness::Antigravity => {
-            if let Some(ref manifest) = paths.plugin_manifest {
-                let plugin_json = serde_json::to_string_pretty(&serde_json::json!({
-                    "name": "codeatlas",
-                    "author": "MarMV",
-                    "repository": "https://github.com/MarMV/codeatlas"
+            if let Some(ref m) = paths.plugin_manifest {
+                let s = serde_json::to_string_pretty(&serde_json::json!({
+                    "name": "codeatlas", "author": "MarMV", "repository": "https://github.com/MarMV/codeatlas"
                 }))? + "\n";
-                writes.push(PlannedWrite {
-                    original_path: manifest.clone(),
-                    content: plugin_json,
-                    kind: WriteValidation::Json,
-                });
+                w.push(PlannedWrite { path: m.clone(), content: s, kind: Kind::Json });
             }
-            let existing_mcp = fs::read_to_string(resolve_write_target(&paths.config_file)).ok();
-            writes.push(PlannedWrite {
-                original_path: paths.config_file.clone(),
-                content: upsert_mcp_json(existing_mcp.as_deref(), binary_path)?,
-                kind: WriteValidation::Json,
-            });
-            if let Some(ref hooks) = paths.hooks_file {
-                let hooks_json = serde_json::to_string_pretty(&serde_json::json!({
+            w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
+            if let Some(ref h) = paths.hooks_file {
+                let hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 10 });
+                let s = serde_json::to_string_pretty(&serde_json::json!({
                     "codeatlas-refresh": {
-                        "SessionStart": [
-                            {
-                                "type": "command",
-                                "command": format!("\"{binary_path}\" hook"),
-                                "timeout": 10
-                            }
-                        ],
-                        "PostToolUse": [
-                            {
-                                "matcher": "write_file|edit_file",
-                                "hooks": [
-                                    {
-                                        "type": "command",
-                                        "command": format!("\"{binary_path}\" hook"),
-                                        "timeout": 10
-                                    }
-                                ]
-                            }
-                        ]
+                        "SessionStart": [hook],
+                        "PostToolUse": [{ "matcher": "write_file|edit_file", "hooks": [hook] }]
                     }
                 }))? + "\n";
-                writes.push(PlannedWrite {
-                    original_path: hooks.clone(),
-                    content: hooks_json,
-                    kind: WriteValidation::Json,
-                });
+                w.push(PlannedWrite { path: h.clone(), content: s, kind: Kind::Json });
             }
-            if let Some(ref rules) = paths.rules_file {
-                let existing = fs::read_to_string(resolve_write_target(rules)).unwrap_or_default();
-                writes.push(PlannedWrite {
-                    original_path: rules.clone(),
-                    content: upsert_marked_markdown(&existing, MICRO_RULE_BODY),
-                    kind: WriteValidation::Markdown,
-                });
+            if let Some(ref r) = paths.rules_file {
+                let cur = fs::read_to_string(resolve_write_target(r)).unwrap_or_default();
+                w.push(PlannedWrite { path: r.clone(), content: upsert_marked_markdown(&cur, MICRO_RULE_BODY), kind: Kind::Md });
             }
-            writes.push(PlannedWrite {
-                original_path: paths.skill_file.clone(),
-                content: CANONICAL_SKILL_MD.to_string(),
-                kind: WriteValidation::Markdown,
-            });
         }
-        Harness::Codex => {
-            let existing = fs::read_to_string(resolve_write_target(&paths.config_file)).ok();
-            writes.push(PlannedWrite {
-                original_path: paths.config_file.clone(),
-                content: upsert_codex_toml(existing.as_deref(), binary_path)?,
-                kind: WriteValidation::Toml,
-            });
-            writes.push(PlannedWrite {
-                original_path: paths.skill_file.clone(),
-                content: CANONICAL_SKILL_MD.to_string(),
-                kind: WriteValidation::Markdown,
-            });
-        }
-        Harness::Claude | Harness::Pi => {
-            let existing = fs::read_to_string(resolve_write_target(&paths.config_file)).ok();
-            writes.push(PlannedWrite {
-                original_path: paths.config_file.clone(),
-                content: upsert_mcp_json(existing.as_deref(), binary_path)?,
-                kind: WriteValidation::Json,
-            });
-            writes.push(PlannedWrite {
-                original_path: paths.skill_file.clone(),
-                content: CANONICAL_SKILL_MD.to_string(),
-                kind: WriteValidation::Markdown,
-            });
-        }
+        Harness::Codex => w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_codex_toml(existing_cfg.as_deref(), bin)?, kind: Kind::Toml }),
+        Harness::Claude | Harness::Pi => w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json }),
     }
-    Ok(writes)
+    w.push(PlannedWrite { path: paths.skill_file.clone(), content: CANONICAL_SKILL_MD.to_string(), kind: Kind::Md });
+    Ok(w)
 }
 
-fn validate_written_file(path: &Path, kind: WriteValidation) -> Result<()> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("verify failed: could not read {}", path.display()))?;
+fn validate_written(path: &Path, kind: Kind) -> Result<()> {
+    let raw = fs::read_to_string(path).with_context(|| format!("verify failed: could not read {}", path.display()))?;
     match kind {
-        WriteValidation::Json => {
-            let _: serde_json::Value = serde_json::from_str(&raw)
-                .with_context(|| format!("verify failed: invalid JSON in {}", path.display()))?;
-        }
-        WriteValidation::Toml => {
-            let _: toml_edit::DocumentMut = raw
-                .parse()
-                .with_context(|| format!("verify failed: invalid TOML in {}", path.display()))?;
-        }
-        WriteValidation::Markdown => {
-            if raw.trim().is_empty() {
-                bail!("verify failed: empty markdown at {}", path.display());
-            }
-        }
+        Kind::Json => { serde_json::from_str::<serde_json::Value>(&raw).with_context(|| format!("verify failed: invalid JSON in {}", path.display()))?; }
+        Kind::Toml => { raw.parse::<toml_edit::DocumentMut>().with_context(|| format!("verify failed: invalid TOML in {}", path.display()))?; }
+        Kind::Md if raw.trim().is_empty() => bail!("verify failed: empty markdown at {}", path.display()),
+        Kind::Md => {}
     }
     Ok(())
 }
 
 /// Transactional 4-stage setup pipeline: `prepare -> apply -> verify -> rollback`.
-/// Snapshots are stored under `<data_dir>/backups/<timestamp-id>/` (never `/tmp`).
-pub fn run_setup(
-    paths: &HarnessPaths,
-    binary_path: &str,
-    dry_run: bool,
-    backups_root: &Path,
-) -> Result<String> {
+pub fn run_setup(paths: &HarnessPaths, binary_path: &str, dry_run: bool, backups_root: &Path) -> Result<String> {
     let planned = plan_setup_writes(paths, binary_path)?;
-
     if dry_run {
-        let mut out = format!(
-            "DRY-RUN setup {} (binary: {binary_path}) — no files modified:\n",
-            paths.harness.as_str()
-        );
+        let mut out = format!("DRY-RUN setup {} (binary: {binary_path}) — no files modified:\n", paths.harness.as_str());
         for w in &planned {
-            let target = resolve_write_target(&w.original_path);
-            let status = if target.exists() { "update" } else { "create" };
-            out.push_str(&format!(
-                "  [{status}] {} ({} bytes)\n",
-                target.display(),
-                w.content.len()
-            ));
+            let t = resolve_write_target(&w.path);
+            out.push_str(&format!("  [{}] {} ({} bytes)\n", if t.exists() { "update" } else { "create" }, t.display(), w.content.len()));
         }
         return Ok(out);
     }
 
-    // 1. PREPARE: snapshot existing target files into durable backups dir
-    let backup_id = format!(
-        "{}-{}",
-        Utc::now().format("%Y%m%dT%H%M%SZ"),
-        paths.harness.as_str()
-    );
+    let backup_id = format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%SZ"), paths.harness.as_str());
     let backup_dir = backups_root.join(&backup_id);
     fs::create_dir_all(&backup_dir)?;
 
-    let mut manifest = BackupManifest {
-        id: backup_id.clone(),
-        created_at: Utc::now().to_rfc3339(),
-        harness: paths.harness.as_str().to_string(),
-        action: "setup".to_string(),
-        entries: Vec::new(),
-    };
-
+    let mut entries = Vec::new();
     for (idx, w) in planned.iter().enumerate() {
-        let resolved = resolve_write_target(&w.original_path);
+        let resolved = resolve_write_target(&w.path);
         let existed = resolved.exists();
         let backup_filename = if existed {
             let name = format!("file_{idx}.bak");
@@ -459,53 +258,45 @@ pub fn run_setup(
         } else {
             None
         };
-        manifest.entries.push(BackupEntry {
-            original_path: w.original_path.to_string_lossy().to_string(),
-            resolved_target: resolved.to_string_lossy().to_string(),
+        entries.push(BackupEntry {
+            original_path: w.path.to_string_lossy().into(),
+            resolved_target: resolved.to_string_lossy().into(),
             existed,
             backup_filename,
         });
     }
-    atomic_write(
-        &backup_dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?.as_bytes(),
-    )?;
+    let manifest = BackupManifest {
+        id: backup_id.clone(), created_at: Utc::now().to_rfc3339(),
+        harness: paths.harness.as_str().into(), action: "setup".into(), entries,
+    };
+    atomic_write(&backup_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?.as_bytes())?;
 
-    // 2. APPLY + 3. VERIFY (with automatic ROLLBACK on any error)
-    let apply_and_verify = || -> Result<()> {
+    let apply = || -> Result<()> {
         for w in &planned {
-            let resolved = resolve_write_target(&w.original_path);
+            let resolved = resolve_write_target(&w.path);
             atomic_write(&resolved, w.content.as_bytes())?;
-            validate_written_file(&resolved, w.kind)?;
+            validate_written(&resolved, w.kind)?;
         }
         Ok(())
     };
-
-    if let Err(err) = apply_and_verify() {
+    if let Err(err) = apply() {
         let _ = rollback_from_backup_dir(&backup_dir);
-        return Err(err.context(format!(
-            "setup failed and was rolled back cleanly using backup {backup_id}"
-        )));
+        return Err(err.context(format!("setup failed and was rolled back cleanly using backup {backup_id}")));
     }
-
     Ok(format!(
         "SETUP OK [{}] — wrote {} file(s) atomically.\nbackup: {}\nTo undo: codeatlas restore {backup_id}",
-        paths.harness.as_str(),
-        planned.len(),
-        backup_dir.display()
+        paths.harness.as_str(), planned.len(), backup_dir.display()
     ))
 }
 
 fn rollback_from_backup_dir(backup_dir: &Path) -> Result<usize> {
-    let raw = fs::read_to_string(backup_dir.join("manifest.json"))?;
-    let manifest: BackupManifest = serde_json::from_str(&raw)?;
+    let manifest: BackupManifest = serde_json::from_str(&fs::read_to_string(backup_dir.join("manifest.json"))?)?;
     let mut restored = 0usize;
-    for entry in &manifest.entries {
-        let target = PathBuf::from(&entry.resolved_target);
-        if entry.existed {
-            if let Some(ref bname) = entry.backup_filename {
-                let bytes = fs::read(backup_dir.join(bname))?;
-                atomic_write(&target, &bytes)?;
+    for e in &manifest.entries {
+        let target = PathBuf::from(&e.resolved_target);
+        if e.existed {
+            if let Some(ref bname) = e.backup_filename {
+                atomic_write(&target, &fs::read(backup_dir.join(bname))?)?;
                 restored += 1;
             }
         } else if target.exists() {
@@ -520,14 +311,10 @@ pub fn list_backups(backups_root: &Path) -> Result<Vec<String>> {
     if !backups_root.is_dir() {
         return Ok(Vec::new());
     }
-    let mut ids = Vec::new();
-    for e in fs::read_dir(backups_root)?.flatten() {
-        if e.path().join("manifest.json").exists() {
-            if let Some(name) = e.file_name().to_str() {
-                ids.push(name.to_string());
-            }
-        }
-    }
+    let mut ids: Vec<String> = fs::read_dir(backups_root)?.flatten()
+        .filter(|e| e.path().join("manifest.json").exists())
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .collect();
     ids.sort();
     ids.reverse();
     Ok(ids)
@@ -537,17 +324,10 @@ pub fn run_restore(target_id: Option<&str>, list_only: bool) -> Result<String> {
     let backups_root = base_data_dir()?.join("backups");
     let ids = list_backups(&backups_root)?;
     if list_only || target_id.is_none() {
-        if ids.is_empty() {
-            return Ok("No CodeAtlas backups found.".to_string());
-        }
-        return Ok(format!("Available backups:\n  {}", ids.join("\n  ")));
+        return Ok(if ids.is_empty() { "No CodeAtlas backups found.".into() } else { format!("Available backups:\n  {}", ids.join("\n  ")) });
     }
-
     let chosen = match target_id {
-        Some("latest") => ids
-            .first()
-            .cloned()
-            .context("no backups available to restore")?,
+        Some("latest") => ids.first().cloned().context("no backups available to restore")?,
         Some(id) => id.to_string(),
         None => unreachable!(),
     };
@@ -555,10 +335,7 @@ pub fn run_restore(target_id: Option<&str>, list_only: bool) -> Result<String> {
     if !dir.join("manifest.json").exists() {
         bail!("backup '{chosen}' not found in {}", backups_root.display());
     }
-    let count = rollback_from_backup_dir(&dir)?;
-    Ok(format!(
-        "RESTORED backup '{chosen}' ({count} file(s) reverted)."
-    ))
+    Ok(format!("RESTORED backup '{chosen}' ({} file(s) reverted).", rollback_from_backup_dir(&dir)?))
 }
 
 pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
@@ -566,72 +343,43 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
     match paths.harness {
         Harness::Antigravity => {
             if let Some(ref rules) = paths.rules_file {
-                let target = resolve_write_target(rules);
-                if let Ok(raw) = fs::read_to_string(&target) {
+                let t = resolve_write_target(rules);
+                if let Ok(raw) = fs::read_to_string(&t) {
                     let cleaned = remove_marked_markdown(&raw);
                     if cleaned != raw && !cleaned.trim().is_empty() && !dry_run {
-                        let _ = atomic_write(&target, cleaned.as_bytes());
+                        let _ = atomic_write(&t, cleaned.as_bytes());
                     }
                 }
             }
             if paths.root_dir.exists() {
                 actions.push(format!("remove plugin dir {}", paths.root_dir.display()));
-                if !dry_run {
-                    fs::remove_dir_all(&paths.root_dir)?;
-                }
+                if !dry_run { fs::remove_dir_all(&paths.root_dir)?; }
             }
         }
-        Harness::Codex => {
-            let target = resolve_write_target(&paths.config_file);
-            if let Ok(raw) = fs::read_to_string(&target) {
-                if let Some(updated) = remove_codex_toml(&raw)? {
-                    actions.push(format!("remove [mcp_servers.codeatlas] from {}", target.display()));
-                    if !dry_run {
-                        atomic_write(&target, updated.as_bytes())?;
-                    }
+        Harness::Codex | Harness::Claude | Harness::Pi => {
+            let t = resolve_write_target(&paths.config_file);
+            if let Ok(raw) = fs::read_to_string(&t) {
+                let (label, updated) = if paths.harness == Harness::Codex {
+                    ("[mcp_servers.codeatlas]", remove_codex_toml(&raw)?)
+                } else {
+                    ("mcpServers.codeatlas", remove_mcp_json(&raw)?)
+                };
+                if let Some(updated) = updated {
+                    actions.push(format!("remove {label} from {}", t.display()));
+                    if !dry_run { atomic_write(&t, updated.as_bytes())?; }
                 }
             }
-            if let Some(skill_dir) = paths.skill_file.parent() {
-                if skill_dir.exists() {
-                    actions.push(format!("remove skill dir {}", skill_dir.display()));
-                    if !dry_run {
-                        fs::remove_dir_all(skill_dir)?;
-                    }
-                }
-            }
-        }
-        Harness::Claude | Harness::Pi => {
-            let target = resolve_write_target(&paths.config_file);
-            if let Ok(raw) = fs::read_to_string(&target) {
-                if let Some(updated) = remove_mcp_json(&raw)? {
-                    actions.push(format!("remove mcpServers.codeatlas from {}", target.display()));
-                    if !dry_run {
-                        atomic_write(&target, updated.as_bytes())?;
-                    }
-                }
-            }
-            if let Some(skill_dir) = paths.skill_file.parent() {
-                if skill_dir.exists() {
-                    actions.push(format!("remove skill dir {}", skill_dir.display()));
-                    if !dry_run {
-                        fs::remove_dir_all(skill_dir)?;
-                    }
-                }
+            if let Some(skill_dir) = paths.skill_file.parent().filter(|p| p.exists()) {
+                actions.push(format!("remove skill dir {}", skill_dir.display()));
+                if !dry_run { fs::remove_dir_all(skill_dir)?; }
             }
         }
     }
     if actions.is_empty() {
-        return Ok(format!(
-            "Nothing to uninstall for {}.",
-            paths.harness.as_str()
-        ));
+        return Ok(format!("Nothing to uninstall for {}.", paths.harness.as_str()));
     }
     let prefix = if dry_run { "DRY-RUN uninstall" } else { "UNINSTALLED" };
-    Ok(format!(
-        "{prefix} [{}]:\n  - {}",
-        paths.harness.as_str(),
-        actions.join("\n  - ")
-    ))
+    Ok(format!("{prefix} [{}]:\n  - {}", paths.harness.as_str(), actions.join("\n  - ")))
 }
 
 #[cfg(test)]
@@ -642,82 +390,57 @@ mod tests {
     fn preserves_user_markdown_and_removes_markers_cleanly() {
         let orig = "# User Rules\nAlways write tests.\n";
         let merged = upsert_marked_markdown(orig, "CodeAtlas snippet");
-        assert!(merged.contains("Always write tests."));
-        assert!(merged.contains(MARKER_START));
-        let cleaned = remove_marked_markdown(&merged);
-        assert_eq!(cleaned, orig);
+        assert!(merged.contains("Always write tests.") && merged.contains(MARKER_START));
+        assert_eq!(remove_marked_markdown(&merged), orig);
     }
 
     #[test]
     fn preserves_codex_toml_comments_and_other_servers() {
         let orig = "# User Codex config\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"foo\"\n";
         let merged = upsert_codex_toml(Some(orig), "/usr/local/bin/codeatlas").unwrap();
-        assert!(merged.contains("# User Codex config"));
-        assert!(merged.contains("[mcp_servers.other]"));
-        assert!(merged.contains("[mcp_servers.codeatlas]"));
+        assert!(merged.contains("# User Codex config") && merged.contains("[mcp_servers.other]") && merged.contains("[mcp_servers.codeatlas]"));
         let removed = remove_codex_toml(&merged).unwrap().unwrap();
-        assert!(removed.contains("[mcp_servers.other]"));
-        assert!(!removed.contains("codeatlas"));
+        assert!(removed.contains("[mcp_servers.other]") && !removed.contains("codeatlas"));
     }
 
     #[test]
     fn symlink_safe_setup_and_restore_preserves_symlink() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let real_dir = tmp.path().join("real_cfg");
-        let backups = tmp.path().join("backups");
+        let (home, real_dir, backups) = (tmp.path().join("home"), tmp.path().join("real_cfg"), tmp.path().join("backups"));
         fs::create_dir_all(&real_dir).unwrap();
-
         let paths = resolve_harness_paths_with_home(Harness::Pi, &home);
         fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
-
         let real_mcp = real_dir.join("mcp.json");
         fs::write(&real_mcp, "{\"mcpServers\":{\"keep\":{\"command\":\"ok\"}}}\n").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_mcp, &paths.config_file).unwrap();
 
-        let out = run_setup(&paths, "/bin/codeatlas", false, &backups).unwrap();
-        assert!(out.contains("SETUP OK"));
-
-        // Symlink must still be a symlink!
-        assert!(
-            fs::symlink_metadata(&paths.config_file)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(run_setup(&paths, "/bin/codeatlas", false, &backups).unwrap().contains("SETUP OK"));
+        assert!(fs::symlink_metadata(&paths.config_file).unwrap().file_type().is_symlink());
         let updated = fs::read_to_string(&real_mcp).unwrap();
-        assert!(updated.contains("\"keep\""));
-        assert!(updated.contains("\"codeatlas\""));
+        assert!(updated.contains("\"keep\"") && updated.contains("\"codeatlas\""));
 
-        // Rollback must revert real_mcp to original without breaking symlink
         let ids = list_backups(&backups).unwrap();
         assert_eq!(ids.len(), 1);
         rollback_from_backup_dir(&backups.join(&ids[0])).unwrap();
         let reverted = fs::read_to_string(&real_mcp).unwrap();
-        assert!(reverted.contains("\"keep\""));
-        assert!(!reverted.contains("\"codeatlas\""));
+        assert!(reverted.contains("\"keep\"") && !reverted.contains("\"codeatlas\""));
     }
 
     #[test]
     fn setup_all_and_uninstall_all_work_cleanly_across_four_harnesses() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let backups = tmp.path().join("backups");
+        let (home, backups) = (tmp.path().join("home"), tmp.path().join("backups"));
         let all = Harness::parse_many("all").unwrap();
         assert_eq!(all.len(), 4);
-
         for h in &all {
             let p = resolve_harness_paths_with_home(*h, &home);
-            let res = run_setup(&p, "/usr/local/bin/codeatlas", false, &backups).unwrap();
-            assert!(res.contains("SETUP OK"));
-            assert!(p.skill_file.exists());
-            assert!(p.config_file.exists());
+            assert!(run_setup(&p, "/usr/local/bin/codeatlas", false, &backups).unwrap().contains("SETUP OK"));
+            assert!(p.skill_file.exists() && p.config_file.exists());
         }
         for h in &all {
             let p = resolve_harness_paths_with_home(*h, &home);
-            let res = run_uninstall(&p, false).unwrap();
-            assert!(res.contains("UNINSTALLED"));
+            assert!(run_uninstall(&p, false).unwrap().contains("UNINSTALLED"));
         }
     }
 }

@@ -105,154 +105,62 @@ pub struct AnnotateArgs {
     pub project_root: Option<String>,
 }
 
+fn tool_ok(res: Result<String>) -> Result<CallToolResult, McpError> {
+    let text = res.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
 impl CodeAtlasMcp {
     pub fn new(default_root: Option<PathBuf>) -> Self {
         Self { default_root }
     }
 
     fn effective_root(&self, arg_root: Option<&str>) -> Option<PathBuf> {
-        arg_root
-            .map(PathBuf::from)
-            .or_else(|| self.default_root.clone())
+        arg_root.map(PathBuf::from).or_else(|| self.default_root.clone())
     }
 }
 
 #[tool_router]
 impl CodeAtlasMcp {
-    /// Get an adaptive-scale architectural overview of the project (auto-refreshes incrementally).
-    #[tool(
-        name = "map_overview",
-        description = "Get a compact architectural atlas of the project (scale tier, languages, directory/module tree, and semantic annotations). Auto-refreshes changed files incrementally."
-    )]
-    pub async fn map_overview(
-        &self,
-        Parameters(args): Parameters<OverviewArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(args.project_root.as_deref());
-        let text = ops::run_overview(
-            root.as_deref(),
-            args.max_dirs.unwrap_or(30),
-            args.outlines.unwrap_or(false),
-            args.token_budget.unwrap_or(1500),
-            false,
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    #[tool(name = "map_overview", description = "Get a compact architectural atlas of the project (scale tier, languages, directory/module tree, and semantic annotations). Auto-refreshes changed files incrementally.")]
+    pub async fn map_overview(&self, Parameters(a): Parameters<OverviewArgs>) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(a.project_root.as_deref());
+        tool_ok(ops::run_overview(root.as_deref(), a.max_dirs.unwrap_or(30), a.outlines.unwrap_or(false), a.token_budget.unwrap_or(1500), false))
     }
 
-    /// Search symbols, files, configs, and semantic domain notes using code-aware BM25.
-    #[tool(
-        name = "map_search",
-        description = "Search code symbols, files, config channels, and agent domain notes using code-aware camelCase/snake_case BM25 within a strict token budget."
-    )]
-    pub async fn map_search(
-        &self,
-        Parameters(args): Parameters<SearchArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(args.project_root.as_deref());
-        let text = ops::run_search(
-            root.as_deref(),
-            &args.query,
-            args.scope.as_deref(),
-            args.kind.as_deref(),
-            args.limit.unwrap_or(15),
-            args.token_budget.unwrap_or(1500),
-            false,
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    #[tool(name = "map_search", description = "Search code symbols, files, config channels, and agent domain notes using code-aware camelCase/snake_case BM25 within a strict token budget.")]
+    pub async fn map_search(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(a.project_root.as_deref());
+        tool_ok(ops::run_search(root.as_deref(), &a.query, a.scope.as_deref(), a.kind.as_deref(), a.limit.unwrap_or(15), a.token_budget.unwrap_or(1500), false))
     }
 
-    /// Traverse incoming/outgoing graph relationships (imports, calls, implements, configures).
-    #[tool(
-        name = "map_traverse",
-        description = "Traverse callers, callees, imports, or config edges from any file, directory, or symbol with bounded hops, hub damping, and epistemic confidence markers."
-    )]
-    pub async fn map_traverse(
-        &self,
-        Parameters(args): Parameters<TraverseArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(args.project_root.as_deref());
-        let text = ops::run_traverse(
-            root.as_deref(),
-            &args.entity,
-            args.direction.as_deref().unwrap_or("both"),
-            args.edge_kinds.as_deref(),
-            args.max_hops.unwrap_or(2),
-            args.limit.unwrap_or(30),
-            args.token_budget.unwrap_or(1500),
-            false,
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    #[tool(name = "map_traverse", description = "Traverse callers, callees, imports, or config edges from any file, directory, or symbol with bounded hops, hub damping, and epistemic confidence markers.")]
+    pub async fn map_traverse(&self, Parameters(a): Parameters<TraverseArgs>) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(a.project_root.as_deref());
+        tool_ok(ops::run_traverse(
+            root.as_deref(), &a.entity, a.direction.as_deref().unwrap_or("both"),
+            a.edge_kinds.as_deref(), a.max_hops.unwrap_or(2), a.limit.unwrap_or(30), a.token_budget.unwrap_or(1500), false,
+        ))
     }
 
-    /// Find cross-subsystem architectural bridges or nearest shared substrates between two concept anchors.
-    #[tool(
-        name = "map_bridge",
-        description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet."
-    )]
-    pub async fn map_bridge(
-        &self,
-        Parameters(args): Parameters<BridgeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(args.project_root.as_deref());
-        let text = ops::run_bridge(
-            root.as_deref(),
-            &args.from_queries,
-            &args.to_queries,
-            args.max_hops.unwrap_or(5),
-            args.max_paths.unwrap_or(5),
-            args.token_budget.unwrap_or(1500),
-            false,
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    #[tool(name = "map_bridge", description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet.")]
+    pub async fn map_bridge(&self, Parameters(a): Parameters<BridgeArgs>) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(a.project_root.as_deref());
+        tool_ok(ops::run_bridge(root.as_deref(), &a.from_queries, &a.to_queries, a.max_hops.unwrap_or(5), a.max_paths.unwrap_or(5), a.token_budget.unwrap_or(1500), false))
     }
 
-    /// Generate an on-demand visual map (offline Cytoscape HTML viewer or vertical Mermaid flowchart).
-    #[tool(
-        name = "map_view",
-        description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch Cytoscape HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree."
-    )]
-    pub async fn map_view(
-        &self,
-        Parameters(args): Parameters<ViewArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(args.project_root.as_deref());
-        let out_path = args.output_path.map(PathBuf::from);
-        let text = ops::run_view(
-            root.as_deref(),
-            args.format.as_deref().unwrap_or("html"),
-            out_path.as_deref(),
-            args.max_files.unwrap_or(600),
-            args.max_nodes.unwrap_or(20),
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    #[tool(name = "map_view", description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch interactive HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree.")]
+    pub async fn map_view(&self, Parameters(a): Parameters<ViewArgs>) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(a.project_root.as_deref());
+        let out = a.output_path.map(PathBuf::from);
+        tool_ok(ops::run_view(root.as_deref(), a.format.as_deref().unwrap_or("html"), out.as_deref(), a.max_files.unwrap_or(600), a.max_nodes.unwrap_or(20)))
     }
 
-    /// Record or update a hash-anchored semantic domain annotation (auto-redacts secrets).
-    #[tool(
-        name = "map_annotate",
-        description = "Save or update a concise semantic summary and domain tags for a directory, file, or symbol. Anchored to content hash for automatic stale detection; redacts <private> blocks and secrets."
-    )]
-    pub async fn map_annotate(
-        &self,
-        Parameters(args): Parameters<AnnotateArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(args.project_root.as_deref());
-        let tags = args.tags.unwrap_or_default();
-        let invariants = args.invariants.unwrap_or_default();
-        let text = ops::run_annotate(
-            root.as_deref(),
-            &args.target_id,
-            &args.summary,
-            &tags,
-            &invariants,
-        )
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    #[tool(name = "map_annotate", description = "Save or update a concise semantic summary and domain tags for a directory, file, or symbol. Anchored to content hash for automatic stale detection; redacts <private> blocks and secrets.")]
+    pub async fn map_annotate(&self, Parameters(a): Parameters<AnnotateArgs>) -> Result<CallToolResult, McpError> {
+        let root = self.effective_root(a.project_root.as_deref());
+        let (tags, invs) = (a.tags.unwrap_or_default(), a.invariants.unwrap_or_default());
+        tool_ok(ops::run_annotate(root.as_deref(), &a.target_id, &a.summary, &tags, &invs))
     }
 }
 
@@ -261,15 +169,11 @@ impl ServerHandler for CodeAtlasMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("codeatlas", env!("CARGO_PKG_VERSION")))
-            .with_instructions(
-                "CodeAtlas: adaptive-scale polyglot codebase graph & architectural map. Start with map_overview, locate concepts with map_search, inspect dependencies with map_traverse, and optionally save domain notes with map_annotate.",
-            )
+            .with_instructions("CodeAtlas: adaptive-scale polyglot codebase graph & architectural map. Start with map_overview, locate concepts with map_search, inspect dependencies with map_traverse, and optionally save domain notes with map_annotate.")
     }
 }
 
 pub async fn serve_stdio(default_root: Option<PathBuf>) -> Result<()> {
-    let server = CodeAtlasMcp::new(default_root);
-    let service = server.serve(stdio()).await?;
-    service.waiting().await?;
+    CodeAtlasMcp::new(default_root).serve(stdio()).await?.waiting().await?;
     Ok(())
 }
