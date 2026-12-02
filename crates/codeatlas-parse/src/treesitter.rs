@@ -356,10 +356,14 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
 
     // 1. Imports across all 13 languages
     let is_import = match ctx.lang {
-        CodeLang::Rust => matches!(kind, "use_declaration" | "mod_item"),
+        CodeLang::Rust => {
+            kind == "use_declaration"
+                || (kind == "mod_item" && !node_text(node, ctx.bytes).contains('{'))
+        }
         CodeLang::Python => matches!(kind, "import_statement" | "import_from_statement"),
         CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => {
-            matches!(kind, "import_statement")
+            kind == "import_statement"
+                || (kind == "export_statement" && node_text(node, ctx.bytes).contains(" from "))
         }
         CodeLang::Bash => {
             kind == "command"
@@ -379,12 +383,13 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
         CodeLang::Php => matches!(kind, "namespace_use_declaration"),
     };
     if is_import {
-        let raw = node_text(node, ctx.bytes)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let raw: String = node_text(node, ctx.bytes)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(512)
+            .collect();
         if !raw.is_empty() {
             ctx.result.raw_imports.push(raw);
         }

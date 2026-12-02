@@ -1,10 +1,12 @@
 use crate::languages::ConfigLang;
+use crate::resolver::CargoDepRaw;
 use codeatlas_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
 pub struct ParsedConfig {
     pub nodes: Vec<NodeRecord>,
     pub edges: Vec<EdgeRecord>,
+    pub cargo_deps: Vec<CargoDepRaw>,
 }
 
 pub fn parse_config_file(
@@ -17,6 +19,7 @@ pub fn parse_config_file(
     let mut out = ParsedConfig {
         nodes: Vec::new(),
         edges: Vec::new(),
+        cargo_deps: Vec::new(),
     };
     let file_id = format!("file:{rel_path}");
 
@@ -111,20 +114,34 @@ fn parse_cargo_toml(
             }
         }
     }
-    if let Some(deps) = val.get("dependencies").and_then(|v| v.as_table()) {
-        for (dep, spec) in deps {
-            let dst = spec
-                .get("path")
-                .and_then(|p| p.as_str())
-                .map(|p| format!("dep:{dep} ({p})"))
-                .unwrap_or_else(|| format!("ext:crate:{dep}"));
-            out.edges.push(EdgeRecord {
-                src_id: file_id.to_string(),
-                dst_id: dst,
-                kind: EdgeKind::Imports,
-                confidence: Confidence::ResolvedAst,
-                metadata: format!("cargo dep {dep}"),
-            });
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(deps) = val.get(section).and_then(|v| v.as_table()) {
+            for (dep, spec) in deps {
+                let path = spec
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .map(ToString::to_string);
+                let workspace = spec
+                    .get("workspace")
+                    .and_then(|w| w.as_bool())
+                    .unwrap_or(false);
+                if path.is_some() || workspace {
+                    out.cargo_deps.push(CargoDepRaw {
+                        dep_name: dep.clone(),
+                        path,
+                        workspace,
+                        section: section.to_string(),
+                    });
+                } else {
+                    out.edges.push(EdgeRecord {
+                        src_id: file_id.to_string(),
+                        dst_id: format!("ext:crate:{dep}"),
+                        kind: EdgeKind::Imports,
+                        confidence: Confidence::ResolvedAst,
+                        metadata: format!("cargo {section} {dep}"),
+                    });
+                }
+            }
         }
     }
 }

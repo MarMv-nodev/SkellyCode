@@ -269,6 +269,22 @@ impl AtlasStore {
             [],
         )?;
 
+        // Garbage-collect orphaned DataChannel nodes whose referencing files were removed
+        tx.execute(
+            "DELETE FROM search_fts WHERE entity_id IN (
+                 SELECT id FROM nodes
+                 WHERE kind = 'data_channel'
+                   AND id NOT IN (SELECT src_id FROM edges UNION SELECT dst_id FROM edges)
+             )",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM nodes
+             WHERE kind = 'data_channel'
+               AND id NOT IN (SELECT src_id FROM edges UNION SELECT dst_id FROM edges)",
+            [],
+        )?;
+
         let total_files: i64 = tx.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
         let tier = ScaleTier::from_file_count(total_files as usize);
 
@@ -325,7 +341,19 @@ impl AtlasStore {
                     .and_then(|n| n.to_str())
                     .unwrap_or(dir)
                     .to_string();
-                let subsystem = dir.split('/').next().unwrap_or(dir).to_string();
+                let dir_parts: Vec<&str> = dir.split('/').collect();
+                let subsystem = if dir == "." {
+                    "root".to_string()
+                } else if dir_parts.len() >= 2
+                    && matches!(
+                        dir_parts[0],
+                        "crates" | "packages" | "services" | "apps" | "libs" | "engine" | "src"
+                    )
+                {
+                    format!("{}/{}", dir_parts[0], dir_parts[1])
+                } else {
+                    dir_parts[0].to_string()
+                };
                 n_stmt.execute(params![
                     dir_id,
                     dir_name,
@@ -955,6 +983,44 @@ impl AtlasStore {
         })
     }
 
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clears derived indexed graph data (`files`, `nodes`, `edges`, `search_fts`, `embeddings`)
+    /// while preserving `annotations_index` and `meta` — used automatically when `parser_version` bumps.
+    pub fn clear_indexed_graph(&mut self) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM edges", [])?;
+        tx.execute("DELETE FROM nodes", [])?;
+        tx.execute("DELETE FROM files", [])?;
+        tx.execute("DELETE FROM search_fts WHERE kind != 'annotation'", [])?;
+        tx.execute("DELETE FROM embeddings", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn journal_mode(&self) -> Result<String> {
         let mode: String = self
             .conn
@@ -967,7 +1033,7 @@ impl AtlasStore {
         let mut nodes = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, kind, name, path, start_line, signature, subsystem, rank_score
+                "SELECT id, kind, name, path, language, start_line, signature, subsystem, rank_score
                  FROM nodes
                  WHERE kind IN ('file', 'type', 'callable', 'data_channel', 'directory')",
             )?;
@@ -977,10 +1043,11 @@ impl AtlasStore {
                     kind: r.get(1)?,
                     name: r.get(2)?,
                     path: r.get(3)?,
-                    start_line: r.get::<_, i64>(4)? as u32,
-                    signature: r.get(5)?,
-                    subsystem: r.get(6)?,
-                    rank_score: r.get(7)?,
+                    language: r.get(4)?,
+                    start_line: r.get::<_, i64>(5)? as u32,
+                    signature: r.get(6)?,
+                    subsystem: r.get(7)?,
+                    rank_score: r.get(8)?,
                 })
             })?;
             for r in rows {
@@ -1029,8 +1096,33 @@ impl AtlasStore {
         Ok(())
     }
 
-    /// Looks up all known `(short_symbol_name -> node_id)` pairs already persisted in SQLite
-    /// so chunked Tier 2 streaming batches can still link cross-file calls cleanly.
+    /// Loads multi-candidate symbol metadata keyed by short symbol name so the resolver
+    /// can scope `Calls` edges strictly by file/import/language instead of global first-win.
+    pub fn load_symbol_candidates(&self) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
+        let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT name, id, path, language, subsystem FROM nodes WHERE kind IN ('callable', 'type')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SymbolCandidate {
+                    id: r.get(1)?,
+                    file_path: r.get(2)?,
+                    language: r.get(3)?,
+                    subsystem: r.get(4)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (name, cand) = r?;
+            let short = name.rsplit("::").next().unwrap_or(&name).to_string();
+            map.entry(short).or_default().push(cand);
+        }
+        Ok(map)
+    }
+
+    /// Looks up all known `(short_symbol_name -> node_id)` pairs already persisted in SQLite.
     pub fn load_symbol_lookup(&self) -> Result<HashMap<String, String>> {
         let mut map = HashMap::new();
         let mut stmt = self.conn.prepare(
@@ -1259,11 +1351,20 @@ impl AtlasStore {
 }
 
 #[derive(Debug, Clone)]
+pub struct SymbolCandidate {
+    pub id: String,
+    pub file_path: String,
+    pub language: String,
+    pub subsystem: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct GraphNodeLite {
     pub id: String,
     pub kind: String,
     pub name: String,
     pub path: String,
+    pub language: String,
     pub start_line: u32,
     pub signature: String,
     pub subsystem: String,
@@ -1573,5 +1674,72 @@ mod tests {
         let hits2 = store.search("pasto", None, None, 5).unwrap();
         assert_eq!(hits2.len(), 1);
         assert!(hits2[0].annotation_stale);
+    }
+
+    #[test]
+    fn prunes_orphaned_data_channels_when_source_file_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("graph.db");
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&db_path).unwrap();
+
+        let file = FileRecord {
+            path: "viewer/app.js".into(),
+            language: "javascript".into(),
+            content_hash: "h1".into(),
+            size_bytes: 40,
+            line_count: 3,
+            mtime_secs: 0,
+        };
+        let nodes = vec![
+            NodeRecord {
+                id: "file:viewer/app.js".into(),
+                kind: NodeKind::File,
+                name: "app.js".into(),
+                path: "viewer/app.js".into(),
+                language: "javascript".into(),
+                start_line: 1,
+                end_line: 3,
+                signature: String::new(),
+                doc: String::new(),
+                content_hash: "h1".into(),
+                rank_score: 0.7,
+                subsystem: "viewer".into(),
+            },
+            NodeRecord {
+                id: "chan:event:zoom".into(),
+                kind: NodeKind::DataChannel,
+                name: "event:zoom".into(),
+                path: "channel/event/zoom".into(),
+                language: "channel".into(),
+                start_line: 1,
+                end_line: 1,
+                signature: "event channel \"zoom\"".into(),
+                doc: String::new(),
+                content_hash: String::new(),
+                rank_score: 0.75,
+                subsystem: "channel/event".into(),
+            },
+        ];
+        let edges = vec![EdgeRecord {
+            src_id: "file:viewer/app.js".into(),
+            dst_id: "chan:event:zoom".into(),
+            kind: EdgeKind::Subscribes,
+            confidence: Confidence::HeuristicName,
+            metadata: "zoom".into(),
+        }];
+        store
+            .apply_incremental_update(&id, &[], &[file], &nodes, &edges)
+            .unwrap();
+
+        // Now remove viewer/app.js -> orphan chan:event:zoom must be pruned too
+        store
+            .apply_incremental_update(&id, &["viewer/app.js".to_string()], &[], &[], &[])
+            .unwrap();
+        let (snap_nodes, _) = store.export_graph_snapshot().unwrap();
+        assert!(
+            !snap_nodes.iter().any(|n| n.id == "chan:event:zoom"),
+            "Orphaned DataChannel node must be pruned when its last referencing file is removed"
+        );
     }
 }

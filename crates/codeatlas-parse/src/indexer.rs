@@ -1,10 +1,11 @@
 use crate::config_parse::parse_config_file;
 use crate::languages::{FileCategory, classify_file};
+use crate::resolver::{CargoDepRaw, RepoResolutionContext};
 use crate::treesitter::parse_code_file;
 use anyhow::Result;
 use codeatlas_core::{
     AtlasStore, Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
-    ProjectIdentity, ProjectPaths, load_merged_annotations,
+    ProjectIdentity, ProjectPaths, SymbolCandidate, load_merged_annotations,
 };
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -16,6 +17,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 500;
+/// Bumped whenever import/call resolution rules change so stale cached graphs auto-rebuild.
+pub const PARSER_VERSION: &str = "2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -36,10 +39,12 @@ struct DiscoveredFile {
 
 struct ParsedFileBundle {
     file: FileRecord,
+    subsystem: String,
     nodes: Vec<NodeRecord>,
     edges: Vec<EdgeRecord>,
     raw_imports: Vec<String>,
     raw_calls: Vec<(String, String)>,
+    cargo_deps: Vec<CargoDepRaw>,
 }
 
 fn discover_files(root: &Path) -> Vec<DiscoveredFile> {
@@ -118,6 +123,12 @@ pub fn index_repository(
     store: &mut AtlasStore,
 ) -> Result<IndexStats> {
     let started = Instant::now();
+
+    // Auto-rebuild derived index cleanly when parser/resolver semantics upgrade
+    if store.get_meta("parser_version")?.as_deref() != Some(PARSER_VERSION) {
+        store.clear_indexed_graph()?;
+    }
+
     let discovered = discover_files(&identity.worktree_root);
     let existing_hashes = store.get_indexed_file_hashes()?;
 
@@ -128,16 +139,20 @@ pub fn index_repository(
         .cloned()
         .collect();
 
-    // Lightweight global lookup tables (file stems + already-indexed symbols)
-    let mut stem_to_file: HashMap<String, String> = HashMap::with_capacity(discovered.len());
-    for df in &discovered {
-        if let Some(stem) = Path::new(&df.rel_path).file_stem().and_then(|s| s.to_str()) {
-            stem_to_file
-                .entry(stem.to_string())
-                .or_insert_with(|| format!("file:{}", df.rel_path));
-        }
-    }
-    let mut symbol_lookup: HashMap<String, String> = store.load_symbol_lookup()?;
+    // Build O(F) workspace/module resolver once for exact import & scoped call linking
+    let discovered_meta: Vec<(String, String, String)> = discovered
+        .iter()
+        .map(|d| {
+            (
+                d.rel_path.clone(),
+                d.category.language_name().to_string(),
+                subsystem_of(&d.rel_path),
+            )
+        })
+        .collect();
+    let resolver = RepoResolutionContext::build(&identity.worktree_root, &discovered_meta);
+    let mut symbol_candidates: HashMap<String, Vec<SymbolCandidate>> =
+        store.load_symbol_candidates()?;
 
     // Cap rayon thread pool gently for modest laptops (max 4 workers)
     let worker_count = std::thread::available_parallelism()
@@ -201,6 +216,7 @@ pub fn index_repository(
                     let mut edges = Vec::new();
                     let mut raw_imports = Vec::new();
                     let mut raw_calls = Vec::new();
+                    let mut cargo_deps = Vec::new();
 
                     match df.category {
                         FileCategory::Code(cl) => {
@@ -216,6 +232,7 @@ pub fn index_repository(
                                 parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
                             nodes.extend(parsed.nodes);
                             edges.extend(parsed.edges);
+                            cargo_deps = parsed.cargo_deps;
                         }
                     }
 
@@ -228,10 +245,12 @@ pub fn index_repository(
                             line_count,
                             mtime_secs: df.mtime_secs,
                         },
+                        subsystem,
                         nodes,
                         edges,
                         raw_imports,
                         raw_calls,
+                        cargo_deps,
                     })
                 })
                 .collect()
@@ -243,11 +262,25 @@ pub fn index_repository(
         }
 
         total_updated += changed_bundles.len();
+        // Refresh candidate entries for changed files before resolving calls
+        let changed_file_paths: HashSet<&str> =
+            changed_bundles.iter().map(|b| b.file.path.as_str()).collect();
+        for cands in symbol_candidates.values_mut() {
+            cands.retain(|c| !changed_file_paths.contains(c.file_path.as_str()));
+        }
         for b in &changed_bundles {
             for n in &b.nodes {
                 if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
                     let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
-                    symbol_lookup.entry(short).or_insert_with(|| n.id.clone());
+                    symbol_candidates
+                        .entry(short)
+                        .or_default()
+                        .push(SymbolCandidate {
+                            id: n.id.clone(),
+                            file_path: b.file.path.clone(),
+                            language: b.file.language.clone(),
+                            subsystem: b.subsystem.clone(),
+                        });
                 }
             }
         }
@@ -258,26 +291,39 @@ pub fn index_repository(
 
         for b in changed_bundles {
             let file_id = format!("file:{}", b.file.path);
-            for imp in &b.raw_imports {
-                let mut linked = false;
-                for tok in imp
-                    .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                    .filter(|t| t.len() >= 3)
-                {
-                    if let Some(target_file_id) = stem_to_file.get(tok) {
-                        if target_file_id != &file_id {
-                            all_edges.push(EdgeRecord {
-                                src_id: file_id.clone(),
-                                dst_id: target_file_id.clone(),
-                                kind: EdgeKind::Imports,
-                                confidence: Confidence::HeuristicName,
-                                metadata: imp.chars().take(80).collect(),
-                            });
-                            linked = true;
-                        }
-                    }
+            let mut imported_files: HashSet<String> = HashSet::new();
+            let mut imported_subsystems: HashSet<String> = HashSet::new();
+
+            // 1. Workspace/path Cargo.toml dependencies -> real target crate entry files
+            for dep in &b.cargo_deps {
+                if let Some(target_rel) = resolver.resolve_cargo_dep(&b.file.path, dep) {
+                    let edge_kind = if dep.section == "dev-dependencies" {
+                        EdgeKind::Configures
+                    } else {
+                        EdgeKind::Imports
+                    };
+                    all_edges.push(EdgeRecord {
+                        src_id: file_id.clone(),
+                        dst_id: format!("file:{target_rel}"),
+                        kind: edge_kind,
+                        confidence: Confidence::ResolvedAst,
+                        metadata: format!("cargo {} {}", dep.section, dep.dep_name),
+                    });
+                } else {
+                    all_edges.push(EdgeRecord {
+                        src_id: file_id.clone(),
+                        dst_id: format!("ext:crate:{}", dep.dep_name),
+                        kind: EdgeKind::Imports,
+                        confidence: Confidence::ResolvedAst,
+                        metadata: format!("cargo {} {}", dep.section, dep.dep_name),
+                    });
                 }
-                if !linked {
+            }
+
+            // 2. Language-aware imports / mods / includes
+            for imp in &b.raw_imports {
+                let resolved = resolver.resolve_import(&b.file.path, &b.file.language, imp);
+                if resolved.is_empty() {
                     all_edges.push(EdgeRecord {
                         src_id: file_id.clone(),
                         dst_id: format!(
@@ -288,15 +334,39 @@ pub fn index_repository(
                         confidence: Confidence::ResolvedAst,
                         metadata: String::new(),
                     });
+                } else {
+                    for (target_rel, conf) in resolved {
+                        imported_files.insert(target_rel.clone());
+                        if let Some(sub) = resolver.file_subsystem.get(&target_rel) {
+                            imported_subsystems.insert(sub.clone());
+                        }
+                        all_edges.push(EdgeRecord {
+                            src_id: file_id.clone(),
+                            dst_id: format!("file:{target_rel}"),
+                            kind: EdgeKind::Imports,
+                            confidence: conf,
+                            metadata: imp.chars().take(80).collect(),
+                        });
+                    }
                 }
             }
 
+            // 3. Strictly scoped Calls (language family + imported scope + generic stoplist)
             for (caller_id, callee_name) in &b.raw_calls {
-                if let Some(target_id) = symbol_lookup.get(callee_name) {
-                    if target_id != caller_id {
+                if let Some(cands) = symbol_candidates.get(callee_name) {
+                    if let Some(target_id) = resolver.resolve_call(
+                        caller_id,
+                        &b.file.path,
+                        &b.file.language,
+                        &b.subsystem,
+                        &imported_files,
+                        &imported_subsystems,
+                        callee_name,
+                        cands,
+                    ) {
                         all_edges.push(EdgeRecord {
                             src_id: caller_id.clone(),
-                            dst_id: target_id.clone(),
+                            dst_id: target_id,
                             kind: EdgeKind::Calls,
                             confidence: Confidence::HeuristicName,
                             metadata: callee_name.clone(),
@@ -325,6 +395,7 @@ pub fn index_repository(
         store.apply_incremental_update(identity, &pending_removed, &[], &[], &[])?;
     }
 
+    store.set_meta("parser_version", PARSER_VERSION)?;
     let merged_annotations = load_merged_annotations(paths);
     store.sync_annotations(&merged_annotations)?;
 
@@ -399,5 +470,128 @@ mod tests {
         let s3 = index_repository(&id, &paths, &mut store).unwrap();
         assert_eq!(s3.total_files, 5);
         assert!(store.search("minNoise", None, None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolves_rust_workspace_multiline_js_and_blocks_bogus_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws_demo");
+        fs::create_dir_all(root.join("crates/core-lib/src")).unwrap();
+        fs::create_dir_all(root.join("crates/cli-app/src")).unwrap();
+        fs::create_dir_all(root.join("web/src")).unwrap();
+
+        // Workspace root Cargo.toml with workspace.dependencies
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core-lib\", \"crates/cli-app\"]\n[workspace.dependencies]\ncore-lib = { path = \"crates/core-lib\" }\n",
+        )
+        .unwrap();
+
+        // core-lib crate (has Store::open and helper mod; NEVER depends on cli-app)
+        fs::write(
+            root.join("crates/core-lib/Cargo.toml"),
+            "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core-lib/src/lib.rs"),
+            "pub mod store;\npub use store::Store;\npub fn boot() { run(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core-lib/src/store.rs"),
+            "pub struct Store;\nimpl Store {\n    pub fn open() -> Self { Self }\n    pub fn render(&self) {}\n}\n",
+        )
+        .unwrap();
+
+        // cli-app crate depends on core-lib via workspace = true and uses core_lib::Store
+        fs::write(
+            root.join("crates/cli-app/Cargo.toml"),
+            "[package]\nname = \"cli-app\"\nversion = \"0.1.0\"\n[dependencies]\ncore-lib = { workspace = true }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/cli-app/src/main.rs"),
+            "use core_lib::Store;\npub fn run() {\n    let s = Store::open();\n    s.render();\n}\n",
+        )
+        .unwrap();
+
+        // Standalone JS frontend with multi-line import and generic calls matching Rust names
+        fs::write(
+            root.join("web/src/util.js"),
+            "export function formatLabel(x) { return String(x); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("web/src/app.js"),
+            "import {\n  formatLabel\n} from './util';\nfunction init() {\n  open();\n  render();\n  formatLabel('hi');\n}\n",
+        )
+        .unwrap();
+
+        let id = resolve_project_identity(&root).unwrap();
+        let mut paths = resolve_project_paths(&id).unwrap();
+        paths.db_path = tmp.path().join("graph.db");
+        paths.solo_data_dir = tmp.path().join("solo");
+
+        let mut store = AtlasStore::open(&paths.db_path).unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, edges) = store.export_graph_snapshot().unwrap();
+
+        // 1. Rust workspace Cargo.toml dep resolves to real core-lib file (not dep:...)
+        assert!(
+            edges.iter().any(|e| {
+                e.src_id == "file:crates/cli-app/Cargo.toml"
+                    && e.dst_id == "file:crates/core-lib/src/lib.rs"
+                    && e.kind == "imports"
+            }),
+            "Expected cli-app/Cargo.toml -> core-lib/src/lib.rs; got edges: {edges:?}"
+        );
+
+        // 2. Rust `use core_lib::Store;` resolves to real core-lib file
+        assert!(
+            edges.iter().any(|e| {
+                e.src_id == "file:crates/cli-app/src/main.rs"
+                    && (e.dst_id == "file:crates/core-lib/src/lib.rs"
+                        || e.dst_id == "file:crates/core-lib/src/store.rs")
+                    && e.kind == "imports"
+            }),
+            "Expected cli-app/src/main.rs -> core-lib import edge"
+        );
+
+        // 3. Rust `pub mod store;` resolves to core-lib/src/store.rs
+        assert!(
+            edges.iter().any(|e| {
+                e.src_id == "file:crates/core-lib/src/lib.rs"
+                    && e.dst_id == "file:crates/core-lib/src/store.rs"
+                    && e.kind == "imports"
+            }),
+            "Expected mod store -> core-lib/src/store.rs"
+        );
+
+        // 4. Multi-line JS import resolves to web/src/util.js
+        assert!(
+            edges.iter().any(|e| {
+                e.src_id == "file:web/src/app.js"
+                    && e.dst_id == "file:web/src/util.js"
+                    && e.kind == "imports"
+            }),
+            "Expected multi-line JS import -> web/src/util.js"
+        );
+
+        // 5. NO bogus reverse call from core-lib -> cli-app
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e.src_id.contains("core-lib") && e.dst_id.contains("cli-app")),
+            "core-lib must NOT have any bogus reverse edge to cli-app"
+        );
+
+        // 6. NO bogus cross-language calls from JS web/ -> Rust crates/
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e.src_id.contains("web/") && e.dst_id.contains("crates/")),
+            "JS web/ must NOT have any bogus edges into Rust crates/"
+        );
     }
 }

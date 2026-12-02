@@ -253,7 +253,10 @@ pub fn compute_stabilized_clusters(
             // Small prior-directory inertia prevents degenerate collapse into 1 giant cluster
             *votes.entry(labels[u].as_str()).or_insert(0.0) += 0.65;
             for &(v, w) in &weighted_adj[u] {
-                if tg.graph[NodeIndex::new(v)].kind == "data_channel" {
+                if matches!(
+                    tg.graph[NodeIndex::new(v)].kind.as_str(),
+                    "data_channel" | "directory"
+                ) {
                     continue;
                 }
                 *votes.entry(labels[v].as_str()).or_insert(0.0) += w;
