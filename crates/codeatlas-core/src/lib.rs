@@ -17,7 +17,8 @@ pub use identity::{
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
-    SearchHit, SemanticAnnotation, TraverseDirection, TraverseReport, base64_encode, subsystem_of,
+    SearchHit, SemanticAnnotation, TraverseDirection, TraverseReport, base64_encode,
+    is_test_entity, subsystem_of,
 };
 pub use notes::{
     PersistenceMode, ProjectConfig, annotations_fingerprint, detect_active_mode,

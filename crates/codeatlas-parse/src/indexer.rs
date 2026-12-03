@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "4";
+pub const PARSER_VERSION: &str = "5";
 
 static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -357,5 +357,27 @@ mod tests {
         let prod = nodes.iter().find(|n| n.id == "sym:src/lib.rs#prod_fn").unwrap();
         let test = nodes.iter().find(|n| n.id == "sym:src/lib.rs#prod_fn_unit_test").unwrap();
         assert!(prod.rank_score > test.rank_score);
+    }
+
+    #[test]
+    fn avoids_go_import_block_duplication_ts_export_false_imports_and_ranks_prod_above_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "poly_fixes", &[
+            ("go.mod", "module example.com/demo\n"),
+            ("main.go", "package main\nimport (\n\t\"fmt\"\n\t\"example.com/demo/sub\"\n)\nfunc EngineRoute() { fmt.Println(sub.Helper()) }\n"),
+            ("sub/sub.go", "package sub\nfunc Helper() int { return 1 }\n"),
+            ("main_test.go", "package main\nfunc TestEngineRouteMiddleware() {}\n"),
+            ("web/mount.ts", "export const createMount = (x: string) => { /* strips prefix from url */ return x; };\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, edges) = store.export_graph_snapshot().unwrap();
+        // Go: must NOT emit a duplicate `import ( ...` block edge
+        assert!(!edges.iter().any(|e| e.dst_id.starts_with("ext:import:import (")));
+        assert!(edges.iter().any(|e| e.src_id == "file:main.go" && e.dst_id == "file:sub/sub.go" && e.kind == "imports"));
+        // TS: must NOT treat `export const ... /* from */` as an import
+        assert!(!edges.iter().any(|e| e.src_id == "file:web/mount.ts" && e.kind == "imports"));
+        // Search: production `EngineRoute` must outrank `TestEngineRouteMiddleware`
+        let hits = store.search("EngineRoute", None, None, 5).unwrap();
+        assert_eq!(hits[0].name, "EngineRoute");
     }
 }

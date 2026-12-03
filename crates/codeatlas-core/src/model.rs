@@ -1,5 +1,23 @@
 use serde::{Deserialize, Serialize};
 
+/// Language-agnostic test file / test callable detector (Rust, Go, Python, JS/TS, C/C++).
+pub fn is_test_entity(path: &str, kind: &str, name: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    let fname = l.rsplit('/').next().unwrap_or(l.as_str());
+    let test_path = l.starts_with("tests/") || l.starts_with("test/")
+        || l.contains("/tests/") || l.contains("/test/") || l.contains("/__tests__/")
+        || l.ends_with("_test.go") || l.ends_with("_test.rs") || l.ends_with("_test.py")
+        || l.contains(".test.") || l.contains(".spec.") || fname.starts_with("test_");
+    if test_path { return true; }
+    if kind == "callable" {
+        let short = name.rsplit("::").next().unwrap_or(name);
+        if short.starts_with("test_") || (short.starts_with("Test") && short.as_bytes().get(4).is_some_and(u8::is_ascii_uppercase)) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScaleTier { Micro, Medium, Massive }

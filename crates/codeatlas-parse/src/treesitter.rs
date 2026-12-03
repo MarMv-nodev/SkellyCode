@@ -1,5 +1,5 @@
 use crate::languages::CodeLang;
-use codeatlas_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord};
+use codeatlas_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, is_test_entity};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use tree_sitter::{Language, Node, Parser};
@@ -56,7 +56,7 @@ pub fn parse_code_file(lang: CodeLang, rel_path: &str, source: &str, file_hash: 
     let mut seen_ids = HashSet::with_capacity(16);
     let mut ctx = WalkCtx {
         lang, rel_path, file_id: &file_id, bytes: source.as_bytes(), file_hash, subsystem,
-        is_test_file: is_test_path(rel_path), seen_ids: &mut seen_ids, result: &mut result,
+        is_test_file: is_test_entity(rel_path, "file", ""), seen_ids: &mut seen_ids, result: &mut result,
     };
     walk_node(tree.root_node(), None, false, &mut ctx);
     result
@@ -66,13 +66,6 @@ struct WalkCtx<'a> {
     lang: CodeLang, rel_path: &'a str, file_id: &'a str, bytes: &'a [u8],
     file_hash: &'a str, subsystem: &'a str, is_test_file: bool,
     seen_ids: &'a mut HashSet<String>, result: &'a mut ParsedCode,
-}
-
-fn is_test_path(rel_path: &str) -> bool {
-    let l = rel_path.to_ascii_lowercase();
-    l.contains("/__tests__/") || l.contains("/tests/") || l.starts_with("tests/")
-        || l.ends_with("_test.rs") || l.ends_with("_test.go") || l.ends_with("_test.py")
-        || l.contains(".test.") || l.contains(".spec.")
 }
 
 fn has_rust_test_attr(node: Node<'_>, bytes: &[u8]) -> bool {
@@ -264,11 +257,11 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, in_test: bool, ctx: &mu
     let is_import = match ctx.lang {
         CodeLang::Rust => kind == "use_declaration" || (kind == "mod_item" && !txt(node, ctx.bytes).contains('{')),
         CodeLang::Python => matches!(kind, "import_statement" | "import_from_statement"),
-        CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => kind == "import_statement" || (kind == "export_statement" && txt(node, ctx.bytes).contains(" from ")),
+        CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => kind == "import_statement" || (kind == "export_statement" && node.child_by_field_name("source").is_some()),
         CodeLang::Bash => kind == "command" && txt(node, ctx.bytes).trim_start().starts_with("source "),
         CodeLang::C | CodeLang::Cpp => kind == "preproc_include",
         CodeLang::CSharp => kind == "using_directive",
-        CodeLang::Go => matches!(kind, "import_spec" | "import_declaration"),
+        CodeLang::Go => kind == "import_spec",
         CodeLang::Java => kind == "import_declaration",
         CodeLang::Ruby => kind == "call" && (txt(node, ctx.bytes).starts_with("require") || txt(node, ctx.bytes).starts_with("load")),
         CodeLang::Php => kind == "namespace_use_declaration",

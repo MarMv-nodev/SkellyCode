@@ -2,7 +2,7 @@ use crate::identity::ProjectIdentity;
 use crate::model::{
     Confidence, DirectorySummary, EdgeKind, EdgeRecord, FileOutline, FileRecord, NodeKind,
     NodeRecord, OverviewReport, ScaleTier, SearchHit, SemanticAnnotation, TraverseDirection,
-    TraverseItem, TraverseReport, subsystem_of,
+    TraverseItem, TraverseReport, is_test_entity, subsystem_of,
 };
 use crate::tokenizer::{build_fts_query, build_fts_query_and, tokenize_code};
 use anyhow::{Context, Result};
@@ -374,17 +374,20 @@ impl AtlasStore {
              ORDER BY bm ASC LIMIT ?4"
         };
         let mut st = self.conn.prepare_cached(sql)?;
+        let wants_tests = ql.contains("test");
         let rows = st.query_map(params![fts_q, kind_f, scope_f, cap], |r| {
+            let kind: String = r.get(1)?;
             let name: String = r.get(2)?;
             let path: String = r.get(3)?;
             let rank: f64 = r.get(11)?;
             let mut score = -r.get::<_, f64>(8)?;
             let nl = name.to_ascii_lowercase();
             if nl == ql { score += 20.0; } else if nl.contains(ql) { score += 6.0; }
-            let is_test_hit = rank <= 0.30 || path.contains("/__tests__/") || path.contains(".test.") || path.contains(".spec.");
-            if !is_test_hit { score += 1.5; }
+            if !wants_tests && (rank <= 0.30 || is_test_entity(&path, &kind, &name)) {
+                score *= 0.35;
+            }
             Ok(SearchHit {
-                id: r.get(0)?, kind: r.get(1)?, name, path,
+                id: r.get(0)?, kind, name, path,
                 start_line: r.get::<_, i64>(4)? as u32, end_line: r.get::<_, i64>(5)? as u32,
                 signature: r.get(6)?, subsystem: r.get(7)?, score,
                 annotation_summary: r.get(9)?, annotation_stale: r.get::<_, i64>(10)? != 0,
@@ -399,16 +402,18 @@ impl AtlasStore {
         let ql = query.trim().to_ascii_lowercase();
         let kind_f = kind.map(|k| k.as_str());
         let scope_f = scope.map(|s| format!("{}%", s.trim_start_matches("./")));
-        let cap = (limit.max(1) * 4).min(200) as i64;
+        let cap = (limit.max(1) * 5).min(250) as i64;
         let (mut hits, mut seen) = (Vec::with_capacity(limit), HashSet::with_capacity(limit));
 
         // Fast Pass 1: AND-intersection for multi-term queries (high precision, avoids broad OR scans).
         if let Some(and_q) = build_fts_query_and(query) {
             self.run_fts_pass(&and_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
         }
-        // Pass 2: OR fallback when single-term, or when AND had no exact identifier hit and < 3 hits.
+        // Pass 2: OR fallback when single-term, or when AND had no exact hit and < 3 production hits.
+        let wants_tests = ql.contains("test");
         let has_exact = hits.iter().any(|h| h.name.eq_ignore_ascii_case(&ql));
-        if hits.is_empty() || (!has_exact && hits.len() < limit.min(3)) {
+        let prod_hits = if wants_tests { hits.len() } else { hits.iter().filter(|h| !is_test_entity(&h.path, &h.kind, &h.name)).count() };
+        if hits.is_empty() || (!has_exact && prod_hits < limit.min(3)) {
             self.run_fts_pass(&or_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
