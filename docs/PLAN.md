@@ -17,11 +17,11 @@
 
 ---
 
-## 2. Próximos pasos inmediatos (esperando confirmación del usuario)
+## 2. Despliegue y cierre completados
 
-- [ ] **Instalar binario y actualizar plugin global:** copiar `./target/release/codeatlas` a `~/.local/bin/codeatlas` y ejecutar `codeatlas setup antigravity` para activar el nuevo `hooks.json`, `rules/AGENTS.md` y `SKILL.md`.
-- [ ] **Dogfooding de anotaciones sobre CodeAtlas (`~/.local/share/codeatlas/`):** refrescar la nota `[STALE]` de `dir:crates/codeatlas-core/src` y crear notas de dominio para `crates/codeatlas-parse/src`, `crates/codeatlas-graph/src`, `crates/codeatlas-view/src`, `crates/codeatlas-cli/src` y `viewer/src`.
-- [ ] **Integrar en `main`:** fusionar la rama `agent_map_automation_check` en `main` y decidir si conservar o eliminar este worktree.
+- [x] **Instalar binario y actualizar plugin global:** `./target/release/codeatlas` instalado atómicamente en `~/.local/bin/codeatlas` y `codeatlas setup antigravity` ejecutado (actualizados `hooks.json`, `rules/AGENTS.md` y `SKILL.md` con respaldo automático).
+- [x] **Dogfooding de anotaciones sobre CodeAtlas (`~/.local/share/codeatlas/`):** nota de `dir:crates/codeatlas-core/src` refrescada y añadidas notas de dominio para `crates/codeatlas-parse/src`, `crates/codeatlas-graph/src`, `crates/codeatlas-view/src`, `crates/codeatlas-cli/src` y `viewer/src` (**6 activas / 0 stale**).
+- [x] **Integrar en `main`:** rama `agent_map_automation_check` integrada en `main` por fast-forward (worktree conservado a petición del usuario).
 
 ---
 

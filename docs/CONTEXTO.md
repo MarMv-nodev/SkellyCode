@@ -78,7 +78,6 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 ## 5. Estado actual (2026-12-01)
 
-- **Versión:** `0.1.0`.
-- **Rama activa:** worktree `agent_map_automation_check` (sobre `main` `2fb91dc`).
-- **Verificación:** `cargo test --workspace` (**48/48 tests en verde**, 0 warnings) y `cargo build --release -p codeatlas-cli` verificado en entorno temporal aislado (`bogus_ext_import_count = 0`, diagrama Mermaid exacto, hooks verificados).
-- **Pendiente de confirmación del usuario:** instalar binario en `~/.local/bin/codeatlas` + `codeatlas setup antigravity`, dogfooding de anotaciones en `~/.local/share/codeatlas/` y merge a `main`.
+- **Versión:** `0.1.0` (binario release instalado en `~/.local/bin/codeatlas` y plugin Antigravity actualizado vía `codeatlas setup antigravity`).
+- **Ramas:** cambios integrados en `main` mediante fast-forward desde el worktree `agent_map_automation_check` (worktree conservado a petición del usuario).
+- **Verificación:** `cargo test --workspace` (**48/48 tests en verde**, 0 warnings), `codeatlas doctor` en `[OK]` completo y dogfooding activo con **6 notas de dominio activas / 0 stale** en `~/.local/share/codeatlas/` (`codeatlas-core`, `codeatlas-parse`, `codeatlas-graph`, `codeatlas-view`, `codeatlas-cli`, `viewer`).
