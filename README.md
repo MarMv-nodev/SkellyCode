@@ -6,9 +6,14 @@
 
 - **Agent-first, zero boilerplate:** Fixed opinionated 4-level graph schema exposed through **6 orthogonal tools** (CLI = MCP `stdio` = MCP `Streamable HTTP`) so agents never waste tokens grepping blindly or inventing mapping scripts.
 - **Scales adaptively from 15 files to 200k+ files:**
-  - **Tier 0 (`< 100 files`):** Instant in-memory Tree-sitter atlas (~1–2k tokens), zero embeddings.
-  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + transient `petgraph` (PageRank, $k$-core, Jaccard-stabilized clusters), zero embeddings downloaded.
+  - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens), zero embeddings.
+  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + transient `petgraph` (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
   - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + lazy one-time download of a 29.5 MB pure-Rust static Model2Vec model (`minishlab/potion-base-8M`) fused with BM25 via Reciprocal Rank Fusion (RRF).
+- **Zero-touch agent automation:**
+  - Persistent MCP servers keep a warm `RepoSessionCache` guarded by Linux `inotify` + SQLite WAL + `config.toml`/annotation fingerprinting (0 ms staleness on edits, instant warm queries).
+  - Incremental indexing automatically prunes dangling internal edges and heals cross-file imports/calls when files are added, renamed, or deleted.
+  - Antigravity lifecycle hooks (`SessionStart` + `PostToolUse` across CLI and IDE file-edit tools) refresh all open code workspaces (offloading cold repos `> 600` files to background) and inject a compact `SessionStart` status cue with exact `project_root` and `[STALE]` note reminders.
+  - Transactional `codeatlas setup` wires MCP configs, `SKILL.md`, and always-on rules (`AGENTS.md` / `CLAUDE.md`) across harnesses.
 - **Cross-subsystem concept localization (`bridge`):** Connects distant concepts (e.g. `VehiclePhysics` ↔ `GrassBend.hlsl`) across code, event buses (`emit`/`subscribe`), env keys, and GPU shaders using hub-damped Dijkstra — or surfaces the **nearest shared architectural substrate** when wiring a brand-new feature.
 - **13 languages + config/infra + shaders:** Rust, Python, JavaScript, TypeScript, TSX, Bash, C, C++, C#, Go, Java, Ruby, PHP + native parsers for `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile`, and HLSL/GLSL/WGSL shaders.
 - **3-tier persistence & strict project isolation:**
@@ -36,6 +41,16 @@ flowchart TD
   %% +5 standalone/config/docs subsystems omitted from backbone diagram
 ```
 
+## Project Structure & Living Docs
+
+- `crates/codeatlas-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v4), tokenizer, redaction, 3-tier annotations, Vault sync, and Model2Vec+RRF embeddings.
+- `crates/codeatlas-parse`: Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v6), workspace-aware import/call resolver, and self-healing incremental indexer.
+- `crates/codeatlas-graph`: Transient `petgraph` analytics (PageRank, $k$-core, subsystem anchoring) and hub-damped cross-subsystem `bridge`.
+- `crates/codeatlas-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction), vertical Mermaid renderer, and offline ELK.js + SVG viewer.
+- `crates/codeatlas-cli`: Unified CLI, stdio & Streamable HTTP MCP servers, `inotify` session cache, lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
+- `skills/codeatlas/SKILL.md` & `devcontainer-feature/codeatlas/`: Canonical agent skill and Dev Container feature.
+- Living docs: [docs/CONTEXTO.md](docs/CONTEXTO.md) (architecture, invariants & technical decisions) and [docs/PLAN.md](docs/PLAN.md) (milestones, checklist & roadmap).
+
 ## Quickstart
 
 ```bash
@@ -46,8 +61,12 @@ cargo build --release -p codeatlas-cli
 ./target/release/codeatlas setup antigravity --dry-run
 ./target/release/codeatlas setup antigravity   # or: codex | claude | pi | all
 
-# Read-only diagnostics
+# Read-only diagnostics (verifies binary, cache FS, DB + active/stale notes, and full harness wiring)
 ./target/release/codeatlas doctor
+
+# Safe rollback or removal
+./target/release/codeatlas restore --list
+./target/release/codeatlas uninstall antigravity --dry-run
 ```
 
 ## Dual-Surface Interface (CLI = MCP)
@@ -91,6 +110,8 @@ codeatlas models prefetch
 | Offline ELK.js + SVG HTML generation (741 KB output) | **40 ms** | **12.4 MB** |
 | Browser ELK.js Layered orthogonal layout (Blob Web Worker) | **15–370 ms** *(warm: 15–27 ms)* | Off-main-thread |
 | Pure-Rust Model2Vec (`potion-base-8M`, 29.5 MB) — 1,000 cards | **813 ms** *(debug)* | **84.9 MB** |
+
+> *Note:* Table reflects the measured v0.1 baseline prior to cold bulk-load + persistent `inotify` MCP session cache (`64aad39`) and schema v4 (`dcf1451`). Updated hardware re-benchmarks are tracked in [docs/PLAN.md](docs/PLAN.md).
 
 ## License
 
