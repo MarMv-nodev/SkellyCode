@@ -8,7 +8,7 @@ use rmcp::{
     transport::stdio,
 };
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 #[derive(Clone)]
 pub struct CodeAtlasMcp {
@@ -18,7 +18,7 @@ pub struct CodeAtlasMcp {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct OverviewArgs {
-    /// Optional project directory path (defaults to current workspace root).
+    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
     pub project_root: Option<String>,
     /// Maximum directories to list (default: 30).
     pub max_dirs: Option<usize>,
@@ -32,7 +32,7 @@ pub struct OverviewArgs {
 pub struct SearchArgs {
     /// Search query (concept, symbol name, filename, or annotated domain tag).
     pub query: String,
-    /// Optional project directory path.
+    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
     pub project_root: Option<String>,
     /// Optional path prefix scope (e.g. "crates/codeatlas-core").
     pub scope: Option<String>,
@@ -48,7 +48,7 @@ pub struct SearchArgs {
 pub struct TraverseArgs {
     /// Target node ID, file path, or symbol name to traverse from.
     pub entity: String,
-    /// Optional project directory path.
+    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
     pub project_root: Option<String>,
     /// Direction: "both", "in" (callers/importers), or "out" (callees/imports).
     pub direction: Option<String>,
@@ -68,7 +68,7 @@ pub struct BridgeArgs {
     pub from_queries: Vec<String>,
     /// Concept/symbol/module queries for Anchor B (e.g. ["grass movement", "foliage bend"]).
     pub to_queries: Vec<String>,
-    /// Optional project directory path.
+    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
     pub project_root: Option<String>,
     /// Maximum hop depth 1..=8 (default: 5).
     pub max_hops: Option<usize>,
@@ -84,7 +84,7 @@ pub struct ViewArgs {
     pub format: Option<String>,
     /// Optional explicit output file path (defaults to local cache view.html for html, inline for mermaid/compact).
     pub output_path: Option<String>,
-    /// Optional project directory path.
+    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
     pub project_root: Option<String>,
     /// Max files included in HTML payload (default: 600).
     pub max_files: Option<usize>,
@@ -102,7 +102,7 @@ pub struct AnnotateArgs {
     pub tags: Option<Vec<String>>,
     /// Optional invariants or contracts to remember.
     pub invariants: Option<Vec<String>>,
-    /// Optional project directory path.
+    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
     pub project_root: Option<String>,
 }
 
@@ -111,58 +111,86 @@ fn tool_ok(res: Result<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+fn is_plugin_install_dir(dir: &Path) -> bool {
+    let has_plugin_files = dir.join("plugin.json").is_file() && dir.join("mcp_config.json").is_file();
+    let in_plugins_root = dir.to_string_lossy().replace('\\', "/").contains("/plugins/codeatlas");
+    has_plugin_files && (in_plugins_root || !dir.join(".git").exists())
+}
+
+fn resolve_mcp_root(arg_root: Option<&str>, default_root: Option<&Path>, cwd: Option<&Path>) -> Result<Option<PathBuf>, McpError> {
+    if let Some(r) = arg_root.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(PathBuf::from(r)));
+    }
+    if let Some(d) = default_root {
+        return Ok(Some(d.to_path_buf()));
+    }
+    if let Some(c) = cwd
+        && is_plugin_install_dir(c)
+    {
+        return Err(McpError::invalid_params(
+            format!(
+                "project_root is required: this MCP server's working directory is the CodeAtlas plugin folder ({}), not your workspace. Pass project_root set to the active repository path.",
+                c.display()
+            ),
+            None,
+        ));
+    }
+    Ok(None)
+}
+
 impl CodeAtlasMcp {
     pub fn new(default_root: Option<PathBuf>) -> Self {
         Self { default_root, cache: Arc::new(RepoSessionCache::default()) }
     }
 
-    fn effective_root(&self, arg_root: Option<&str>) -> Option<PathBuf> {
-        arg_root.map(PathBuf::from).or_else(|| self.default_root.clone())
+    fn effective_root(&self, arg_root: Option<&str>) -> Result<Option<PathBuf>, McpError> {
+        let cwd = std::env::current_dir().ok();
+        resolve_mcp_root(arg_root, self.default_root.as_deref(), cwd.as_deref())
     }
 }
 
 #[tool_router]
 impl CodeAtlasMcp {
-    #[tool(name = "map_overview", description = "Get a compact architectural atlas of the project (scale tier, languages, directory/module tree, and semantic annotations). Auto-refreshes changed files incrementally.")]
+    #[tool(name = "map_overview", description = "Get a compact architectural atlas of the project (scale tier, languages, directory/module tree, and semantic annotations). Always pass project_root set to the active workspace path.")]
     pub async fn map_overview(&self, Parameters(a): Parameters<OverviewArgs>) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(a.project_root.as_deref());
+        let root = self.effective_root(a.project_root.as_deref())?;
         tool_ok(self.cache.overview_cached(root.as_deref(), a.max_dirs.unwrap_or(30), a.outlines.unwrap_or(false), a.token_budget.unwrap_or(1500), false))
     }
 
-    #[tool(name = "map_search", description = "Search code symbols, files, config channels, and agent domain notes using code-aware camelCase/snake_case BM25 within a strict token budget.")]
+    #[tool(name = "map_search", description = "Search code symbols, files, config channels, and agent domain notes using code-aware camelCase/snake_case BM25 within a strict token budget. Always pass project_root.")]
     pub async fn map_search(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(a.project_root.as_deref());
+        let root = self.effective_root(a.project_root.as_deref())?;
         tool_ok(self.cache.with_repo(root.as_deref(), |_, p, s| {
             ops::search_on(p, s, &a.query, a.scope.as_deref(), a.kind.as_deref(), a.limit.unwrap_or(15), a.token_budget.unwrap_or(1500), false)
         }))
     }
 
-    #[tool(name = "map_traverse", description = "Traverse callers, callees, imports, or config edges from any file, directory, or symbol with bounded hops, hub damping, and epistemic confidence markers.")]
+    #[tool(name = "map_traverse", description = "Traverse callers, callees, imports, or config edges from any file, directory, or symbol with bounded hops, hub damping, and epistemic confidence markers. Always pass project_root.")]
     pub async fn map_traverse(&self, Parameters(a): Parameters<TraverseArgs>) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(a.project_root.as_deref());
+        let root = self.effective_root(a.project_root.as_deref())?;
         tool_ok(self.cache.with_repo(root.as_deref(), |_, _, s| {
             ops::traverse_on(s, &a.entity, a.direction.as_deref().unwrap_or("both"), a.edge_kinds.as_deref(), a.max_hops.unwrap_or(2), a.limit.unwrap_or(30), a.token_budget.unwrap_or(1500), false)
         }))
     }
 
-    #[tool(name = "map_bridge", description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet.")]
+    #[tool(name = "map_bridge", description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet. Always pass project_root.")]
     pub async fn map_bridge(&self, Parameters(a): Parameters<BridgeArgs>) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(a.project_root.as_deref());
+        let root = self.effective_root(a.project_root.as_deref())?;
         tool_ok(self.cache.bridge_cached(root.as_deref(), &a.from_queries, &a.to_queries, a.max_hops.unwrap_or(5), a.max_paths.unwrap_or(5), a.token_budget.unwrap_or(1500), false))
     }
 
-    #[tool(name = "map_view", description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch interactive HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree.")]
+    #[tool(name = "map_view", description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch interactive HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree. Always pass project_root.")]
     pub async fn map_view(&self, Parameters(a): Parameters<ViewArgs>) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(a.project_root.as_deref());
+        let root = self.effective_root(a.project_root.as_deref())?;
         let out = a.output_path.map(PathBuf::from);
         tool_ok(self.cache.with_repo(root.as_deref(), |id, p, s| {
             ops::view_on(id, p, s, a.format.as_deref().unwrap_or("html"), out.as_deref(), a.max_files.unwrap_or(600), a.max_nodes.unwrap_or(20))
         }))
     }
 
-    #[tool(name = "map_annotate", description = "Save or update a concise semantic summary and domain tags for a directory, file, or symbol. Anchored to content hash for automatic stale detection; redacts <private> blocks and secrets.")]
+    #[tool(name = "map_annotate", description = "Save or update a concise semantic summary and domain tags for a directory, file, or symbol. Anchored to content hash for automatic stale detection; redacts <private> blocks and secrets. Always pass project_root.")]
     pub async fn map_annotate(&self, Parameters(a): Parameters<AnnotateArgs>) -> Result<CallToolResult, McpError> {
-        let root = self.effective_root(a.project_root.as_deref());
+        let root = self.effective_root(a.project_root.as_deref())?;
         let (tags, invs) = (a.tags.unwrap_or_default(), a.invariants.unwrap_or_default());
         tool_ok(self.cache.with_repo(root.as_deref(), |id, p, s| {
             ops::annotate_on(id, p, s, &a.target_id, &a.summary, &tags, &invs)
@@ -175,11 +203,32 @@ impl ServerHandler for CodeAtlasMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("codeatlas", env!("CARGO_PKG_VERSION")))
-            .with_instructions("CodeAtlas: adaptive-scale polyglot codebase graph & architectural map. Start with map_overview, locate concepts with map_search, inspect dependencies with map_traverse, and optionally save domain notes with map_annotate.")
+            .with_instructions("CodeAtlas: adaptive-scale polyglot codebase graph & architectural map. Always pass project_root set to the active workspace directory. Start with map_overview, locate concepts with map_search, inspect dependencies with map_traverse, and optionally save domain notes with map_annotate.")
     }
 }
 
 pub async fn serve_stdio(default_root: Option<PathBuf>) -> Result<()> {
     CodeAtlasMcp::new(default_root).serve(stdio()).await?.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn rejects_implicit_plugin_dir_when_project_root_omitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("plugins/codeatlas");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("plugin.json"), "{\"name\":\"codeatlas\"}\n").unwrap();
+        fs::write(plugin_dir.join("mcp_config.json"), "{}\n").unwrap();
+
+        let err = resolve_mcp_root(None, None, Some(&plugin_dir)).unwrap_err();
+        assert!(err.message.contains("project_root is required"));
+
+        let ok = resolve_mcp_root(Some("/tmp/my-repo"), None, Some(&plugin_dir)).unwrap();
+        assert_eq!(ok, Some(PathBuf::from("/tmp/my-repo")));
+    }
 }

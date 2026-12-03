@@ -138,14 +138,25 @@ pub fn find_bridge_with_graph(store: &AtlasStore, tg: &TransientGraph, from_q: &
             direct_paths: Vec::new(), shared_substrates: Vec::new(), has_uncertain_edges: false,
         });
     }
+    // Exclude overlapping seeds (e.g. shared search token hitting both anchors) when distinct anchors exist,
+    // so we surface genuine multi-hop paths instead of trivial 0-hop self-matches.
+    let fset_all: HashSet<_> = from_idxs.iter().copied().collect();
+    let tset_all: HashSet<_> = to_idxs.iter().copied().collect();
+    let from_distinct: Vec<NodeIndex> = from_idxs.iter().copied().filter(|n| !tset_all.contains(n)).collect();
+    let to_distinct: Vec<NodeIndex> = to_idxs.iter().copied().filter(|n| !fset_all.contains(n)).collect();
+    let active_from: &[NodeIndex] = if !from_distinct.is_empty() && !to_distinct.is_empty() { &from_distinct } else { &from_idxs };
+    let active_to: &[NodeIndex] = if !from_distinct.is_empty() && !to_distinct.is_empty() { &to_distinct } else { &to_idxs };
+
     let hops = max_hops.clamp(1, 8);
     let deg_penalties: Vec<f64> = tg.in_degrees.iter().map(|&d| 0.65 * (1.0 + d as f64).ln()).collect();
-    let (dist_from, prev_from, touched_from) = run_dijkstra(tg, &deg_penalties, &from_idxs, hops, true);
-    let (dist_to, _, _) = run_dijkstra(tg, &deg_penalties, &to_idxs, hops, false);
+    let (dist_from, prev_from, touched_from) = run_dijkstra(tg, &deg_penalties, active_from, hops, true);
+    let (dist_to, _, _) = run_dijkstra(tg, &deg_penalties, active_to, hops, false);
 
-    let mut reached: Vec<(NodeIndex, f64)> = to_idxs.iter()
+    let mut reached: Vec<(NodeIndex, f64)> = active_to.iter()
         .filter_map(|&t| { let c = dist_from[t.index()]; c.is_finite().then_some((t, c)) })
         .collect();
+    let has_non_trivial = reached.iter().any(|(_, c)| *c > 0.0);
+    if has_non_trivial { reached.retain(|(_, c)| *c > 0.0); }
     reached.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
     let (mut direct_paths, mut has_uncertain_edges) = (Vec::new(), false);
     for (t, cost) in reached.into_iter().take(max_paths.max(1)) {
@@ -154,7 +165,7 @@ pub fn find_bridge_with_graph(store: &AtlasStore, tg: &TransientGraph, from_q: &
         direct_paths.push(p);
     }
 
-    let (fset, tset): (HashSet<_>, HashSet<_>) = (from_idxs.into_iter().collect(), to_idxs.into_iter().collect());
+    let (fset, tset): (HashSet<_>, HashSet<_>) = (active_from.iter().copied().collect(), active_to.iter().copied().collect());
     let mut substrates: Vec<SharedSubstrate> = touched_from.into_iter()
         .filter(|n| !fset.contains(n) && !tset.contains(n) && tg.in_degrees[n.index()] < 50 && dist_to[n.index()].is_finite())
         .map(|node| {
@@ -223,4 +234,36 @@ pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codeatlas_core::{Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, resolve_project_identity};
+
+    #[test]
+    fn avoids_trivial_zero_cost_self_paths_when_anchors_share_a_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![
+            FileRecord { path: "src/api.rs".into(), language: "rust".into(), content_hash: "h1".into(), size_bytes: 50, line_count: 5, mtime_secs: 0 },
+            FileRecord { path: "src/fts.rs".into(), language: "rust".into(), content_hash: "h2".into(), size_bytes: 50, line_count: 5, mtime_secs: 0 },
+        ];
+        let nodes = vec![
+            NodeRecord::simple("file:src/api.rs", NodeKind::File, "api.rs", "src/api.rs", "rust", "h1", 0.7, "src"),
+            NodeRecord::simple("sym:src/api.rs#map_search", NodeKind::Callable, "map_search", "src/api.rs", "rust", "h1", 0.7, "src"),
+            NodeRecord::simple("sym:src/api.rs#SearchHit", NodeKind::Type, "SearchHit", "src/api.rs", "rust", "h1", 0.7, "src"),
+            NodeRecord::simple("file:src/fts.rs", NodeKind::File, "fts.rs", "src/fts.rs", "rust", "h2", 0.7, "src"),
+            NodeRecord::simple("sym:src/fts.rs#search_fts", NodeKind::Callable, "search_fts", "src/fts.rs", "rust", "h2", 0.7, "src"),
+        ];
+        let edges = vec![
+            EdgeRecord::new("sym:src/api.rs#map_search", "sym:src/fts.rs#search_fts", EdgeKind::Calls, Confidence::HeuristicName, "search_fts"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+
+        let rep = find_bridge(&store, &["map_search".into()], &["search_fts".into()], 4, 5).unwrap();
+        assert!(!rep.direct_paths.is_empty());
+        assert!(rep.direct_paths.iter().all(|p| p.total_cost > 0.0 && p.hops.len() >= 2));
+    }
 }

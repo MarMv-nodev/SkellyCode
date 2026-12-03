@@ -8,7 +8,7 @@ use std::{fs, path::{Path, PathBuf}};
 const CANONICAL_SKILL_MD: &str = include_str!("../../../skills/codeatlas/SKILL.md");
 const MARKER_START: &str = "<!-- codeatlas:start -->";
 const MARKER_END: &str = "<!-- codeatlas:end -->";
-const MICRO_RULE_BODY: &str = "# CodeAtlas Navigation\n\nWhen exploring or modifying an unfamiliar or multi-file repository, consult CodeAtlas before broad grepping:\n- Call `map_overview` (or `codeatlas overview`) first to orient on subsystems, scale tier, and existing/stale domain notes.\n- Use `map_search` for concepts/symbols and `map_traverse` for callers, callees, and imports within tight token budgets.\n- Optionally call `map_annotate` when you uncover a module's real architectural role or refresh a `[STALE]` note (never include secrets).";
+const MICRO_RULE_BODY: &str = "# CodeAtlas Navigation\n\nWhen exploring or modifying an unfamiliar or multi-file repository, consult CodeAtlas before broad grepping (always pass `project_root` set to the active workspace path on MCP calls):\n- Call `map_overview` (or `codeatlas overview`) first to orient on subsystems, scale tier, and existing/stale domain notes.\n- Use `map_search` for concepts/symbols and `map_traverse` for callers, callees, and imports within tight token budgets.\n- Optionally call `map_annotate` when you uncover a module's real architectural role or refresh a `[STALE]` note (never include secrets).";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {

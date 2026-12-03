@@ -432,6 +432,10 @@ impl AtlasStore {
         edge_kinds: Option<&[EdgeKind]>, max_hops: u32, limit: usize,
     ) -> Result<Option<TraverseReport>> {
         let Some((root_id, root_name, root_path)) = self.resolve_entity_id(entity_query)? else { return Ok(None); };
+        let root_kind: String = self.conn.prepare_cached("SELECT kind FROM nodes WHERE id=?1")?
+            .query_row(params![&root_id], |r| r.get(0)).optional()?.unwrap_or_default();
+        let root_is_symbol = matches!(root_kind.as_str(), "callable" | "type");
+        let explicit_contains = edge_kinds.is_some_and(|ks| ks.contains(&EdgeKind::Contains));
         let allowed: Option<HashSet<&str>> = edge_kinds.map(|ks| ks.iter().map(EdgeKind::as_str).collect());
         let (mut visited, mut frontier, mut collected, mut has_uncertain) = (HashSet::from([root_id.clone()]), vec![root_id.clone()], Vec::new(), false);
         let mut in_deg_cache: HashMap<String, u32> = HashMap::new();
@@ -470,7 +474,11 @@ impl AtlasStore {
                                     d
                                 }
                             };
-                            next_frontier.push(item.node_id.clone());
+                            // Avoid sibling explosion: when traversing from a symbol, record the enclosing
+                            // file reached via `contains`, but don't fan out into all unrelated siblings in that file.
+                            let expand = !(root_is_symbol && !explicit_contains && item.edge_kind == "contains")
+                                && item.node_kind != "external";
+                            if expand { next_frontier.push(item.node_id.clone()); }
                             collected.push(item);
                         }
                     }
@@ -479,7 +487,17 @@ impl AtlasStore {
             if next_frontier.is_empty() || collected.len() >= limit * 4 { break; }
             frontier = next_frontier;
         }
-        collected.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.in_degree.cmp(&b.in_degree)).then_with(|| a.path.cmp(&b.path)));
+        collected.sort_by(|a, b| {
+            let a_ext = a.node_kind == "external" || a.node_id.starts_with("ext:");
+            let b_ext = b.node_kind == "external" || b.node_id.starts_with("ext:");
+            let a_cnt = a.edge_kind == "contains";
+            let b_cnt = b.edge_kind == "contains";
+            a.depth.cmp(&b.depth)
+                .then_with(|| a_ext.cmp(&b_ext))
+                .then_with(|| a_cnt.cmp(&b_cnt))
+                .then_with(|| a.in_degree.cmp(&b.in_degree))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         let omitted_count = collected.len().saturating_sub(limit);
         collected.truncate(limit);
         Ok(Some(TraverseReport { root_id, root_name, root_path, items: collected, omitted_count, has_uncertain_edges: has_uncertain }))
@@ -509,13 +527,20 @@ impl AtlasStore {
                 dir_files.entry(dir_of(&p)).or_default().push((p, lang, lines));
             }
             let (mut file_syms, mut dir_sym_counts) = (HashMap::<String, Vec<String>>::new(), HashMap::<String, usize>::new());
-            for r in self.conn.prepare_cached("SELECT path, kind, name, signature FROM nodes WHERE kind IN ('type','callable','data_channel') ORDER BY path, start_line")?
+            for r in self.conn.prepare_cached("SELECT path, kind, name, signature FROM nodes WHERE kind IN ('type','callable','data_channel') ORDER BY path, CASE kind WHEN 'type' THEN 0 WHEN 'callable' THEN 1 ELSE 2 END, rank_score DESC, start_line ASC")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
             {
                 let (path, kind, name, sig) = r?;
                 *dir_sym_counts.entry(dir_of(&path)).or_default() += 1;
                 let e = file_syms.entry(path).or_default();
-                if e.len() < 8 { e.push(if !sig.is_empty() && sig.len() <= 64 { sig } else { format!("{kind}:{name}") }); }
+                if e.len() < 8 {
+                    let label = if kind == "data_channel" {
+                        if !sig.is_empty() && sig.len() <= 36 { sig } else { name }
+                    } else {
+                        name
+                    };
+                    if !e.contains(&label) { e.push(label); }
+                }
             }
             let td = dir_files.len();
             let dirs = dir_files.into_iter().take(max_dirs).map(|(dir, files)| {
@@ -758,7 +783,14 @@ pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> Strin
         for f in &d.key_files {
             let fname = Path::new(&f.path).file_name().and_then(|n| n.to_str()).unwrap_or(&f.path);
             let syms = if f.symbols.is_empty() { String::new() } else {
-                format!(" [{}]", f.symbols.iter().take(4).cloned().collect::<Vec<_>>().join(", ").chars().take(54).collect::<String>())
+                let mut picked = String::new();
+                for s in f.symbols.iter().take(5) {
+                    let add = if picked.is_empty() { s.len() } else { s.len() + 2 };
+                    if !picked.is_empty() && picked.len() + add > 72 { break; }
+                    if !picked.is_empty() { picked.push_str(", "); }
+                    picked.push_str(s);
+                }
+                format!(" [{picked}]")
             };
             blk.push_str(&format!("   · {fname} ({}L){syms}\n", f.line_count));
         }
@@ -901,5 +933,43 @@ mod tests {
         assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("3"));
         assert_eq!(store.get_meta("parser_version").unwrap(), None);
         assert_eq!(store.file_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn traverse_from_symbol_avoids_sibling_contains_explosion_and_ranks_callers_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![mk_file("src/a.rs", "rust", "ha"), mk_file("src/b.rs", "rust", "hb")];
+        let mut nodes = vec![
+            NodeRecord::simple("file:src/a.rs", NodeKind::File, "a.rs", "src/a.rs", "rust", "ha", 0.7, "src"),
+            NodeRecord::simple("sym:src/a.rs#target_fn", NodeKind::Callable, "target_fn", "src/a.rs", "rust", "h1", 0.6, "src"),
+            NodeRecord::simple("file:src/b.rs", NodeKind::File, "b.rs", "src/b.rs", "rust", "hb", 0.7, "src"),
+            NodeRecord::simple("sym:src/b.rs#caller_fn", NodeKind::Callable, "caller_fn", "src/b.rs", "rust", "h2", 0.6, "src"),
+            NodeRecord::simple("sym:src/b.rs#grandparent_fn", NodeKind::Callable, "grandparent_fn", "src/b.rs", "rust", "h3", 0.6, "src"),
+        ];
+        let mut edges = vec![
+            EdgeRecord::new("file:src/a.rs", "sym:src/a.rs#target_fn", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("file:src/b.rs", "sym:src/b.rs#caller_fn", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("file:src/b.rs", "sym:src/b.rs#grandparent_fn", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("sym:src/b.rs#caller_fn", "sym:src/a.rs#target_fn", EdgeKind::Calls, Confidence::HeuristicName, "target_fn"),
+            EdgeRecord::new("sym:src/b.rs#grandparent_fn", "sym:src/b.rs#caller_fn", EdgeKind::Calls, Confidence::HeuristicName, "caller_fn"),
+        ];
+        for i in 0..10 {
+            let sid = format!("sym:src/a.rs#unrelated_sibling_{i}");
+            nodes.push(NodeRecord::simple(&sid, NodeKind::Callable, format!("unrelated_sibling_{i}"), "src/a.rs", "rust", "hs", 0.5, "src"));
+            edges.push(EdgeRecord::new("file:src/a.rs", &sid, EdgeKind::Contains, Confidence::ResolvedAst, ""));
+        }
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+
+        let rep = store.traverse("target_fn", TraverseDirection::Both, None, 2, 10).unwrap().unwrap();
+        assert!(rep.items.iter().any(|i| i.name == "caller_fn" && i.depth == 1));
+        assert!(rep.items.iter().any(|i| i.name == "grandparent_fn" && i.depth == 2));
+        assert!(!rep.items.iter().any(|i| i.name.starts_with("unrelated_sibling_")));
+        assert_eq!(rep.items[0].name, "caller_fn");
+
+        let ov = store.overview(&id, "solo", 10, true).unwrap();
+        let compact = format_overview_compact(&ov, 1500);
+        assert!(compact.contains("target_fn") && !compact.contains("callable:"));
     }
 }
