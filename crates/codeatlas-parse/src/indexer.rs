@@ -182,6 +182,138 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
         return Ok(IndexStats { total_files, updated_files: 0, removed_files: 0, skipped_unchanged: total_files, elapsed_ms: started.elapsed().as_millis() });
     }
 
+    let is_cold = existing.is_empty();
+    if is_cold && removed_paths.is_empty() {
+        // True streaming 2-pass cold bulk load: drops secondary indexes once, parses and writes
+        // files/nodes/FTS in 4,000-file chunks (freeing heavy NodeRecords after each chunk),
+        // then resolves cross-file imports/calls against compact interned symbol candidates.
+        let meta: Vec<(String, String, String)> = discovered.iter()
+            .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
+            .collect();
+        let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta, &go_mods);
+
+        struct PendingResolve {
+            file_idx: u32,
+            caller_is_test: bool,
+            raw_imports: Vec<String>,
+            raw_calls: Vec<(String, String)>,
+            cargo_deps: Vec<CargoDepRaw>,
+        }
+
+        let mut sym_candidates: HashMap<String, Vec<(String, u32, bool)>> = HashMap::with_capacity(discovered.len() * 3);
+        let mut pending: Vec<PendingResolve> = Vec::with_capacity(discovered.len());
+        let mut next_rid = 1i64;
+        let mut seen_chan_ids: HashSet<String> = HashSet::new();
+        let mut total_updated = 0usize;
+        let empty_existing = HashMap::new();
+
+        store.begin_cold_bulk_load()?;
+        for (chunk_idx, chunk_dfs) in discovered.chunks(STREAMING_CHUNK_SIZE).enumerate() {
+            let base_idx = chunk_idx * STREAMING_CHUNK_SIZE;
+            let parsed_chunk: Vec<(u32, ParsedBundle)> = if chunk_dfs.len() >= 8 {
+                parse_pool().install(|| {
+                    chunk_dfs.par_iter().enumerate()
+                        .filter_map(|(i, df)| parse_one(df, &empty_existing).map(|b| ((base_idx + i) as u32, b)))
+                        .collect()
+                })
+            } else {
+                chunk_dfs.iter().enumerate()
+                    .filter_map(|(i, df)| parse_one(df, &empty_existing).map(|b| ((base_idx + i) as u32, b)))
+                    .collect()
+            };
+            if parsed_chunk.is_empty() { continue; }
+            let (mut files_c, mut nodes_c, mut edges_c) = (Vec::with_capacity(parsed_chunk.len()), Vec::new(), Vec::new());
+            for (fidx, b) in parsed_chunk {
+                total_updated += 1;
+                let caller_is_test = b.nodes.first().is_some_and(|n| n.is_test);
+                for n in &b.nodes {
+                    if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
+                        let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
+                        sym_candidates.entry(short).or_default().push((n.id.clone(), fidx, n.is_test));
+                    }
+                }
+                if !b.cargo_deps.is_empty() || !b.raw_imports.is_empty() || !b.raw_calls.is_empty() {
+                    pending.push(PendingResolve {
+                        file_idx: fidx, caller_is_test,
+                        raw_imports: b.raw_imports, raw_calls: b.raw_calls, cargo_deps: b.cargo_deps,
+                    });
+                }
+                files_c.push(b.file);
+                nodes_c.extend(b.nodes);
+                edges_c.extend(b.edges);
+            }
+            store.insert_cold_nodes_chunk(&files_c, &nodes_c, &edges_c, &mut next_rid, &mut seen_chan_ids)?;
+        }
+
+        let resolve_pending = |p: &PendingResolve| -> Vec<EdgeRecord> {
+            let (rel_path, lang, sub) = &meta[p.file_idx as usize];
+            let file_id = format!("file:{rel_path}");
+            let mut edges = Vec::with_capacity(p.cargo_deps.len() + p.raw_imports.len() + p.raw_calls.len());
+            let (mut imp_files, mut imp_subs) = (HashSet::new(), HashSet::new());
+            for dep in &p.cargo_deps {
+                let m = format!("cargo {} {}", dep.section, dep.dep_name);
+                if let Some(target) = resolver.resolve_cargo_dep(rel_path, dep) {
+                    let ek = if dep.section == "dev-dependencies" { EdgeKind::Configures } else { EdgeKind::Imports };
+                    edges.push(EdgeRecord::new(&file_id, format!("file:{target}"), ek, Confidence::ResolvedAst, m));
+                } else {
+                    edges.push(EdgeRecord::new(&file_id, format!("ext:crate:{}", dep.dep_name), EdgeKind::Imports, Confidence::ResolvedAst, m));
+                }
+            }
+            let mut resolved_targets: Vec<String> = Vec::new();
+            for imp in &p.raw_imports {
+                let res = resolver.resolve_import(rel_path, lang, imp);
+                if res.is_empty() {
+                    for ext in resolver.external_import_targets(lang, imp) {
+                        edges.push(EdgeRecord::new(&file_id, format!("ext:import:{ext}"), EdgeKind::Imports, Confidence::ResolvedAst, ""));
+                    }
+                } else {
+                    let m: String = imp.chars().take(80).collect();
+                    for (t, conf) in res {
+                        edges.push(EdgeRecord::new(&file_id, format!("file:{t}"), EdgeKind::Imports, conf, &m));
+                        resolved_targets.push(t);
+                    }
+                }
+            }
+            for t in &resolved_targets {
+                if let Some(s) = resolver.file_subsystem.get(t) { imp_subs.insert(s.as_str()); }
+                imp_files.insert(t.as_str());
+            }
+            for (caller, callee) in &p.raw_calls {
+                if let Some(target) = sym_candidates.get(callee)
+                    .and_then(|c| resolver.resolve_call_compact(caller, p.file_idx, lang, sub, p.caller_is_test, &imp_files, &imp_subs, callee, c, &meta))
+                {
+                    edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
+                }
+            }
+            edges
+        };
+
+        for p_chunk in pending.chunks(STREAMING_CHUNK_SIZE) {
+            let chunk_edges: Vec<EdgeRecord> = if p_chunk.len() >= 16 {
+                parse_pool().install(|| p_chunk.par_iter().flat_map_iter(&resolve_pending).collect())
+            } else {
+                p_chunk.iter().flat_map(&resolve_pending).collect()
+            };
+            store.insert_cold_edges_chunk(&chunk_edges)?;
+        }
+        drop(pending);
+        drop(sym_candidates);
+        store.finish_cold_bulk_load(identity, PARSER_VERSION)?;
+        cache_root_commit(identity);
+
+        let ann_sig = annotations_fingerprint(paths);
+        let anns = load_merged_annotations(paths);
+        if !anns.is_empty() || store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+            store.sync_annotations(&anns)?;
+            store.set_meta("ann_sig", &ann_sig)?;
+        }
+        let total_files = store.file_count()?;
+        return Ok(IndexStats {
+            total_files, updated_files: total_updated, removed_files: 0,
+            skipped_unchanged: 0, elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
     // Parse only candidate files (in parallel when >= 8 files, inline otherwise to avoid pool wake overhead).
     let changed_all: Vec<ParsedBundle> = if candidates.len() >= 8 {
         parse_pool().install(|| candidates.par_iter().filter_map(|df| parse_one(df, &existing)).collect())
@@ -200,7 +332,6 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
     }
 
     let total_updated = changed_all.len();
-    let is_cold = existing.is_empty();
     let mut changed_all = changed_all;
 
     // Heal cross-file edges on incremental updates (removed targets, newly added modules, modified exports).

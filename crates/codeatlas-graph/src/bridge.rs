@@ -1,6 +1,6 @@
 use crate::analytics::TransientGraph;
 use anyhow::Result;
-use codeatlas_core::AtlasStore;
+use codeatlas_core::{AtlasStore, Confidence, EdgeKind, NodeKind};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::EdgeRef;
@@ -44,10 +44,12 @@ impl PartialOrd for QueueState { fn partial_cmp(&self, o: &Self) -> Option<Order
 struct PrevEdge { prev: NodeIndex, edge: EdgeIndex, direction: &'static str }
 
 #[inline]
-fn edge_base_cost(kind: &str, forward: bool) -> f64 {
+fn edge_base_cost(kind: EdgeKind, forward: bool) -> f64 {
     let base = match kind {
-        "contains" => 0.25, "emits" | "subscribes" | "reads_writes" | "configures" => 0.70,
-        "calls" | "implements" | "extends" => 1.00, "imports" => 1.20, _ => 1.50,
+        EdgeKind::Contains => 0.25,
+        EdgeKind::Emits | EdgeKind::Subscribes | EdgeKind::ReadsWrites | EdgeKind::Configures => 0.70,
+        EdgeKind::Calls | EdgeKind::Implements | EdgeKind::Extends => 1.00,
+        EdgeKind::Imports => 1.20,
     };
     base + if forward { 0.0 } else { 0.25 }
 }
@@ -69,7 +71,7 @@ fn run_dijkstra(tg: &TransientGraph, deg_penalties: &[f64], seeds: &[NodeIndex],
             for e in tg.graph.edges_directed(node, dir) {
                 let next = if dir == Direction::Outgoing { e.target() } else { e.source() };
                 let ni = next.index();
-                let nc = cost + edge_base_cost(&e.weight().kind, fwd) + deg_penalties[ni];
+                let nc = cost + edge_base_cost(e.weight().kind, fwd) + deg_penalties[ni];
                 if nc < dist[ni] {
                     if dist[ni].is_infinite() { touched.push(next); }
                     dist[ni] = nc;
@@ -94,13 +96,25 @@ fn resolve_seeds(store: &AtlasStore, tg: &TransientGraph, queries: &[String], pe
     };
     for q in queries {
         if let Some((exact_id, _, _)) = store.resolve_entity_id(q)? { add(&exact_id); }
-        let hits = store.search(q, None, None, per_q + 2)?;
+        let hits = store.search(q, None, None, per_q + 4)?;
         let has_code = hits.iter().any(|h| matches!(h.kind.as_str(), "file" | "type" | "callable"));
+        let has_prod = hits.iter().any(|h| tg.id_to_idx.get(&h.id).is_some_and(|&i| !tg.graph[i].is_test));
         let mut added = 0;
         for h in hits {
             if (has_code && h.kind == "data_channel") || added >= per_q { continue; }
+            if has_prod && tg.id_to_idx.get(&h.id).is_some_and(|&i| tg.graph[i].is_test) { continue; }
             if add(&h.id) { added += 1; }
         }
+    }
+    // If production seeds exist, drop any test-only seeds so bridge anchors stay on production code.
+    if idxs.iter().any(|&i| !tg.graph[i].is_test) {
+        let mut prod_idxs = Vec::with_capacity(idxs.len());
+        let mut prod_sums = Vec::with_capacity(sums.len());
+        for (idx, sum) in idxs.into_iter().zip(sums) {
+            if !tg.graph[idx].is_test { prod_idxs.push(idx); prod_sums.push(sum); }
+        }
+        idxs = prod_idxs;
+        sums = prod_sums;
     }
     Ok((idxs, sums))
 }
@@ -110,8 +124,8 @@ fn reconstruct_path(tg: &TransientGraph, prev: &[Option<PrevEdge>], target: Node
     for _ in 0..33 {
         let pe = prev[cur.index()];
         if let Some(p) = pe {
-            let conf = &tg.graph[p.edge].confidence;
-            if conf != "resolved_ast" && conf != "exact_scip" { uncertain = true; }
+            let conf = tg.graph[p.edge].confidence;
+            if !matches!(conf, Confidence::ResolvedAst | Confidence::ExactScip) { uncertain = true; }
         }
         chain.push((cur, pe));
         match pe { Some(p) => cur = p.prev, None => break }
@@ -120,9 +134,9 @@ fn reconstruct_path(tg: &TransientGraph, prev: &[Option<PrevEdge>], target: Node
     let hops = chain.into_iter().map(|(idx, pe)| {
         let n = &tg.graph[idx];
         BridgeHop {
-            node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.clone(), path: n.path.clone(), start_line: n.start_line,
-            via_edge: pe.map(|p| tg.graph[p.edge].kind.clone()),
-            confidence: pe.map(|p| tg.graph[p.edge].confidence.clone()),
+            node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.as_str().into(), path: n.path.clone(), start_line: n.start_line,
+            via_edge: pe.map(|p| tg.graph[p.edge].kind.as_str().into()),
+            confidence: pe.map(|p| tg.graph[p.edge].confidence.as_str().into()),
             direction: pe.map(|p| p.direction.into()),
         }
     }).collect();
@@ -170,14 +184,14 @@ pub fn find_bridge_with_graph(store: &AtlasStore, tg: &TransientGraph, from_q: &
         .filter(|n| !fset.contains(n) && !tset.contains(n) && tg.in_degrees[n.index()] < 50 && dist_to[n.index()].is_finite())
         .map(|node| {
             let (df, dt, n) = (dist_from[node.index()], dist_to[node.index()], &tg.graph[node]);
-            let reason = match n.kind.as_str() {
-                "data_channel" => "shared event/shader/config channel",
-                "file" => "shared module/file",
-                "type" => "shared type/component",
-                "callable" => "shared tick/dispatcher function",
+            let reason = match n.kind {
+                NodeKind::DataChannel => "shared event/shader/config channel",
+                NodeKind::File => "shared module/file",
+                NodeKind::Type => "shared type/component",
+                NodeKind::Callable => "shared tick/dispatcher function",
                 _ => "shared graph node",
             };
-            SharedSubstrate { node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.clone(), path: n.path.clone(), dist_from: df, dist_to: dt, reason: reason.into() }
+            SharedSubstrate { node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.as_str().into(), path: n.path.clone(), dist_from: df, dist_to: dt, reason: reason.into() }
         }).collect();
     substrates.sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
     substrates.truncate(5);
@@ -265,5 +279,39 @@ mod tests {
         let rep = find_bridge(&store, &["map_search".into()], &["search_fts".into()], 4, 5).unwrap();
         assert!(!rep.direct_paths.is_empty());
         assert!(rep.direct_paths.iter().all(|p| p.total_cost > 0.0 && p.hops.len() >= 2));
+    }
+
+    #[test]
+    fn find_bridge_prefers_production_anchors_over_test_symbols() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![
+            FileRecord { path: "compiler/parse/mod.rs".into(), language: "rust".into(), content_hash: "h1".into(), size_bytes: 50, line_count: 5, mtime_secs: 0 },
+            FileRecord { path: "tests/ui/parser_test.rs".into(), language: "rust".into(), content_hash: "h2".into(), size_bytes: 50, line_count: 5, mtime_secs: 0 },
+            FileRecord { path: "compiler/codegen/cx.rs".into(), language: "rust".into(), content_hash: "h3".into(), size_bytes: 50, line_count: 5, mtime_secs: 0 },
+        ];
+        let mut prod_p = NodeRecord::simple("sym:compiler/parse/mod.rs#Parser", NodeKind::Type, "Parser", "compiler/parse/mod.rs", "rust", "h1", 0.001, "compiler/parse");
+        prod_p.is_public = true;
+        let mut test_p = NodeRecord::simple("sym:tests/ui/parser_test.rs#Parser", NodeKind::Type, "Parser", "tests/ui/parser_test.rs", "rust", "h2", 0.9, "tests");
+        test_p.is_test = true;
+        let mut cx = NodeRecord::simple("sym:compiler/codegen/cx.rs#CodegenCx", NodeKind::Type, "CodegenCx", "compiler/codegen/cx.rs", "rust", "h3", 0.5, "compiler/codegen");
+        cx.is_public = true;
+        let nodes = vec![
+            NodeRecord::simple("file:compiler/parse/mod.rs", NodeKind::File, "mod.rs", "compiler/parse/mod.rs", "rust", "h1", 0.5, "compiler/parse"),
+            prod_p,
+            NodeRecord::simple("file:tests/ui/parser_test.rs", NodeKind::File, "parser_test.rs", "tests/ui/parser_test.rs", "rust", "h2", 0.5, "tests"),
+            test_p,
+            NodeRecord::simple("file:compiler/codegen/cx.rs", NodeKind::File, "cx.rs", "compiler/codegen/cx.rs", "rust", "h3", 0.5, "compiler/codegen"),
+            cx,
+        ];
+        let edges = vec![
+            EdgeRecord::new("sym:compiler/parse/mod.rs#Parser", "sym:compiler/codegen/cx.rs#CodegenCx", EdgeKind::Calls, Confidence::ResolvedAst, ""),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+
+        let rep = find_bridge(&store, &["Parser".into()], &["CodegenCx".into()], 4, 5).unwrap();
+        assert!(!rep.from_seeds.is_empty());
+        assert_eq!(rep.from_seeds[0].path, "compiler/parse/mod.rs", "test anchor hijacked bridge: {:?}", rep.from_seeds);
     }
 }

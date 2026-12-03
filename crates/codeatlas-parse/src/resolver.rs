@@ -559,6 +559,51 @@ impl RepoResolutionContext {
         if same_sub_cnt == 1 { return first_same_sub; }
         (fam == "c_cpp" && compat_cnt == 1).then(|| first_compat.unwrap())
     }
+
+    /// Zero-allocation interned call resolver for streaming cold bulk loads (avoids cloning path/lang/subsystem per symbol).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_call_compact<'a>(
+        &self, caller_id: &str, caller_file_idx: u32, caller_lang: &str, caller_sub: &str, caller_is_test: bool,
+        imported_files: &HashSet<&str>, imported_subs: &HashSet<&str>,
+        callee: &str, candidates: &'a [(String, u32, bool)], meta: &[(String, String, String)],
+    ) -> Option<&'a str> {
+        let fam = lang_family(caller_lang);
+        let generic = is_generic_call(callee);
+
+        let (mut compat_cnt, mut first_compat) = (0usize, None);
+        let (mut imp_cnt, mut first_imp) = (0usize, None);
+        let (mut imp_sub_cnt, mut first_imp_sub) = (0usize, None);
+        let (mut same_sub_cnt, mut first_same_sub) = (0usize, None);
+
+        for (cid, fidx, c_is_test) in candidates {
+            let (c_path, c_lang, c_sub) = &meta[*fidx as usize];
+            if cid == caller_id || lang_family(c_lang) != fam { continue; }
+            if !caller_is_test && *c_is_test { continue; }
+            if *fidx == caller_file_idx { return Some(cid.as_str()); }
+            if compat_cnt == 0 { first_compat = Some(cid.as_str()); }
+            compat_cnt += 1;
+            if imported_files.contains(c_path.as_str()) {
+                if imp_cnt == 0 { first_imp = Some(cid.as_str()); }
+                imp_cnt += 1;
+            }
+            if !generic {
+                if imported_subs.contains(c_sub.as_str()) {
+                    if imp_sub_cnt == 0 { first_imp_sub = Some(cid.as_str()); }
+                    imp_sub_cnt += 1;
+                }
+                if c_sub == caller_sub {
+                    if same_sub_cnt == 0 { first_same_sub = Some(cid.as_str()); }
+                    same_sub_cnt += 1;
+                }
+            }
+        }
+        if compat_cnt == 0 { return None; }
+        if imp_cnt == 1 || (!generic && imp_cnt > 0) { return first_imp; }
+        if generic { return None; }
+        if imp_sub_cnt == 1 { return first_imp_sub; }
+        if same_sub_cnt == 1 { return first_same_sub; }
+        (fam == "c_cpp" && compat_cnt == 1).then(|| first_compat.unwrap())
+    }
 }
 
 fn strip_rust_vis(s: &str) -> &str {

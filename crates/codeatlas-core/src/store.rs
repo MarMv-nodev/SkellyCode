@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-const SCHEMA_USER_VERSION: i32 = 4;
+const SCHEMA_USER_VERSION: i32 = 5;
 
 const SECONDARY_INDEXES_CREATE: &str = "
     CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
@@ -20,9 +20,8 @@ const SECONDARY_INDEXES_CREATE: &str = "
     CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
     CREATE INDEX IF NOT EXISTS idx_nodes_short_name ON nodes(short_name);
     CREATE INDEX IF NOT EXISTS idx_nodes_subsystem ON nodes(subsystem);
-    CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_id);
     CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
-    CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);";
+    CREATE INDEX IF NOT EXISTS idx_edges_ext_imports ON edges(dst_id) WHERE kind='imports' AND dst_id LIKE 'ext:import:%';";
 
 const SECONDARY_INDEXES_DROP: &str = "
     DROP INDEX IF EXISTS idx_nodes_path;
@@ -32,7 +31,8 @@ const SECONDARY_INDEXES_DROP: &str = "
     DROP INDEX IF EXISTS idx_nodes_subsystem;
     DROP INDEX IF EXISTS idx_edges_src;
     DROP INDEX IF EXISTS idx_edges_dst;
-    DROP INDEX IF EXISTS idx_edges_kind;";
+    DROP INDEX IF EXISTS idx_edges_kind;
+    DROP INDEX IF EXISTS idx_edges_ext_imports;";
 
 pub struct AtlasStore {
     conn: Connection,
@@ -84,9 +84,9 @@ impl AtlasStore {
              CREATE TABLE IF NOT EXISTS annotations_index (target_id TEXT PRIMARY KEY, source_layer TEXT NOT NULL, summary TEXT NOT NULL, tags TEXT NOT NULL, invariants TEXT NOT NULL, content_hash TEXT NOT NULL, lamport INTEGER NOT NULL, machine_id TEXT NOT NULL, updated_at TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0);
              CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(entity_id UNINDEXED, kind UNINDEXED, path UNINDEXED, name_tokens, path_tokens, doc_tokens, annotation_tokens, tokenize='unicode61');
              CREATE TABLE IF NOT EXISTS embeddings (entity_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL);
-             PRAGMA user_version = 4;"
+             PRAGMA user_version = 5;"
         ))?;
-        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')", [])?;
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '5')", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -112,6 +112,10 @@ impl AtlasStore {
 
     pub fn file_count(&self) -> Result<usize> {
         Ok(self.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    pub fn subsystem_count(&self) -> Result<usize> {
+        Ok(self.conn.query_row("SELECT COUNT(DISTINCT subsystem) FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
     fn write_batch_in_tx(
@@ -210,6 +214,75 @@ impl AtlasStore {
             let mut es = tx.prepare_cached("INSERT OR IGNORE INTO edges (src_id, dst_id, kind, confidence, metadata) VALUES (?1,?2,?3,?4,?5)")?;
             for e in edges { es.execute(params![e.src_id, e.dst_id, e.kind.as_str(), e.confidence.as_str(), e.metadata])?; }
         }
+        tx.execute_batch(SECONDARY_INDEXES_CREATE)?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Starts a streaming multi-chunk cold bulk load by dropping secondary indexes once.
+    pub fn begin_cold_bulk_load(&mut self) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(SECONDARY_INDEXES_DROP)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Inserts one streaming chunk of files, nodes, FTS rows, and AST-internal edges during cold load.
+    pub fn insert_cold_nodes_chunk(
+        &mut self, files: &[FileRecord], nodes: &[NodeRecord], edges: &[EdgeRecord],
+        next_rid: &mut i64, seen_chan_ids: &mut HashSet<String>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut st = tx.prepare_cached("INSERT OR REPLACE INTO files (path, language, content_hash, size_bytes, line_count, mtime_secs) VALUES (?1,?2,?3,?4,?5,?6)")?;
+            for f in files { st.execute(params![f.path, f.language, f.content_hash, f.size_bytes as i64, f.line_count as i64, f.mtime_secs])?; }
+        }
+        {
+            let mut ns = tx.prepare_cached(
+                "INSERT INTO nodes (rowid, id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem, is_test, is_public)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
+            )?;
+            let mut fs = tx.prepare_cached(
+                "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
+            )?;
+            let mut name_buf = String::with_capacity(128);
+            for n in nodes {
+                if n.kind == NodeKind::DataChannel && !seen_chan_ids.insert(n.id.clone()) { continue; }
+                let rid = *next_rid;
+                *next_rid += 1;
+                let sn = short_sym_name(&n.name);
+                ns.execute(params![rid, n.id, n.kind.as_str(), n.name, sn, n.path, n.language, n.start_line as i64, n.end_line as i64, n.signature, n.doc, n.content_hash, n.rank_score, n.subsystem, i32::from(n.is_test), i32::from(n.is_public)])?;
+                name_buf.clear();
+                name_buf.push_str(&n.name);
+                if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
+                let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
+                fs.execute(params![rid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
+            }
+        }
+        if !edges.is_empty() {
+            let mut es = tx.prepare_cached("INSERT OR IGNORE INTO edges (src_id, dst_id, kind, confidence, metadata) VALUES (?1,?2,?3,?4,?5)")?;
+            for e in edges { es.execute(params![e.src_id, e.dst_id, e.kind.as_str(), e.confidence.as_str(), e.metadata])?; }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Inserts one streaming chunk of resolved cross-file edges during cold bulk load.
+    pub fn insert_cold_edges_chunk(&mut self, edges: &[EdgeRecord]) -> Result<()> {
+        if edges.is_empty() { return Ok(()); }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut es = tx.prepare_cached("INSERT OR IGNORE INTO edges (src_id, dst_id, kind, confidence, metadata) VALUES (?1,?2,?3,?4,?5)")?;
+            for e in edges { es.execute(params![e.src_id, e.dst_id, e.kind.as_str(), e.confidence.as_str(), e.metadata])?; }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rebuilds secondary indexes once and refreshes directories & metadata after streaming cold load.
+    pub fn finish_cold_bulk_load(&mut self, identity: &ProjectIdentity, parser_version: &str) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SECONDARY_INDEXES_CREATE)?;
         Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), false)?;
         tx.commit()?;
@@ -460,7 +533,7 @@ impl AtlasStore {
             ("SELECT id, name, path FROM nodes WHERE id=?1", query),
             ("SELECT id, name, path FROM nodes WHERE id=?1", file_id.as_str()),
             ("SELECT id, name, path FROM nodes WHERE path=?1 ORDER BY CASE kind WHEN 'file' THEN 0 ELSE 1 END LIMIT 1", trim),
-            ("SELECT id, name, path FROM nodes WHERE name=?1 ORDER BY rank_score DESC LIMIT 1", query),
+            ("SELECT id, name, path FROM nodes WHERE name=?1 ORDER BY is_test ASC, is_public DESC, rank_score DESC LIMIT 1", query),
         ] {
             if let Some(row) = self.conn.prepare_cached(sql)?.query_row(params![p], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()? {
                 return Ok(Some(row));
@@ -692,6 +765,108 @@ impl AtlasStore {
         Ok((nodes, edges))
     }
 
+    /// Ultra-compact integer-indexed snapshot for PageRank + k-core analytics (0 edge Strings retained).
+    pub fn export_compact_analytics_snapshot(&self) -> Result<(Vec<AnalyticsNodeLite>, Vec<(u32, u32)>, usize)> {
+        let mut nodes = Vec::new();
+        let mut id_to_idx: HashMap<String, u32> = HashMap::new();
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT rowid, id, kind, name, rank_score, is_test FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')"
+            )?;
+            for r in st.query_map([], |r| {
+                let kind: String = r.get(2)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    kind != "directory",
+                    r.get::<_, String>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            })? {
+                let (rowid, id, is_hub_kind, name, rank_score, is_test) = r?;
+                let idx = nodes.len() as u32;
+                id_to_idx.insert(id.clone(), idx);
+                nodes.push(AnalyticsNodeLite { rowid, id, name, is_hub_kind, rank_score, is_test });
+            }
+        }
+        let mut edges = Vec::new();
+        let mut total_edges = 0usize;
+        {
+            let mut st = self.conn.prepare_cached("SELECT src_id, dst_id, kind FROM edges")?;
+            for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                let (src, dst, kind) = r?;
+                if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst)) {
+                    if u != v {
+                        total_edges += 1;
+                        if kind != "contains" {
+                            edges.push((u, v));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((nodes, edges, total_edges))
+    }
+
+    /// Compact snapshot for `bridge` (1-byte EdgeKind + Confidence per edge; omits unused signature/language/subsystem).
+    pub fn export_bridge_snapshot(&self) -> Result<(Vec<BridgeNodeLite>, Vec<(u32, u32, CompactEdge)>)> {
+        let mut nodes = Vec::new();
+        let mut id_to_idx: HashMap<String, u32> = HashMap::new();
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT id, kind, name, path, start_line, is_test FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')"
+            )?;
+            for r in st.query_map([], |r| {
+                let kind_s: String = r.get(1)?;
+                Ok(BridgeNodeLite {
+                    id: r.get(0)?,
+                    kind: NodeKind::parse(&kind_s).unwrap_or(NodeKind::File),
+                    name: r.get(2)?,
+                    path: r.get(3)?,
+                    start_line: r.get::<_, i64>(4)? as u32,
+                    is_test: r.get::<_, i64>(5)? != 0,
+                })
+            })? {
+                let n = r?;
+                let idx = nodes.len() as u32;
+                id_to_idx.insert(n.id.clone(), idx);
+                nodes.push(n);
+            }
+        }
+        let mut edges = Vec::new();
+        {
+            let mut st = self.conn.prepare_cached("SELECT src_id, dst_id, kind, confidence FROM edges")?;
+            for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))? {
+                let (src, dst, kind_s, conf_s) = r?;
+                if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst)) {
+                    if u != v {
+                        edges.push((u, v, CompactEdge {
+                            kind: EdgeKind::parse(&kind_s).unwrap_or(EdgeKind::Imports),
+                            confidence: Confidence::from_str_lossy(&conf_s),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok((nodes, edges))
+    }
+
+    /// Fast integer-PK `rowid` rank_score persistence for compact analytics.
+    pub fn persist_rank_scores_by_rowid(&mut self, updates: &[(i64, f64)]) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !updates.is_empty() {
+            let mut st = tx.prepare_cached("UPDATE nodes SET rank_score=?1 WHERE rowid=?2")?;
+            for &(rowid, score) in updates {
+                st.execute(params![score, rowid])?;
+            }
+        }
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('analytics_version', '1')", [])?;
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('analytics_dirty_edits', '0')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Returns distinct source file paths that have edges targeting any node in `paths`.
     pub fn files_referencing_paths(&self, paths: &[String]) -> Result<Vec<String>> {
         if paths.is_empty() { return Ok(Vec::new()); }
@@ -892,6 +1067,19 @@ pub struct GraphNodeLite {
 #[derive(Debug, Clone)]
 pub struct GraphEdgeLite { pub src_id: String, pub dst_id: String, pub kind: String, pub confidence: String }
 
+#[derive(Debug, Clone)]
+pub struct AnalyticsNodeLite {
+    pub rowid: i64, pub id: String, pub name: String, pub is_hub_kind: bool, pub rank_score: f64, pub is_test: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeNodeLite {
+    pub id: String, pub kind: NodeKind, pub name: String, pub path: String, pub start_line: u32, pub is_test: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompactEdge { pub kind: EdgeKind, pub confidence: Confidence }
+
 fn truncate_word_boundary(s: &str, max_chars: usize) -> String {
     let line = s.lines().next().unwrap_or("").trim();
     if line.chars().count() <= max_chars {
@@ -1083,9 +1271,12 @@ mod tests {
             ).unwrap();
         }
         let store = AtlasStore::open(&db).unwrap();
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("4"));
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("5"));
         assert_eq!(store.get_meta("parser_version").unwrap(), None);
         assert_eq!(store.file_count().unwrap(), 0);
+        // Verify redundant idx_edges_src was dropped in schema v5
+        let has_src_idx: i64 = store.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_edges_src'", [], |r| r.get(0)).unwrap();
+        assert_eq!(has_src_idx, 0);
     }
 
     #[test]
@@ -1195,5 +1386,60 @@ mod tests {
         store.apply_incremental_update(&id, &["src/b.rs".into()], &[], &[], &[]).unwrap();
         let (_, snap_edges) = store.export_graph_snapshot().unwrap();
         assert!(!snap_edges.iter().any(|e| e.dst_id.contains("src/b.rs")), "dangling edges remained: {snap_edges:?}");
+    }
+
+    #[test]
+    fn resolve_entity_id_prefers_production_symbol_over_higher_rank_test_symbol() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![
+            mk_file("compiler/rustc_parse/src/parser.rs", "rust", "h1"),
+            mk_file("tests/ui/consts/cycle.rs", "rust", "h2"),
+        ];
+        let mut prod = NodeRecord::simple("sym:compiler/rustc_parse/src/parser.rs#Parser", NodeKind::Type, "Parser", "compiler/rustc_parse/src/parser.rs", "rust", "hp", 0.0001, "compiler/rustc_parse");
+        prod.is_public = true;
+        let mut test_node = NodeRecord::simple("sym:tests/ui/consts/cycle.rs#Parser", NodeKind::Type, "Parser", "tests/ui/consts/cycle.rs", "rust", "ht", 0.5, "tests");
+        test_node.is_test = true;
+        let nodes = vec![
+            NodeRecord::simple("file:compiler/rustc_parse/src/parser.rs", NodeKind::File, "parser.rs", "compiler/rustc_parse/src/parser.rs", "rust", "h1", 0.5, "compiler/rustc_parse"),
+            prod,
+            NodeRecord::simple("file:tests/ui/consts/cycle.rs", NodeKind::File, "cycle.rs", "tests/ui/consts/cycle.rs", "rust", "h2", 0.5, "tests"),
+            test_node,
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+        let (resolved_id, _, _) = store.resolve_entity_id("Parser").unwrap().unwrap();
+        assert_eq!(resolved_id, "sym:compiler/rustc_parse/src/parser.rs#Parser");
+    }
+
+    #[test]
+    fn streaming_cold_bulk_load_deduplicates_channels_across_chunks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("cold.db")).unwrap();
+        let mut next_rid = 1i64;
+        let mut seen_chans = HashSet::new();
+        let chan = NodeRecord::simple("chan:event:tick", NodeKind::DataChannel, "event:tick", "channel/event/tick", "channel", "", 0.75, "channel/event");
+
+        store.begin_cold_bulk_load().unwrap();
+        store.insert_cold_nodes_chunk(
+            &[mk_file("src/a.rs", "rust", "h1")],
+            &[NodeRecord::simple("file:src/a.rs", NodeKind::File, "a.rs", "src/a.rs", "rust", "h1", 0.7, "src"), chan.clone()],
+            &[EdgeRecord::new("file:src/a.rs", "chan:event:tick", EdgeKind::Emits, Confidence::HeuristicName, "tick")],
+            &mut next_rid, &mut seen_chans,
+        ).unwrap();
+        store.insert_cold_nodes_chunk(
+            &[mk_file("src/b.rs", "rust", "h2")],
+            &[NodeRecord::simple("file:src/b.rs", NodeKind::File, "b.rs", "src/b.rs", "rust", "h2", 0.7, "src"), chan],
+            &[EdgeRecord::new("file:src/b.rs", "chan:event:tick", EdgeKind::Subscribes, Confidence::HeuristicName, "tick")],
+            &mut next_rid, &mut seen_chans,
+        ).unwrap();
+        store.insert_cold_edges_chunk(&[EdgeRecord::new("file:src/a.rs", "file:src/b.rs", EdgeKind::Imports, Confidence::ResolvedAst, "")]).unwrap();
+        store.finish_cold_bulk_load(&id, "7").unwrap();
+
+        assert_eq!(store.file_count().unwrap(), 2);
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        assert_eq!(nodes.iter().filter(|n| n.id == "chan:event:tick").count(), 1);
+        assert!(edges.iter().any(|e| e.src_id == "file:src/a.rs" && e.dst_id == "file:src/b.rs"));
     }
 }

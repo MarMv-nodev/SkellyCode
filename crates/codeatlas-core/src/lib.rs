@@ -26,8 +26,8 @@ pub use notes::{
 };
 pub use redact::redact_sensitive;
 pub use store::{
-    AtlasStore, GraphEdgeLite, GraphNodeLite, SymbolCandidate, format_overview_compact,
-    format_search_compact, format_traverse_compact,
+    AnalyticsNodeLite, AtlasStore, BridgeNodeLite, CompactEdge, GraphEdgeLite, GraphNodeLite,
+    SymbolCandidate, format_overview_compact, format_search_compact, format_traverse_compact,
 };
 pub use vault::{
     MergeOutcome, VaultStatus, default_vault_dir, is_vault_initialized, merge_domain_markdown,
