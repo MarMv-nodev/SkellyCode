@@ -767,8 +767,10 @@ impl AtlasStore {
 
     pub fn load_symbol_candidates(&self) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::new();
-        for r in self.conn.prepare_cached("SELECT short_name, id, path, language, subsystem FROM nodes WHERE kind IN ('callable','type')")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, SymbolCandidate { id: r.get(1)?, file_path: r.get(2)?, language: r.get(3)?, subsystem: r.get(4)? })))?
+        for r in self.conn.prepare_cached("SELECT short_name, id, path, language, subsystem, is_test FROM nodes WHERE kind IN ('callable','type')")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, SymbolCandidate {
+                id: r.get(1)?, file_path: r.get(2)?, language: r.get(3)?, subsystem: r.get(4)?, is_test: r.get::<_, i64>(5)? != 0,
+            })))?
         {
             let (sn, cand) = r?;
             map.entry(sn).or_default().push(cand);
@@ -779,10 +781,12 @@ impl AtlasStore {
     /// Indexed lookup of symbol candidates ONLY for the specific callee short names referenced in an incremental edit.
     pub fn load_symbol_candidates_for(&self, names: &[&str]) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::with_capacity(names.len());
-        let mut st = self.conn.prepare_cached("SELECT id, path, language, subsystem FROM nodes WHERE short_name=?1 AND kind IN ('callable','type')")?;
+        let mut st = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND kind IN ('callable','type')")?;
         for &name in names {
             let mut list = Vec::new();
-            for r in st.query_map(params![name], |r| Ok(SymbolCandidate { id: r.get(0)?, file_path: r.get(1)?, language: r.get(2)?, subsystem: r.get(3)? }))? {
+            for r in st.query_map(params![name], |r| Ok(SymbolCandidate {
+                id: r.get(0)?, file_path: r.get(1)?, language: r.get(2)?, subsystem: r.get(3)?, is_test: r.get::<_, i64>(4)? != 0,
+            }))? {
                 list.push(r?);
             }
             if !list.is_empty() { map.insert(name.to_string(), list); }
@@ -876,7 +880,7 @@ impl AtlasStore {
 }
 
 #[derive(Debug, Clone)]
-pub struct SymbolCandidate { pub id: String, pub file_path: String, pub language: String, pub subsystem: String }
+pub struct SymbolCandidate { pub id: String, pub file_path: String, pub language: String, pub subsystem: String, pub is_test: bool }
 
 #[derive(Debug, Clone)]
 pub struct GraphNodeLite {

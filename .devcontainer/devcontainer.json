@@ -4,5 +4,5 @@
   "mounts": [
     "source=codeatlas-cache-${devcontainerId},target=/home/vscode/.cache/codeatlas,type=volume"
   ],
-  "updateContentCommand": "cargo build --release -p codeatlas-cli && ./target/release/codeatlas index --quiet || true"
+  "updateContentCommand": "cargo build --release -p codeatlas-cli && ./target/release/codeatlas index || true"
 }

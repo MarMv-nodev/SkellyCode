@@ -269,117 +269,161 @@ fn classify_symbol(lang: CodeLang, kind: &str) -> Option<NodeKind> {
     })
 }
 
-fn walk_node(node: Node<'_>, parent_scope: Option<&str>, in_test: bool, ctx: &mut WalkCtx<'_>) {
-    let kind = node.kind();
+fn walk_node<'a>(root: Node<'a>, init_scope: Option<&'a str>, init_test: bool, ctx: &mut WalkCtx<'a>) {
+    let mut stack: Vec<(Node<'a>, Option<&'a str>, bool)> = Vec::with_capacity(64);
+    stack.push((root, init_scope, init_test));
+    let mut child_buf: Vec<Node<'a>> = Vec::with_capacity(16);
 
-    let is_import = match ctx.lang {
-        CodeLang::Rust => kind == "use_declaration" || (kind == "mod_item" && !txt(node, ctx.bytes).contains('{')),
-        CodeLang::Python => matches!(kind, "import_statement" | "import_from_statement"),
-        CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => kind == "import_statement" || (kind == "export_statement" && node.child_by_field_name("source").is_some()),
-        CodeLang::Bash => kind == "command" && txt(node, ctx.bytes).trim_start().starts_with("source "),
-        CodeLang::C | CodeLang::Cpp => kind == "preproc_include",
-        CodeLang::CSharp => kind == "using_directive",
-        CodeLang::Go => kind == "import_spec",
-        CodeLang::Java => kind == "import_declaration",
-        CodeLang::Ruby => kind == "call" && (txt(node, ctx.bytes).starts_with("require") || txt(node, ctx.bytes).starts_with("load")),
-        CodeLang::Php => kind == "namespace_use_declaration",
-    };
-    if is_import {
-        let mut raw = String::new();
-        for tok in txt(node, ctx.bytes).split_whitespace() {
-            if !raw.is_empty() { raw.push(' '); }
-            raw.push_str(tok);
-            if raw.len() >= 512 { raw.truncate(512); break; }
-        }
-        if !raw.is_empty() { ctx.result.raw_imports.push(raw); }
-    }
+    while let Some((node, parent_scope, in_test)) = stack.pop() {
+        let kind = node.kind();
 
-    if ctx.lang == CodeLang::Rust && kind == "mod_item" && txt(node, ctx.bytes).contains('{') {
-        let next_test = in_test || has_rust_test_attr(node, ctx.bytes) || child_name(node, ctx.bytes) == Some("tests");
-        let mut c = node.walk();
-        for ch in node.children(&mut c) { walk_node(ch, parent_scope, next_test, ctx); }
-        return;
-    }
-
-    if ctx.lang == CodeLang::Rust && kind == "impl_item" {
-        let ty = node.child_by_field_name("type").map(|n| txt(n, ctx.bytes).trim());
-        if let (Some(tr), Some(ty_s)) = (node.child_by_field_name("trait").map(|n| txt(n, ctx.bytes).trim()), ty) {
-            ctx.result.edges.push(EdgeRecord::new(format!("sym:{}#{ty_s}", ctx.rel_path), format!("ext:trait:{tr}"), EdgeKind::Implements, Confidence::ResolvedAst, format!("impl {tr} for {ty_s}")));
-        }
-        let next = ty.or(parent_scope);
-        let mut c = node.walk();
-        for ch in node.children(&mut c) { walk_node(ch, next, in_test, ctx); }
-        return;
-    }
-
-    // JS/TS/TSX arrow functions & React components assigned to const/let/var (`export const App: React.FC = () => ...`).
-    if matches!(ctx.lang, CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx)
-        && kind == "variable_declarator"
-        && let (Some(name_n), Some(val_n)) = (node.child_by_field_name("name"), node.child_by_field_name("value"))
-        && name_n.kind() == "identifier"
-        && is_js_callable_value(val_n)
-    {
-        let name = txt(name_n, ctx.bytes).trim();
-        if !name.is_empty() {
-            let (start_line, end_line) = (node.start_position().row as u32 + 1, node.end_position().row as u32 + 1);
-            let mut sym_id = format!("sym:{}#{name}", ctx.rel_path);
-            if !ctx.seen_ids.insert(sym_id.clone()) {
-                sym_id = format!("sym:{}#{name}@{start_line}", ctx.rel_path);
-                ctx.seen_ids.insert(sym_id.clone());
+        let is_import = match ctx.lang {
+            CodeLang::Rust => kind == "use_declaration" || (kind == "mod_item" && !txt(node, ctx.bytes).contains('{')),
+            CodeLang::Python => matches!(kind, "import_statement" | "import_from_statement"),
+            CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => kind == "import_statement" || (kind == "export_statement" && node.child_by_field_name("source").is_some()),
+            CodeLang::Bash => kind == "command" && txt(node, ctx.bytes).trim_start().starts_with("source "),
+            CodeLang::C | CodeLang::Cpp => kind == "preproc_include",
+            CodeLang::CSharp => kind == "using_directive",
+            CodeLang::Go => kind == "import_spec",
+            CodeLang::Java => kind == "import_declaration",
+            CodeLang::Ruby => kind == "call" && (txt(node, ctx.bytes).starts_with("require") || txt(node, ctx.bytes).starts_with("load")),
+            CodeLang::Php => kind == "namespace_use_declaration",
+        };
+        if is_import {
+            let mut raw = String::new();
+            for tok in txt(node, ctx.bytes).split_whitespace() {
+                if !raw.is_empty() { raw.push(' '); }
+                raw.push_str(tok);
+                if raw.len() >= 512 {
+                    let mut end = 512.min(raw.len());
+                    while !raw.is_char_boundary(end) { end -= 1; }
+                    raw.truncate(end);
+                    break;
+                }
             }
-            let doc_anchor = node.parent().and_then(|p| p.parent().filter(|gp| gp.kind() == "export_statement").or(Some(p))).unwrap_or(node);
-            let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
-            let sig = first_line_sig(node, ctx.bytes);
-            let is_test = ctx.is_test_file || in_test || is_test_entity(ctx.rel_path, "callable", name);
-            let is_public = !is_test && is_symbol_public(ctx.lang, node, name, &sig);
-            let rank = if is_test { 0.25 } else { 0.65 };
-            ctx.result.nodes.push(NodeRecord {
-                id: sym_id.clone(), kind: NodeKind::Callable, name: name.to_string(), path: ctx.rel_path.into(),
-                language: ctx.lang.as_str().into(), start_line, end_line,
-                signature: sig, doc: preceding_doc(doc_anchor, ctx.bytes),
-                content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
-                rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,
-            });
-            ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
-            extract_calls_and_channels(val_n, &sym_id, ctx);
-            return;
+            if !raw.is_empty() { ctx.result.raw_imports.push(raw); }
         }
-    }
 
-    if let Some(nk) = classify_symbol(ctx.lang, kind) {
-        if let Some(name) = child_name(node, ctx.bytes) {
-            let (start_line, end_line) = (node.start_position().row as u32 + 1, node.end_position().row as u32 + 1);
-            let scoped = match parent_scope {
-                Some(s) if nk == NodeKind::Callable && !name.contains("::") => format!("{s}::{name}"),
-                _ => name.to_string(),
-            };
-            let mut sym_id = format!("sym:{}#{scoped}", ctx.rel_path);
-            if !ctx.seen_ids.insert(sym_id.clone()) {
-                sym_id = format!("sym:{}#{scoped}@{start_line}", ctx.rel_path);
-                ctx.seen_ids.insert(sym_id.clone());
-            }
-            let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
-            let sig = first_line_sig(node, ctx.bytes);
-            let is_test = ctx.is_test_file
-                || in_test
-                || (ctx.lang == CodeLang::Rust && has_rust_test_attr(node, ctx.bytes))
-                || is_test_entity(ctx.rel_path, nk.as_str(), &scoped);
-            let is_public = !is_test && is_symbol_public(ctx.lang, node, &scoped, &sig);
-            let rank = if is_test { 0.25 } else if nk == NodeKind::Type { 0.8 } else { 0.6 };
-            ctx.result.nodes.push(NodeRecord {
-                id: sym_id.clone(), kind: nk, name: scoped, path: ctx.rel_path.into(), language: ctx.lang.as_str().into(),
-                start_line, end_line, signature: sig, doc: preceding_doc(node, ctx.bytes),
-                content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
-                rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,
-            });
-            ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
-            if nk == NodeKind::Callable { extract_calls_and_channels(node, &sym_id, ctx); return; }
+        if ctx.lang == CodeLang::Rust && kind == "mod_item" && txt(node, ctx.bytes).contains('{') {
+            let next_test = in_test || has_rust_test_attr(node, ctx.bytes) || child_name(node, ctx.bytes) == Some("tests");
             let mut c = node.walk();
-            for ch in node.children(&mut c) { walk_node(ch, Some(name), is_test, ctx); }
-            return;
+            child_buf.clear();
+            child_buf.extend(node.children(&mut c));
+            for ch in child_buf.drain(..).rev() { stack.push((ch, parent_scope, next_test)); }
+            continue;
+        }
+
+        if ctx.lang == CodeLang::Rust && kind == "impl_item" {
+            let ty = node.child_by_field_name("type").map(|n| txt(n, ctx.bytes).trim());
+            if let (Some(tr), Some(ty_s)) = (node.child_by_field_name("trait").map(|n| txt(n, ctx.bytes).trim()), ty) {
+                ctx.result.edges.push(EdgeRecord::new(format!("sym:{}#{ty_s}", ctx.rel_path), format!("ext:trait:{tr}"), EdgeKind::Implements, Confidence::ResolvedAst, format!("impl {tr} for {ty_s}")));
+            }
+            let next = ty.or(parent_scope);
+            let mut c = node.walk();
+            child_buf.clear();
+            child_buf.extend(node.children(&mut c));
+            for ch in child_buf.drain(..).rev() { stack.push((ch, next, in_test)); }
+            continue;
+        }
+
+        // JS/TS/TSX arrow functions & React components assigned to const/let/var (`export const App: React.FC = () => ...`).
+        if matches!(ctx.lang, CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx)
+            && kind == "variable_declarator"
+            && let (Some(name_n), Some(val_n)) = (node.child_by_field_name("name"), node.child_by_field_name("value"))
+            && name_n.kind() == "identifier"
+            && is_js_callable_value(val_n)
+        {
+            let name = txt(name_n, ctx.bytes).trim();
+            if !name.is_empty() {
+                let (start_line, end_line) = (node.start_position().row as u32 + 1, node.end_position().row as u32 + 1);
+                let mut sym_id = format!("sym:{}#{name}", ctx.rel_path);
+                if !ctx.seen_ids.insert(sym_id.clone()) {
+                    sym_id = format!("sym:{}#{name}@{start_line}", ctx.rel_path);
+                    ctx.seen_ids.insert(sym_id.clone());
+                }
+                let doc_anchor = node.parent().and_then(|p| p.parent().filter(|gp| gp.kind() == "export_statement").or(Some(p))).unwrap_or(node);
+                let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
+                let sig = first_line_sig(node, ctx.bytes);
+                let is_test = ctx.is_test_file || in_test || is_test_entity(ctx.rel_path, "callable", name);
+                let is_public = !is_test && is_symbol_public(ctx.lang, node, name, &sig);
+                let rank = if is_test { 0.25 } else { 0.65 };
+                ctx.result.nodes.push(NodeRecord {
+                    id: sym_id.clone(), kind: NodeKind::Callable, name: name.to_string(), path: ctx.rel_path.into(),
+                    language: ctx.lang.as_str().into(), start_line, end_line,
+                    signature: sig, doc: preceding_doc(doc_anchor, ctx.bytes),
+                    content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
+                    rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,
+                });
+                ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
+                extract_calls_and_channels(val_n, &sym_id, ctx);
+                continue;
+            }
+        }
+
+        if let Some(nk) = classify_symbol(ctx.lang, kind) {
+            if let Some(name) = child_name(node, ctx.bytes) {
+                let (start_line, end_line) = (node.start_position().row as u32 + 1, node.end_position().row as u32 + 1);
+                let scoped = match parent_scope {
+                    Some(s) if nk == NodeKind::Callable && !name.contains("::") => format!("{s}::{name}"),
+                    _ => name.to_string(),
+                };
+                let mut sym_id = format!("sym:{}#{scoped}", ctx.rel_path);
+                if !ctx.seen_ids.insert(sym_id.clone()) {
+                    sym_id = format!("sym:{}#{scoped}@{start_line}", ctx.rel_path);
+                    ctx.seen_ids.insert(sym_id.clone());
+                }
+                let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
+                let sig = first_line_sig(node, ctx.bytes);
+                let is_test = ctx.is_test_file
+                    || in_test
+                    || (ctx.lang == CodeLang::Rust && has_rust_test_attr(node, ctx.bytes))
+                    || is_test_entity(ctx.rel_path, nk.as_str(), &scoped);
+                let is_public = !is_test && is_symbol_public(ctx.lang, node, &scoped, &sig);
+                let rank = if is_test { 0.25 } else if nk == NodeKind::Type { 0.8 } else { 0.6 };
+                ctx.result.nodes.push(NodeRecord {
+                    id: sym_id.clone(), kind: nk, name: scoped, path: ctx.rel_path.into(), language: ctx.lang.as_str().into(),
+                    start_line, end_line, signature: sig, doc: preceding_doc(node, ctx.bytes),
+                    content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
+                    rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,
+                });
+                ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
+                if nk == NodeKind::Callable { extract_calls_and_channels(node, &sym_id, ctx); continue; }
+                let mut c = node.walk();
+                child_buf.clear();
+                child_buf.extend(node.children(&mut c));
+                for ch in child_buf.drain(..).rev() { stack.push((ch, Some(name), is_test)); }
+                continue;
+            }
+        }
+
+        let mut c = node.walk();
+        child_buf.clear();
+        child_buf.extend(node.children(&mut c));
+        for ch in child_buf.drain(..).rev() { stack.push((ch, parent_scope, in_test)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_multibyte_utf8_long_import_without_panicking() {
+        for pad_len in 490..=505 {
+            let pad = "a".repeat(pad_len);
+            let src = format!("use foo::{{/* {pad} ———————————— */ bar}};\npub fn ok() {{}}\n");
+            let parsed = parse_code_file(CodeLang::Rust, "src/utf8.rs", &src, "h1", "src");
+            assert!(parsed.nodes.iter().any(|n| n.name == "ok"));
+            assert!(!parsed.raw_imports.is_empty());
+            assert!(parsed.raw_imports[0].len() <= 512);
         }
     }
 
-    let mut c = node.walk();
-    for ch in node.children(&mut c) { walk_node(ch, parent_scope, in_test, ctx); }
+    #[test]
+    fn handles_deeply_nested_ast_without_stack_overflow() {
+        let depth = 1500;
+        let src = format!("fn deep() {{ let x = {}1{}; }}", "(".repeat(depth), ")".repeat(depth));
+        let parsed = parse_code_file(CodeLang::Rust, "src/deep.rs", &src, "h2", "src");
+        assert!(parsed.nodes.iter().any(|n| n.name == "deep"));
+    }
 }

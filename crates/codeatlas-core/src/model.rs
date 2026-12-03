@@ -124,9 +124,20 @@ impl TraverseDirection {
 pub fn subsystem_of(rel_path: &str, is_dir: bool) -> String {
     if rel_path.is_empty() || rel_path == "." { return "root".into(); }
     let parts: Vec<&str> = rel_path.split('/').collect();
-    let min_parts = if is_dir { 2 } else { 3 };
-    if parts.len() >= min_parts
-        && matches!(parts[0], "crates" | "packages" | "services" | "apps" | "libs" | "engine" | "src")
+    let dir_depth = if is_dir { parts.len() } else { parts.len().saturating_sub(1) };
+    if dir_depth >= 4 && parts[0] == "staging" && parts[1] == "src" {
+        return format!("staging/src/{}/{}", parts[2], parts[3]);
+    }
+    if dir_depth >= 3 && parts[0] == "src" && matches!(parts[1], "vs" | "tools") {
+        return format!("src/{}/{}", parts[1], parts[2]);
+    }
+    if dir_depth >= 2
+        && matches!(
+            parts[0],
+            "crates" | "packages" | "services" | "apps" | "libs" | "engine" | "src"
+                | "compiler" | "library" | "pkg" | "cmd" | "extensions" | "modules"
+                | "drivers" | "internal"
+        )
     {
         format!("{}/{}", parts[0], parts[1])
     } else if is_dir || parts.len() >= 2 {
@@ -242,4 +253,22 @@ pub struct SemanticAnnotation {
     pub target_id: String, pub source_layer: String, pub summary: String,
     pub tags: Vec<String>, pub invariants: Vec<String>, pub content_hash: String,
     pub lamport: u64, pub machine_id: String, pub updated_at: String, pub stale: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subsystem_of_handles_massive_monorepo_layouts_and_preserves_crates() {
+        assert_eq!(subsystem_of("crates/codeatlas-core/src/lib.rs", false), "crates/codeatlas-core");
+        assert_eq!(subsystem_of("compiler/rustc_parse/src/lib.rs", false), "compiler/rustc_parse");
+        assert_eq!(subsystem_of("library/core/src/lib.rs", false), "library/core");
+        assert_eq!(subsystem_of("pkg/scheduler/scheduler.go", false), "pkg/scheduler");
+        assert_eq!(subsystem_of("src/vs/editor/common/model/textModel.ts", false), "src/vs/editor");
+        assert_eq!(subsystem_of("src/tools/cargo/src/main.rs", false), "src/tools/cargo");
+        assert_eq!(subsystem_of("staging/src/k8s.io/apiserver/pkg/server.go", false), "staging/src/k8s.io/apiserver");
+        assert_eq!(subsystem_of("extensions/git/src/main.ts", false), "extensions/git");
+        assert_eq!(subsystem_of("modules/gdscript/gdscript.cpp", false), "modules/gdscript");
+    }
 }

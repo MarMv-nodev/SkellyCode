@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "6";
+pub const PARSER_VERSION: &str = "7";
 
 static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -42,23 +42,34 @@ struct ParsedBundle {
     raw_imports: Vec<String>, raw_calls: Vec<(String, String)>, cargo_deps: Vec<CargoDepRaw>,
 }
 
-fn discover_files(root: &Path) -> Vec<DiscoveredFile> {
-    WalkBuilder::new(root)
+fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut go_mods = Vec::new();
+    for e in WalkBuilder::new(root)
         .hidden(false).git_ignore(true).git_global(true).git_exclude(true)
-        .filter_entry(|e| !matches!(e.file_name().to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".codeatlas"))
+        .filter_entry(|e| !matches!(
+            e.file_name().to_string_lossy().as_ref(),
+            ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".codeatlas"
+                | "vendor" | "thirdparty" | "third_party"
+        ))
         .build()
         .flatten()
-        .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-        .filter_map(|e| {
-            let abs = e.path().to_path_buf();
-            let category = classify_file(&abs)?;
-            let meta = e.metadata().ok()?;
-            if meta.len() > MAX_FILE_BYTES { return None; }
-            let rel_path = abs.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-            let mtime_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-            Some(DiscoveredFile { abs_path: abs, rel_path, category, size_bytes: meta.len(), mtime_secs })
-        })
-        .collect()
+    {
+        if !e.file_type().is_some_and(|ft| ft.is_file()) { continue; }
+        let abs = e.path().to_path_buf();
+        let Ok(rel) = abs.strip_prefix(root) else { continue };
+        let rel_path = rel.to_string_lossy().replace('\\', "/");
+        if e.file_name() == "go.mod" {
+            go_mods.push(rel_path);
+            continue;
+        }
+        let Some(category) = classify_file(&abs) else { continue };
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.len() > MAX_FILE_BYTES { continue; }
+        let mtime_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        files.push(DiscoveredFile { abs_path: abs, rel_path, category, size_bytes: meta.len(), mtime_secs });
+    }
+    (files, go_mods)
 }
 
 fn parse_one(df: &DiscoveredFile, existing: &HashMap<String, (String, u64, i64)>) -> Option<ParsedBundle> {
@@ -129,9 +140,10 @@ fn resolve_bundle(
         if let Some(sub) = resolver.file_subsystem.get(t) { imp_subs.insert(sub.as_str()); }
         imp_files.insert(t.as_str());
     }
+    let caller_is_test = b.nodes.first().is_some_and(|n| n.is_test);
     for (caller, callee) in &b.raw_calls {
         if let Some(target) = symbol_candidates.get(callee)
-            .and_then(|c| resolver.resolve_call(caller, &b.file.path, &b.file.language, &b.subsystem, &imp_files, &imp_subs, callee, c))
+            .and_then(|c| resolver.resolve_call(caller, &b.file.path, &b.file.language, &b.subsystem, caller_is_test, &imp_files, &imp_subs, callee, c))
         {
             edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
         }
@@ -144,7 +156,7 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
     let version_ok = store.get_meta("parser_version")?.as_deref() == Some(PARSER_VERSION);
     if !version_ok { store.clear_indexed_graph()?; }
 
-    let discovered = discover_files(&identity.worktree_root);
+    let (discovered, go_mods) = discover_files(&identity.worktree_root);
     let existing = if version_ok { store.get_indexed_file_meta()? } else { HashMap::new() };
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
 
@@ -261,7 +273,7 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
         let meta: Vec<(String, String, String)> = discovered.iter()
             .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
             .collect();
-        let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta);
+        let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta, &go_mods);
         let mut symbol_candidates: HashMap<String, Vec<SymbolCandidate>> = if is_cold {
             HashMap::with_capacity(changed_all.len() * 4)
         } else if changed_all.len() <= 32 {
@@ -283,7 +295,7 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
                 if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
                     let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
                     symbol_candidates.entry(short).or_default().push(SymbolCandidate {
-                        id: n.id.clone(), file_path: b.file.path.clone(), language: b.file.language.clone(), subsystem: b.subsystem.clone(),
+                        id: n.id.clone(), file_path: b.file.path.clone(), language: b.file.language.clone(), subsystem: b.subsystem.clone(), is_test: n.is_test,
                     });
                 }
             }
@@ -499,5 +511,38 @@ mod tests {
         index_repository(&id, &paths, &mut store).unwrap();
         let (_, e3) = store.export_graph_snapshot().unwrap();
         assert!(!e3.iter().any(|e| e.dst_id.contains("src/helper.rs")), "dangling edges remained: {e3:?}");
+    }
+
+    #[test]
+    fn resolves_ts_esm_js_imports_jsonc_tsconfig_multi_gomod_skips_vendor_and_blocks_test_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "massive_poly", &[
+            // TS ESM .js -> .ts + JSONC tsconfig with comments & trailing commas
+            ("tsconfig.json", "{\n  // JSONC comment\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": { \"@base/*\": [\"src/base/*\"], },\n  },\n}\n"),
+            ("src/base/uri.ts", "export class URI {}\n"),
+            ("src/editor/app.ts", "import { URI } from '../base/uri.js';\nimport { URI as U2 } from '@base/uri.js';\nimport assert from 'assert';\nexport function runApp() { return Promise.resolve().then(() => new URI()); }\n"),
+            ("src/editor/lazy.ts", "export class Lazy { then() {} }\n"),
+            // Multi-go.mod (kubernetes staging style) + vendor noise
+            ("go.mod", "module k8s.io/kubernetes\n"),
+            ("staging/src/k8s.io/apimachinery/go.mod", "module k8s.io/apimachinery\n"),
+            ("staging/src/k8s.io/apimachinery/pkg/meta/meta.go", "package meta\ntype ObjectMeta struct{}\n"),
+            ("pkg/scheduler/sched.go", "package scheduler\nimport (\n\t\"fmt\"\n\tmetav1 \"k8s.io/apimachinery/pkg/meta\"\n)\nfunc Schedule() { var xs []int; xs = append(xs, 1); fmt.Println(xs, metav1.ObjectMeta{}) }\n"),
+            ("pkg/scheduler/sched_test.go", "package scheduler\nfunc Fatalf() {}\nfunc append() {}\n"),
+            ("vendor/github.com/ext/lib.go", "package ext\nfunc VendorNoise() {}\n"),
+            ("thirdparty/sdl/memcpy.c", "void memcpy() {}\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        // vendor/ and thirdparty/ must be excluded
+        assert!(!nodes.iter().any(|n| n.path.starts_with("vendor/") || n.path.starts_with("thirdparty/")), "vendor/thirdparty leaked!");
+        // TS ESM .js -> .ts resolved
+        assert!(edges.iter().any(|e| e.src_id == "file:src/editor/app.ts" && e.dst_id == "file:src/base/uri.ts" && e.kind == "imports"), "TS .js->.ts not resolved: {edges:?}");
+        // External TS import normalized cleanly
+        assert!(edges.iter().any(|e| e.src_id == "file:src/editor/app.ts" && e.dst_id == "ext:import:assert"), "TS ext import not normalized: {edges:?}");
+        // Multi-go.mod resolved
+        assert!(edges.iter().any(|e| e.src_id == "file:pkg/scheduler/sched.go" && e.dst_id == "file:staging/src/k8s.io/apimachinery/pkg/meta/meta.go" && e.kind == "imports"), "multi-go.mod not resolved: {edges:?}");
+        // Generic calls (then, append) and test-file targets (Fatalf) must NOT produce bogus call edges from prod code
+        assert!(!edges.iter().any(|e| e.src_id == "sym:src/editor/app.ts#runApp" && e.dst_id.contains("Lazy::then")));
+        assert!(!edges.iter().any(|e| e.src_id == "sym:pkg/scheduler/sched.go#Schedule" && e.dst_id.contains("sched_test.go")));
     }
 }

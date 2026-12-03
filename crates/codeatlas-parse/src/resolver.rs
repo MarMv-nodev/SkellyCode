@@ -6,18 +6,29 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct CargoDepRaw { pub dep_name: String, pub path: Option<String>, pub workspace: bool, pub section: String }
 
-/// Strictly sorted for O(log N) binary_search in hot `resolve_call`.
+/// Strictly ASCII-sorted for O(log N) binary_search in hot `resolve_call`.
 const GENERIC_CALLS: &[&str] = &[
-    "add", "apply", "as_ref", "as_str", "bind", "build", "call", "check", "clear", "clone",
-    "close", "cmp", "collect", "contains", "create", "debug", "default", "delete", "deref", "drop",
-    "emit", "entries", "eq", "err", "error", "exec", "execute", "expect", "fetch", "filter",
-    "find", "flush", "fmt", "format", "from", "get", "handle", "hash", "info", "init",
-    "insert", "into", "into_iter", "is_empty", "iter", "join", "keys", "len", "load", "log",
-    "main", "map", "ne", "new", "next", "off", "ok", "on", "open", "parse",
-    "partial_cmp", "pop", "print", "println", "process", "push", "read", "recv", "remove", "render",
-    "replace", "reset", "run", "save", "send", "set", "sort", "split", "start", "status",
-    "stop", "test", "to_string", "trace", "trim", "try_from", "try_into", "unwrap", "update", "values",
-    "warn", "write",
+    "Err", "Errorf", "Fatalf", "None", "Ok", "Printf", "Println", "Some", "Sprintf",
+    "add", "all", "and_then", "any", "append", "apply", "as_deref", "as_ref", "as_str", "assert",
+    "assign", "back", "begin", "bind", "build", "call", "calloc", "cap", "catch", "chain",
+    "check", "clear", "clone", "cloned", "close", "cmp", "collect", "concat", "contains", "contains_key",
+    "copied", "copy", "count", "create", "debug", "default", "delete", "deref", "drain", "drop",
+    "emit", "emplace_back", "empty", "end", "entries", "entry", "enumerate", "eq", "err", "error",
+    "errorf", "every", "exec", "execute", "expect", "extend", "fatalf", "fetch", "filter", "finally",
+    "find", "flush", "fmt", "fold", "forEach", "format", "forward", "free", "freeze", "from",
+    "front", "get", "handle", "hasOwnProperty", "hash", "includes", "indexOf", "info", "init", "insert",
+    "into", "into_iter", "is_empty", "is_err", "is_none", "is_ok", "is_some", "iter", "join", "keys",
+    "len", "likely", "load", "log", "main", "make", "malloc", "map", "map_err", "max",
+    "memcmp", "memcpy", "memmove", "memset", "min", "move", "ne", "new", "next", "none",
+    "off", "ok", "ok_or", "ok_or_else", "on", "open", "or_default", "or_else", "or_insert", "panic",
+    "parse", "partial_cmp", "pop", "print", "printf", "println", "process", "push", "push_back", "read",
+    "realloc", "recover", "recv", "reduce", "reject", "remove", "render", "replace", "reserve", "reset",
+    "resize", "resolve", "retain", "run", "save", "send", "set", "shift", "size", "sizeof",
+    "skip", "slice", "snprintf", "some", "sort", "splice", "split", "sprintf", "start", "status",
+    "stop", "strcmp", "strcpy", "strlen", "strncmp", "strncpy", "sum", "swap", "take", "test",
+    "then", "toString", "to_owned", "to_string", "to_vec", "trace", "trim", "try_from", "try_into", "unlikely",
+    "unshift", "unwrap", "unwrap_or", "unwrap_or_default", "unwrap_or_else", "update", "valueOf", "values", "warn", "with_capacity",
+    "write", "zip",
 ];
 
 #[inline]
@@ -68,14 +79,14 @@ pub struct RepoResolutionContext {
     rust_ws_deps: HashMap<String, String>,
     js_aliases: Vec<(String, String)>,
     js_packages: HashMap<String, String>,
-    go_module: Option<String>,
+    go_modules: Vec<(String, String)>,
     go_dir_files: HashMap<String, String>,
     suffix_index: HashMap<String, Vec<String>>,
     stem_index: HashMap<String, Vec<String>>,
 }
 
 impl RepoResolutionContext {
-    pub fn build(root: &Path, files: &[(String, String, String)]) -> Self {
+    pub fn build(root: &Path, files: &[(String, String, String)], go_mods: &[String]) -> Self {
         let mut file_set = HashSet::with_capacity(files.len());
         let mut file_subsystem = HashMap::with_capacity(files.len());
         let mut file_lang = HashMap::with_capacity(files.len());
@@ -147,7 +158,7 @@ impl RepoResolutionContext {
                         }
                     }
                 },
-                "tsconfig.json" | "jsconfig.json" => if let Some(val) = fs::read_to_string(root.join(rel)).ok().and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok()) {
+                "tsconfig.json" | "jsconfig.json" => if let Some(val) = fs::read_to_string(root.join(rel)).ok().and_then(|c| serde_json::from_str::<serde_json::Value>(&strip_jsonc(&c)).ok()) {
                     let base = val.get("compilerOptions").and_then(|c| c.get("baseUrl")).and_then(|b| b.as_str()).unwrap_or(".");
                     let jbase = join_rel(dir, base).unwrap_or_default();
                     if let Some(paths) = val.get("compilerOptions").and_then(|c| c.get("paths")).and_then(|p| p.as_object()) {
@@ -163,10 +174,26 @@ impl RepoResolutionContext {
                 _ => {}
             }
         }
-        let go_module = fs::read_to_string(root.join("go.mod")).ok()
-            .and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim().to_string())));
+        let mut go_modules: Vec<(String, String)> = Vec::new();
+        for rel in go_mods {
+            if let Ok(t) = fs::read_to_string(root.join(rel)) {
+                if let Some(m) = t.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim().trim_matches('"').to_string())) {
+                    if !m.is_empty() {
+                        go_modules.push((m, parent_dir(rel).to_string()));
+                    }
+                }
+            }
+        }
+        if go_modules.is_empty() {
+            if let Ok(t) = fs::read_to_string(root.join("go.mod")) {
+                if let Some(m) = t.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim().trim_matches('"').to_string())) {
+                    if !m.is_empty() { go_modules.push((m, String::new())); }
+                }
+            }
+        }
+        go_modules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-        Self { file_set, file_subsystem, file_lang, rust_crates, rust_crate_entries, rust_ws_deps, js_aliases, js_packages, go_module, go_dir_files, suffix_index, stem_index }
+        Self { file_set, file_subsystem, file_lang, rust_crates, rust_crate_entries, rust_ws_deps, js_aliases, js_packages, go_modules, go_dir_files, suffix_index, stem_index }
     }
 
     pub fn resolve_cargo_dep(&self, cargo_toml_rel: &str, dep: &CargoDepRaw) -> Option<String> {
@@ -278,32 +305,78 @@ impl RepoResolutionContext {
         out
     }
 
-    /// Normalizes unresolved imports into clean external target names, skipping crate-internal Rust paths.
+    /// Normalizes unresolved imports into clean external target names, skipping crate-internal/relative paths.
     pub fn external_import_targets(&self, lang: &str, raw: &str) -> Vec<String> {
-        if lang == "rust" {
-            let body = strip_rust_vis(raw.trim().trim_end_matches(';').trim());
-            if body.starts_with("mod ") { return Vec::new(); }
-            let Some(use_expr) = body.strip_prefix("use ") else { return Vec::new(); };
-            let mut out = Vec::new();
-            for path_str in expand_rust_use_tree(use_expr) {
-                let clean = path_str.split(" as ").next().unwrap_or(&path_str).trim().trim_start_matches("::");
-                let first = clean.split("::").next().unwrap_or("").trim();
-                if first.is_empty() || matches!(first, "crate" | "super" | "self" | "*") || self.rust_crates.contains_key(first) {
-                    continue;
+        match lang {
+            "rust" => {
+                let body = strip_rust_vis(raw.trim().trim_end_matches(';').trim());
+                if body.starts_with("mod ") { return Vec::new(); }
+                let Some(use_expr) = body.strip_prefix("use ") else { return Vec::new(); };
+                let mut out = Vec::new();
+                for path_str in expand_rust_use_tree(use_expr) {
+                    let clean = path_str.split(" as ").next().unwrap_or(&path_str).trim().trim_start_matches("::");
+                    let first = clean.split("::").next().unwrap_or("").trim();
+                    if first.is_empty() || matches!(first, "crate" | "super" | "self" | "*") || self.rust_crates.contains_key(first) {
+                        continue;
+                    }
+                    if !out.iter().any(|s| s == first) {
+                        out.push(first.to_string());
+                    }
                 }
-                if !out.iter().any(|s| s == first) {
-                    out.push(first.to_string());
-                }
+                out
             }
-            return out;
+            "javascript" | "typescript" | "tsx" => {
+                let mut out = Vec::new();
+                for spec in extract_quoted(raw) {
+                    if spec.starts_with('.') || spec.starts_with('/') { continue; }
+                    let pkg = if spec.starts_with('@') {
+                        let mut parts = spec.splitn(3, '/');
+                        match (parts.next(), parts.next()) {
+                            (Some(a), Some(b)) => format!("{a}/{b}"),
+                            _ => spec.clone(),
+                        }
+                    } else {
+                        spec.split('/').next().unwrap_or(&spec).to_string()
+                    };
+                    if !pkg.is_empty() && !out.contains(&pkg) { out.push(pkg); }
+                }
+                out
+            }
+            "go" => extract_quoted(raw).into_iter().filter(|s| !s.is_empty()).collect(),
+            "c" | "cpp" => {
+                if let Some(q) = extract_quoted(raw).into_iter().next() { return vec![q]; }
+                if let Some(s) = raw.find('<') {
+                    if let Some(e) = raw[s + 1..].find('>') {
+                        let h = raw[s + 1..s + 1 + e].trim();
+                        if !h.is_empty() { return vec![h.to_string()]; }
+                    }
+                }
+                Vec::new()
+            }
+            _ => {
+                let t: String = raw.chars().take(60).collect();
+                if t.is_empty() { Vec::new() } else { vec![t] }
+            }
         }
-        let t: String = raw.chars().take(60).collect();
-        if t.is_empty() { Vec::new() } else { vec![t] }
     }
 
     fn probe_js(&self, base: &str) -> Option<String> {
-        ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs"]
+        if let Some(hit) = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs"]
             .iter().map(|e| format!("{base}{e}")).find(|p| self.file_set.contains(p))
+        {
+            return Some(hit);
+        }
+        // TypeScript NodeNext/ESM writes `.js`/`.mjs`/`.cjs`/`.jsx` extensions pointing to `.ts`/`.tsx` sources.
+        for js_ext in [".js", ".mjs", ".cjs", ".jsx"] {
+            if let Some(stem) = base.strip_suffix(js_ext) {
+                if let Some(hit) = [".ts", ".tsx", ".mts", ".cts", ".d.ts"]
+                    .iter().map(|e| format!("{stem}{e}")).find(|p| self.file_set.contains(p))
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     fn resolve_js(&self, src: &str, raw: &str) -> Vec<(String, Confidence)> {
@@ -353,11 +426,26 @@ impl RepoResolutionContext {
     }
 
     fn resolve_go(&self, raw: &str) -> Vec<(String, Confidence)> {
-        let Some(ref pfx) = self.go_module else { return Vec::new(); };
-        let slash = format!("{pfx}/");
-        extract_quoted(raw).into_iter()
-            .filter_map(|s| s.strip_prefix(&slash).and_then(|sub| self.go_dir_files.get(sub)).cloned())
-            .map(|f| (f, Confidence::ResolvedAst)).collect()
+        if self.go_modules.is_empty() { return Vec::new(); }
+        let mut out = Vec::new();
+        for spec in extract_quoted(raw) {
+            for (mod_path, mod_dir) in &self.go_modules {
+                let target_dir = if spec == *mod_path {
+                    Some(mod_dir.clone())
+                } else if let Some(rest) = spec.strip_prefix(mod_path.as_str()).and_then(|r| r.strip_prefix('/')) {
+                    Some(if mod_dir.is_empty() { rest.to_string() } else { format!("{mod_dir}/{rest}") })
+                } else {
+                    None
+                };
+                if let Some(dir) = target_dir {
+                    if let Some(f) = self.go_dir_files.get(&dir) {
+                        out.push((f.clone(), Confidence::ResolvedAst));
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn pick_best(&self, cands: &[String], pref_sub: &str, family: Option<&str>) -> Option<String> {
@@ -431,7 +519,7 @@ impl RepoResolutionContext {
     /// Zero-allocation single-pass import-scoped call resolver.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_call<'a>(
-        &self, caller_id: &str, caller_rel: &str, caller_lang: &str, caller_sub: &str,
+        &self, caller_id: &str, caller_rel: &str, caller_lang: &str, caller_sub: &str, caller_is_test: bool,
         imported_files: &HashSet<&str>, imported_subs: &HashSet<&str>,
         callee: &str, candidates: &'a [SymbolCandidate],
     ) -> Option<&'a str> {
@@ -445,6 +533,7 @@ impl RepoResolutionContext {
 
         for c in candidates {
             if c.id == caller_id || lang_family(&c.language) != fam { continue; }
+            if !caller_is_test && c.is_test { continue; }
             if c.file_path == caller_rel { return Some(c.id.as_str()); }
             if compat_cnt == 0 { first_compat = Some(c.id.as_str()); }
             compat_cnt += 1;
@@ -536,4 +625,84 @@ fn extract_quoted(s: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+/// Strips JSONC `//` and `/* */` comments and trailing commas before `}` or `]`, preserving string literals.
+fn strip_jsonc(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        if in_str {
+            no_comments.push(b[i]);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 1;
+                no_comments.push(b[i]);
+            } else if b[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b[i] == b'"' {
+            in_str = true;
+            no_comments.push(b[i]);
+            i += 1;
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(b.len());
+        } else {
+            no_comments.push(b[i]);
+            i += 1;
+        }
+    }
+    // Remove trailing commas before '}' or ']'
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    while j < no_comments.len() {
+        let c = no_comments[j];
+        if in_str {
+            out.push(c);
+            if c == b'\\' && j + 1 < no_comments.len() {
+                j += 1;
+                out.push(no_comments[j]);
+            } else if c == b'"' {
+                in_str = false;
+            }
+            j += 1;
+        } else if c == b'"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+        } else if c == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && matches!(no_comments[k], b' ' | b'\t' | b'\r' | b'\n') { k += 1; }
+            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+            out.push(c);
+            j += 1;
+        } else {
+            out.push(c);
+            j += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_calls_table_is_strictly_sorted_for_binary_search() {
+        for w in GENERIC_CALLS.windows(2) {
+            assert!(w[0] < w[1], "GENERIC_CALLS out of order: {:?} >= {:?}", w[0], w[1]);
+        }
+    }
 }
