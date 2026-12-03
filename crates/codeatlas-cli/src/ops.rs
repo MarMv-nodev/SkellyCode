@@ -113,6 +113,7 @@ struct CachedRepo {
     paths: ProjectPaths,
     store: AtlasStore,
     watcher: Option<DirWatcher>,
+    watcher_exceeded: bool,
     last_data_ver: i64,
     last_ann_sig: String,
     transient_graph: Option<TransientGraph>,
@@ -137,12 +138,14 @@ impl RepoSessionCache {
             let identity = resolve_project_identity(&key)?;
             let paths = resolve_project_paths(&identity)?;
             let mut store = AtlasStore::open(&paths.db_path)?;
-            refresh_opened(&identity, &paths, &mut store)?;
+            // Establish watcher BEFORE indexing so edits occurring during indexing are never missed.
             let watcher = DirWatcher::watch_tree(&identity.worktree_root, 2048);
+            let watcher_exceeded = watcher.is_none();
+            refresh_opened(&identity, &paths, &mut store)?;
             let last_data_ver = store.data_version().unwrap_or(0);
             let last_ann_sig = annotations_fingerprint(&paths);
             map.insert(key.clone(), CachedRepo {
-                identity, paths, store, watcher, last_data_ver, last_ann_sig,
+                identity, paths, store, watcher, watcher_exceeded, last_data_ver, last_ann_sig,
                 transient_graph: None, cached_overview: None,
             });
         }
@@ -152,12 +155,15 @@ impl RepoSessionCache {
             let cur_dv = repo.store.data_version().unwrap_or(0);
             let cur_ann = annotations_fingerprint(&repo.paths);
             if fs_dirty || cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig {
+                if fs_dirty && !repo.watcher_exceeded {
+                    repo.watcher = DirWatcher::watch_tree(&repo.identity.worktree_root, 2048);
+                    if repo.watcher.is_none() { repo.watcher_exceeded = true; }
+                }
                 refresh_opened(&repo.identity, &repo.paths, &mut repo.store)?;
-                if fs_dirty { repo.watcher = DirWatcher::watch_tree(&repo.identity.worktree_root, 2048); }
                 repo.transient_graph = None;
                 repo.cached_overview = None;
                 repo.last_data_ver = repo.store.data_version().unwrap_or(0);
-                repo.last_ann_sig = cur_ann;
+                repo.last_ann_sig = annotations_fingerprint(&repo.paths);
             }
         }
         Ok(repo)
@@ -171,12 +177,26 @@ impl RepoSessionCache {
         let repo = Self::lock_and_ensure(&mut map, root)?;
         let res = f(&repo.identity, &repo.paths, &mut repo.store);
         let new_dv = repo.store.data_version().unwrap_or(repo.last_data_ver);
-        if new_dv != repo.last_data_ver {
+        let new_ann = annotations_fingerprint(&repo.paths);
+        if new_dv != repo.last_data_ver || new_ann != repo.last_ann_sig {
             repo.transient_graph = None;
             repo.cached_overview = None;
             repo.last_data_ver = new_dv;
+            repo.last_ann_sig = new_ann;
         }
         res
+    }
+
+    pub fn annotate_cached(&self, root: Option<&Path>, target_id: &str, summary: &str, tags: &[String], invariants: &[String]) -> Result<String> {
+        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        let repo = Self::lock_and_ensure(&mut map, root)?;
+        let res = annotate_on(&repo.identity, &repo.paths, &mut repo.store, target_id, summary, tags, invariants)?;
+        // Explicit invalidation: SQLite PRAGMA data_version does not increment on same-connection writes.
+        repo.transient_graph = None;
+        repo.cached_overview = None;
+        repo.last_data_ver = repo.store.data_version().unwrap_or(repo.last_data_ver);
+        repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+        Ok(res)
     }
 
     pub fn overview_cached(&self, root: Option<&Path>, max_dirs: usize, outlines: bool, token_budget: usize, json: bool) -> Result<String> {
@@ -368,18 +388,107 @@ pub async fn serve_view_http(root: Option<&Path>, port: u16, max_files: usize) -
 #[serde(rename_all = "camelCase")]
 struct AntigravityHookInput {
     #[serde(default)]
+    hook_event_name: Option<String>,
+    #[serde(default)]
     workspace_paths: Vec<String>,
     #[serde(default)]
     cwd: Option<String>,
 }
 
-/// Silent lifecycle hook handler (`SessionStart` / `PostToolUse`). Best-effort only here.
+fn exceeds_cold_file_limit(root: &Path, limit: usize) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                let name = e.file_name();
+                if matches!(name.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".codeatlas") { continue; }
+                stack.push(e.path());
+            } else if ft.is_file() {
+                count += 1;
+                if count > limit { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// Lifecycle hook handler (`SessionStart` / `PostToolUse`).
+/// Refreshes all active code workspaces (offloading huge cold repos to background),
+/// and on `SessionStart` injects a concise status & stale-notes cue for the agent.
 pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
-    if let Ok(parsed) = serde_json::from_str::<AntigravityHookInput>(stdin_payload)
-        && let Some(dir) = parsed.workspace_paths.first().map(PathBuf::from).or_else(|| parsed.cwd.map(PathBuf::from))
-        && is_code_workspace(&dir)
-    {
-        let _ = open_and_refresh(Some(&dir));
+    let Ok(parsed) = serde_json::from_str::<AntigravityHookInput>(stdin_payload) else {
+        return Ok("{}".to_string());
+    };
+    let is_session_start = parsed.hook_event_name.as_deref() == Some("SessionStart");
+    let candidates: Vec<PathBuf> = if !parsed.workspace_paths.is_empty() {
+        parsed.workspace_paths.into_iter().map(PathBuf::from).collect()
+    } else if let Some(cwd) = parsed.cwd {
+        vec![PathBuf::from(cwd)]
+    } else {
+        Vec::new()
+    };
+
+    let mut seen_roots = std::collections::HashSet::new();
+    let mut notices = Vec::new();
+    for dir in candidates {
+        if !is_code_workspace(&dir) { continue; }
+        let Ok(identity) = resolve_project_identity(&dir) else { continue };
+        if !seen_roots.insert(identity.worktree_root.clone()) { continue; }
+        let Ok(paths) = resolve_project_paths(&identity) else { continue };
+        let root_str = identity.worktree_root.to_string_lossy().into_owned();
+
+        if !paths.db_path.exists() && exceeds_cold_file_limit(&identity.worktree_root, 600) {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .args(["index", "--root", &root_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+            if is_session_start {
+                notices.push(format!(
+                    "[CodeAtlas] Indexing `{root_str}` in background (large repo). Call `codeatlas_codeatlas` MCP (`project_root=\"{root_str}\"`) or `codeatlas` CLI when exploring."
+                ));
+            }
+            continue;
+        }
+
+        if let Ok(mut store) = AtlasStore::open(&paths.db_path)
+            && refresh_opened(&identity, &paths, &mut store).is_ok()
+            && is_session_start
+            && let Ok(ov) = store.overview(&identity, detect_active_mode(&paths).as_str(), 0, false)
+        {
+            let stale_cnt = ov.stale_annotations.len();
+            let active_cnt = ov.annotated_count.saturating_sub(stale_cnt);
+            let notes_part = if stale_cnt > 0 {
+                let shown: Vec<&str> = ov.stale_annotations.iter().take(3).map(String::as_str).collect();
+                let extra = if stale_cnt > shown.len() { format!(", +{} more", stale_cnt - shown.len()) } else { String::new() };
+                format!("; {active_cnt} active, {stale_cnt} stale notes ({}{extra})", shown.join(", "))
+            } else if active_cnt > 0 {
+                format!("; {active_cnt} active notes")
+            } else {
+                String::new()
+            };
+            notices.push(format!(
+                "[CodeAtlas] Ready for `{root_str}` ({} files, {}{notes_part}). Use `codeatlas_codeatlas` MCP (`map_overview`/`map_search`/`map_traverse`/`map_bridge`/`map_annotate` with `project_root=\"{root_str}\"`) or `codeatlas` CLI before broad grepping.",
+                ov.file_count, ov.scale_tier.as_str()
+            ));
+        }
+    }
+
+    if is_session_start && !notices.is_empty() {
+        let out = serde_json::json!({
+            "injectSteps": [{
+                "systemMessage": {
+                    "systemMessage": notices.join("\n")
+                }
+            }]
+        });
+        return Ok(serde_json::to_string(&out)?);
     }
     Ok("{}".to_string())
 }
@@ -449,6 +558,83 @@ mod tests {
         fs::remove_file(repo.join("src/sub/extra.rs")).unwrap();
         let r4 = sess.with_repo(Some(&repo), |_, p, s| search_on(p, s, "gamma_new", None, None, 5, 1000, false)).unwrap();
         assert!(r4.contains("(0 hits)"));
+
+        unsafe {
+            std::env::remove_var("CODEATLAS_CACHE_DIR");
+            std::env::remove_var("CODEATLAS_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn annotate_cached_immediately_invalidates_overview_cache_on_same_connection() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (tmp.path().join("proj_ann"), tmp.path().join("cache"), tmp.path().join("data"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn core_api() {}\n").unwrap();
+        unsafe {
+            std::env::set_var("CODEATLAS_CACHE_DIR", &cache);
+            std::env::set_var("CODEATLAS_DATA_DIR", &data);
+        }
+
+        let sess = RepoSessionCache::default();
+        let ov1 = sess.overview_cached(Some(&repo), 20, true, 1500, false).unwrap();
+        assert!(!ov1.contains("Core API module"));
+
+        sess.annotate_cached(Some(&repo), "dir:src", "Core API module for testing", &["api".into()], &[]).unwrap();
+        let ov2 = sess.overview_cached(Some(&repo), 20, true, 1500, false).unwrap();
+        assert!(ov2.contains("Core API module"), "cached overview was stale:\n{ov2}");
+        assert!(ov2.contains("notes: 1 active, 0 stale"), "got:\n{ov2}");
+
+        unsafe {
+            std::env::remove_var("CODEATLAS_CACHE_DIR");
+            std::env::remove_var("CODEATLAS_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn hook_injects_session_start_cue_for_multi_workspace_and_stays_silent_on_post_tool_use() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo_a, repo_b, plain, cache, data) = (
+            tmp.path().join("repo_a"), tmp.path().join("repo_b"), tmp.path().join("plain_notes"),
+            tmp.path().join("cache"), tmp.path().join("data"),
+        );
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(repo_a.join("packages/sub")).unwrap();
+        fs::write(repo_a.join("packages/sub/mod.rs"), "pub fn alpha() {}\n").unwrap();
+        fs::create_dir_all(repo_b.join("src")).unwrap();
+        fs::write(repo_b.join("Cargo.toml"), "[package]\nname = \"b\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(repo_b.join("src/lib.rs"), "pub fn beta() {}\n").unwrap();
+        fs::create_dir_all(&plain).unwrap();
+        unsafe {
+            std::env::set_var("CODEATLAS_CACHE_DIR", &cache);
+            std::env::set_var("CODEATLAS_DATA_DIR", &data);
+        }
+
+        // SessionStart on non-code folder -> strictly {}
+        let plain_in = serde_json::json!({ "hookEventName": "SessionStart", "workspacePaths": [plain.to_str().unwrap()] }).to_string();
+        assert_eq!(run_hook_from_stdin(&plain_in).unwrap(), "{}");
+
+        // SessionStart on git subdir + second workspace -> injects status for BOTH
+        let start_in = serde_json::json!({
+            "hookEventName": "SessionStart",
+            "workspacePaths": [repo_a.join("packages/sub").to_str().unwrap(), repo_b.to_str().unwrap()]
+        }).to_string();
+        let out = run_hook_from_stdin(&start_in).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let msg = v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("repo_a") && msg.contains("repo_b") && msg.contains("project_root="), "got:\n{msg}");
+
+        // PostToolUse -> refreshes silently and returns {}
+        fs::write(repo_b.join("src/lib.rs"), "pub fn beta_v2() {}\n").unwrap();
+        let post_in = serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "workspacePaths": [repo_b.to_str().unwrap()]
+        }).to_string();
+        assert_eq!(run_hook_from_stdin(&post_in).unwrap(), "{}");
+        let srch = run_search(Some(&repo_b), "beta_v2", None, None, 5, 1000, false).unwrap();
+        assert!(srch.contains("beta_v2"));
 
         unsafe {
             std::env::remove_var("CODEATLAS_CACHE_DIR");

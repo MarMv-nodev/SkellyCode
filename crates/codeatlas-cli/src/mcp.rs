@@ -192,9 +192,7 @@ impl CodeAtlasMcp {
     pub async fn map_annotate(&self, Parameters(a): Parameters<AnnotateArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
         let (tags, invs) = (a.tags.unwrap_or_default(), a.invariants.unwrap_or_default());
-        tool_ok(self.cache.with_repo(root.as_deref(), |id, p, s| {
-            ops::annotate_on(id, p, s, &a.target_id, &a.summary, &tags, &invs)
-        }))
+        tool_ok(self.cache.annotate_cached(root.as_deref(), &a.target_id, &a.summary, &tags, &invs))
     }
 }
 
@@ -203,7 +201,7 @@ impl ServerHandler for CodeAtlasMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("codeatlas", env!("CARGO_PKG_VERSION")))
-            .with_instructions("CodeAtlas: adaptive-scale polyglot codebase graph & architectural map. Always pass project_root set to the active workspace directory. Start with map_overview, locate concepts with map_search, inspect dependencies with map_traverse, and optionally save domain notes with map_annotate.")
+            .with_instructions("CodeAtlas: adaptive-scale polyglot codebase graph & architectural map. Always pass project_root set to the active workspace directory. Start with map_overview, locate concepts with map_search, inspect dependencies with map_traverse, connect distant subsystems with map_bridge, keep architectural/[STALE] domain notes current with map_annotate, and call map_view only when the user asks to visualize the map.")
     }
 }
 

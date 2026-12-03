@@ -115,6 +115,24 @@ fn short_blake3(bytes: &[u8]) -> String {
     String::from_utf8(out.to_vec()).unwrap_or_default()
 }
 
+fn is_symbol_public(lang: CodeLang, node: Node<'_>, name: &str, sig: &str) -> bool {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    match lang {
+        CodeLang::Rust => {
+            if sig.starts_with("pub ") || sig.starts_with("pub(") { return true; }
+            let mut c = node.walk();
+            node.children(&mut c).any(|ch| ch.kind() == "visibility_modifier")
+        }
+        CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => {
+            node.parent().is_some_and(|p| p.kind() == "export_statement" || p.parent().is_some_and(|gp| gp.kind() == "export_statement"))
+        }
+        CodeLang::Go => short.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+        CodeLang::Java | CodeLang::CSharp | CodeLang::Php => sig.starts_with("public ") || sig.contains(" public "),
+        CodeLang::C | CodeLang::Cpp => !sig.starts_with("static "),
+        CodeLang::Python | CodeLang::Ruby | CodeLang::Bash => !short.starts_with('_'),
+    }
+}
+
 fn first_line_sig(n: Node<'_>, bytes: &[u8]) -> String {
     txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim().chars().take(120).collect()
 }
@@ -311,13 +329,16 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, in_test: bool, ctx: &mu
             }
             let doc_anchor = node.parent().and_then(|p| p.parent().filter(|gp| gp.kind() == "export_statement").or(Some(p))).unwrap_or(node);
             let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
-            let rank = if ctx.is_test_file || in_test { 0.25 } else { 0.65 };
+            let sig = first_line_sig(node, ctx.bytes);
+            let is_test = ctx.is_test_file || in_test || is_test_entity(ctx.rel_path, "callable", name);
+            let is_public = !is_test && is_symbol_public(ctx.lang, node, name, &sig);
+            let rank = if is_test { 0.25 } else { 0.65 };
             ctx.result.nodes.push(NodeRecord {
                 id: sym_id.clone(), kind: NodeKind::Callable, name: name.to_string(), path: ctx.rel_path.into(),
                 language: ctx.lang.as_str().into(), start_line, end_line,
-                signature: first_line_sig(node, ctx.bytes), doc: preceding_doc(doc_anchor, ctx.bytes),
+                signature: sig, doc: preceding_doc(doc_anchor, ctx.bytes),
                 content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
-                rank_score: rank, subsystem: ctx.subsystem.into(),
+                rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,
             });
             ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
             extract_calls_and_channels(val_n, &sym_id, ctx);
@@ -338,13 +359,18 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, in_test: bool, ctx: &mu
                 ctx.seen_ids.insert(sym_id.clone());
             }
             let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
-            let is_test = ctx.is_test_file || in_test || (ctx.lang == CodeLang::Rust && has_rust_test_attr(node, ctx.bytes));
+            let sig = first_line_sig(node, ctx.bytes);
+            let is_test = ctx.is_test_file
+                || in_test
+                || (ctx.lang == CodeLang::Rust && has_rust_test_attr(node, ctx.bytes))
+                || is_test_entity(ctx.rel_path, nk.as_str(), &scoped);
+            let is_public = !is_test && is_symbol_public(ctx.lang, node, &scoped, &sig);
             let rank = if is_test { 0.25 } else if nk == NodeKind::Type { 0.8 } else { 0.6 };
             ctx.result.nodes.push(NodeRecord {
                 id: sym_id.clone(), kind: nk, name: scoped, path: ctx.rel_path.into(), language: ctx.lang.as_str().into(),
-                start_line, end_line, signature: first_line_sig(node, ctx.bytes), doc: preceding_doc(node, ctx.bytes),
+                start_line, end_line, signature: sig, doc: preceding_doc(node, ctx.bytes),
                 content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
-                rank_score: rank, subsystem: ctx.subsystem.into(),
+                rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,
             });
             ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
             if nk == NodeKind::Callable { extract_calls_and_channels(node, &sym_id, ctx); return; }

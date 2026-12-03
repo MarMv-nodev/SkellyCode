@@ -211,10 +211,10 @@ impl RepoResolutionContext {
     fn resolve_rust(&self, src: &str, raw: &str) -> Vec<(String, Confidence)> {
         let mut out = Vec::new();
         let body = strip_rust_vis(raw.trim().trim_end_matches(';').trim());
+        let (dir, stem) = (parent_dir(src), Path::new(src).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
         if let Some(rest) = body.strip_prefix("mod ") {
             if rest.contains('{') { return out; }
             let name = rest.trim().trim_end_matches(';').trim();
-            let (dir, stem) = (parent_dir(src), Path::new(src).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
             let hit = if matches!(stem, "lib" | "main" | "mod") {
                 self.probe_mod(dir, &[name], &[".rs", "/mod.rs"])
             } else {
@@ -229,25 +229,76 @@ impl RepoResolutionContext {
 
         for path_str in expand_rust_use_tree(use_expr) {
             let clean = path_str.split(" as ").next().unwrap_or(&path_str).trim().trim_start_matches("::");
-            let segs: Vec<&str> = clean.split("::").map(str::trim).filter(|s| !s.is_empty() && !matches!(*s, "*" | "self")).collect();
+            let raw_segs: Vec<&str> = clean.split("::").map(str::trim).filter(|s| !s.is_empty()).collect();
+            let starts_self = raw_segs.first().copied() == Some("self");
+            let segs: Vec<&str> = raw_segs.into_iter().filter(|s| !matches!(*s, "*" | "self")).collect();
             if segs.is_empty() { continue; }
             let match_longest = |base: &str, rest: &[&str]| (1..=rest.len()).rev().find_map(|l| self.probe_mod(base, &rest[..l], &[".rs", "/mod.rs"]));
+            let probe_local = |rest: &[&str]| {
+                if matches!(stem, "lib" | "main" | "mod") {
+                    match_longest(dir, rest)
+                } else {
+                    join_rel(dir, stem).and_then(|n| match_longest(&n, rest)).or_else(|| match_longest(dir, rest))
+                }
+            };
+            if starts_self {
+                if let Some(h) = probe_local(&segs) { out.push((h, Confidence::ResolvedAst)); }
+                continue;
+            }
             match segs[0] {
-                "crate" => if let Some(h) = match_longest(&csrc, &segs[1..]) { out.push((h, Confidence::ResolvedAst)); },
+                "crate" => {
+                    let hit = match_longest(&csrc, &segs[1..]).or_else(|| self.rust_crate_entries.get(cdir).cloned());
+                    if let Some(h) = hit { out.push((h, Confidence::ResolvedAst)); }
+                }
                 "super" => {
-                    let mut base = PathBuf::from(parent_dir(src));
                     let ups = segs.iter().take_while(|&&s| s == "super").count();
-                    for _ in 0..ups { base.pop(); }
-                    if let Some(h) = match_longest(&base.to_string_lossy().replace('\\', "/"), &segs[ups..]) { out.push((h, Confidence::ResolvedAst)); }
+                    let pops = if stem == "mod" { ups } else { ups.saturating_sub(1) };
+                    let mut base = PathBuf::from(dir);
+                    for _ in 0..pops { base.pop(); }
+                    let base_s = base.to_string_lossy().replace('\\', "/");
+                    let rest = &segs[ups..];
+                    let hit = if !rest.is_empty() {
+                        match_longest(&base_s, rest)
+                    } else if stem == "mod" {
+                        ["mod.rs", "lib.rs", "main.rs"].iter().find_map(|f| join_rel(&base_s, f).filter(|p| self.file_set.contains(p)))
+                    } else {
+                        None
+                    };
+                    if let Some(h) = hit { out.push((h, Confidence::ResolvedAst)); }
                 }
                 first => if let Some(tdir) = self.rust_crates.get(first) {
                     let tsrc = if tdir.is_empty() { "src".into() } else { format!("{tdir}/src") };
                     let hit = match_longest(&tsrc, &segs[1..]).or_else(|| self.rust_crate_entries.get(tdir).cloned());
                     if let Some(h) = hit { out.push((h, Confidence::ResolvedAst)); }
+                } else if let Some(h) = probe_local(&segs) {
+                    out.push((h, Confidence::ResolvedAst));
                 },
             }
         }
         out
+    }
+
+    /// Normalizes unresolved imports into clean external target names, skipping crate-internal Rust paths.
+    pub fn external_import_targets(&self, lang: &str, raw: &str) -> Vec<String> {
+        if lang == "rust" {
+            let body = strip_rust_vis(raw.trim().trim_end_matches(';').trim());
+            if body.starts_with("mod ") { return Vec::new(); }
+            let Some(use_expr) = body.strip_prefix("use ") else { return Vec::new(); };
+            let mut out = Vec::new();
+            for path_str in expand_rust_use_tree(use_expr) {
+                let clean = path_str.split(" as ").next().unwrap_or(&path_str).trim().trim_start_matches("::");
+                let first = clean.split("::").next().unwrap_or("").trim();
+                if first.is_empty() || matches!(first, "crate" | "super" | "self" | "*") || self.rust_crates.contains_key(first) {
+                    continue;
+                }
+                if !out.iter().any(|s| s == first) {
+                    out.push(first.to_string());
+                }
+            }
+            return out;
+        }
+        let t: String = raw.chars().take(60).collect();
+        if t.is_empty() { Vec::new() } else { vec![t] }
     }
 
     fn probe_js(&self, base: &str) -> Option<String> {

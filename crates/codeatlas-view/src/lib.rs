@@ -1,7 +1,7 @@
 //! On-demand compact, vertical Mermaid, and self-contained offline ELK.js + SVG viewers.
 
 use anyhow::{Context, Result};
-use codeatlas_core::{AtlasStore, ProjectIdentity, ScaleTier};
+use codeatlas_core::{AtlasStore, ProjectIdentity, ScaleTier, is_test_entity};
 use flate2::read::GzDecoder;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -197,17 +197,29 @@ pub fn build_viewer_payload(store: &AtlasStore, identity: &ProjectIdentity, pers
     kept_channels.truncate(40);
     for ch in &kept_channels { included.insert(ch.id.clone()); }
 
+    let test_files: HashSet<String> = file_nodes.iter()
+        .filter(|f| f.is_test || is_test_entity(&f.path, "file", ""))
+        .map(|f| f.id.clone()).collect();
+
     let mut agg_edges: BTreeMap<(String, String, String), (String, usize)> = BTreeMap::new();
     for e in raw_edges.iter().filter(|e| e.kind != "contains") {
         let (Some(src), Some(dst)) = (resolve_end(&e.src_id, &included), resolve_end(&e.dst_id, &included)) else { continue };
         if src != dst { agg_edges.entry((src, dst, e.kind.clone())).or_insert((e.confidence.clone(), 0)).1 += 1; }
     }
-    let edges_out: Vec<ViewerEdge> = agg_edges.into_iter().enumerate().map(|(i, ((source, target, kind), (confidence, weight)))| ViewerEdge {
-        id: format!("ve_{i}"), source, target, layer: edge_layer(&kind).into(), kind, confidence, weight,
+    let edges_out: Vec<ViewerEdge> = agg_edges.into_iter().enumerate().map(|(i, ((source, target, kind), (confidence, weight)))| {
+        let is_dev_or_test = test_files.contains(&source)
+            || (kind == "configures" && source.starts_with("file:") && target.starts_with("file:"));
+        let layer = if is_dev_or_test && edge_layer(&kind) == "backbone" { "detail" } else { edge_layer(&kind) };
+        ViewerEdge { id: format!("ve_{i}"), source, target, layer: layer.into(), kind, confidence, weight }
     }).collect();
 
     // Stage 2: Lift to subsystem pairs, count internal edges, merge multi-kind & bidirectional
-    let (mut sub_internal, mut pair_kinds, mut chan_pairs) = (HashMap::<String, usize>::new(), BTreeMap::<(String, String), BTreeMap<String, usize>>::new(), BTreeMap::<(String, String, String), usize>::new());
+    let (mut sub_internal, mut pair_kinds, mut backbone_dir, mut chan_pairs) = (
+        HashMap::<String, usize>::new(),
+        BTreeMap::<(String, String), BTreeMap<String, usize>>::new(),
+        BTreeMap::<(String, String), usize>::new(),
+        BTreeMap::<(String, String, String), usize>::new(),
+    );
     let (mut file_in, mut file_out) = (HashMap::<String, usize>::new(), HashMap::<String, usize>::new());
     for e in &edges_out {
         if e.layer == "backbone" { *file_out.entry(e.source.clone()).or_default() += 1; *file_in.entry(e.target.clone()).or_default() += 1; }
@@ -219,14 +231,14 @@ pub fn build_viewer_payload(store: &AtlasStore, identity: &ProjectIdentity, pers
         }
         if let (Some(ss), Some(ds)) = (file_to_sub.get(&e.source), file_to_sub.get(&e.target)) {
             if ss == ds { *sub_internal.entry(ss.clone()).or_default() += 1; }
-            else { *pair_kinds.entry((ss.clone(), ds.clone())).or_default().entry(e.kind.clone()).or_default() += e.weight.max(1); }
+            else {
+                *pair_kinds.entry((ss.clone(), ds.clone())).or_default().entry(e.kind.clone()).or_default() += e.weight.max(1);
+                if e.layer == "backbone" {
+                    *backbone_dir.entry((ss.clone(), ds.clone())).or_default() += e.weight.max(1);
+                }
+            }
         }
     }
-
-    let backbone_dir: BTreeMap<(String, String), usize> = pair_kinds.iter().filter_map(|((u, v), km)| {
-        let bw: usize = km.iter().filter(|(k, _)| edge_layer(k) == "backbone").map(|(_, w)| *w).sum();
-        (bw > 0).then(|| ((u.clone(), v.clone()), bw))
-    }).collect();
 
     // Stage 3: SCC Condensation + Transitive Reduction on backbone subsystem DAG
     let mut g = DiGraph::<String, ()>::new();
@@ -645,5 +657,36 @@ mod tests {
         let (f2, n2) = mk_file_pair("src/app.rs", "rust", "src", 0.8);
         store.apply_incremental_update(&id, &[], &[f1, f2], &[n1, n2], &[mk_edge("file:src/main.rs", "file:src/app.rs", EdgeKind::Imports)]).unwrap();
         assert!(build_viewer_payload(&store, &id, "solo", 100).unwrap().auto_promote_files);
+    }
+
+    #[test]
+    fn excludes_dev_dependencies_and_test_files_from_production_backbone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let specs = [
+            ("crates/cli/src/main.rs", "rust", "crates/cli", 0.9),
+            ("crates/graph/Cargo.toml", "cargo_toml", "crates/graph", 0.7),
+            ("crates/graph/src/lib.rs", "rust", "crates/graph", 0.8),
+            ("crates/graph/tests/bridge_test.rs", "rust", "crates/graph", 0.2),
+            ("crates/parse/src/lib.rs", "rust", "crates/parse", 0.8),
+            ("crates/core/src/lib.rs", "rust", "crates/core", 0.95),
+        ];
+        let (files, nodes): (Vec<_>, Vec<_>) = specs.into_iter().map(|(p, l, s, r)| mk_file_pair(p, l, s, r)).unzip();
+        let edges = vec![
+            mk_edge("file:crates/cli/src/main.rs", "file:crates/graph/src/lib.rs", EdgeKind::Imports),
+            mk_edge("file:crates/cli/src/main.rs", "file:crates/parse/src/lib.rs", EdgeKind::Imports),
+            mk_edge("file:crates/cli/src/main.rs", "file:crates/core/src/lib.rs", EdgeKind::Imports),
+            mk_edge("file:crates/graph/src/lib.rs", "file:crates/core/src/lib.rs", EdgeKind::Imports),
+            mk_edge("file:crates/parse/src/lib.rs", "file:crates/core/src/lib.rs", EdgeKind::Imports),
+            // dev-dependency + test-only import from graph -> parse
+            mk_edge("file:crates/graph/Cargo.toml", "file:crates/parse/src/lib.rs", EdgeKind::Configures),
+            mk_edge("file:crates/graph/tests/bridge_test.rs", "file:crates/parse/src/lib.rs", EdgeKind::Imports),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+        let p = build_viewer_payload(&store, &id, "solo", 100).unwrap();
+        assert!(!p.overview_edges.iter().any(|e| e.source == "sub:crates/graph" && e.target == "sub:crates/parse" && e.layer == "backbone"));
+        let cli_parse = p.overview_edges.iter().find(|e| e.source == "sub:crates/cli" && e.target == "sub:crates/parse" && e.layer == "backbone").unwrap();
+        assert!(!cli_parse.transitive, "cli -> parse must not be hidden by dev-dependency graph -> parse");
     }
 }

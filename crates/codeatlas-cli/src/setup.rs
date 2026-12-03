@@ -8,7 +8,7 @@ use std::{fs, path::{Path, PathBuf}};
 const CANONICAL_SKILL_MD: &str = include_str!("../../../skills/codeatlas/SKILL.md");
 const MARKER_START: &str = "<!-- codeatlas:start -->";
 const MARKER_END: &str = "<!-- codeatlas:end -->";
-const MICRO_RULE_BODY: &str = "# CodeAtlas Navigation\n\nWhen exploring or modifying an unfamiliar or multi-file repository, consult CodeAtlas before broad grepping (always pass `project_root` set to the active workspace path on MCP calls):\n- Call `map_overview` (or `codeatlas overview`) first to orient on subsystems, scale tier, and existing/stale domain notes.\n- Use `map_search` for concepts/symbols and `map_traverse` for callers, callees, and imports within tight token budgets.\n- Optionally call `map_annotate` when you uncover a module's real architectural role or refresh a `[STALE]` note (never include secrets).";
+const MICRO_RULE_BODY: &str = "# CodeAtlas Navigation\n\nFor any code repository (exploration, architecture questions, or multi-file changes), use CodeAtlas BEFORE broad grepping or reading many files. On MCP calls (server `codeatlas` / `codeatlas_codeatlas`), always pass `project_root` set to the active workspace path (or run the equivalent `codeatlas` CLI):\n- **Orient first:** `map_overview` (`codeatlas overview`) for scale tier, module tree, outlines, and active/`[STALE]` domain notes.\n- **Locate & trace:** `map_search` for concepts/symbols, `map_traverse` for callers/callees/imports, and `map_bridge` for cross-subsystem paths or shared substrates.\n- **Keep domain notes current:** Whenever you inspect/modify a module with a `[STALE]` note, or uncover/change a subsystem's architectural role or invariants, save/refresh a concise note with `map_annotate` (never include secrets).\n- **Visual maps only on request:** Only call `map_view` when the user explicitly asks to visualize the map.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
@@ -63,9 +63,12 @@ pub fn resolve_harness_paths_with_home(harness: Harness, home: &Path) -> Harness
         }
         Harness::Codex => {
             let d = home.join(".codex");
-            (d.clone(), d.join("config.toml"), None, None, None)
+            (d.clone(), d.join("config.toml"), Some(d.join("AGENTS.md")), None, None)
         }
-        Harness::Claude => (home.join(".claude"), home.join(".claude.json"), None, None, None),
+        Harness::Claude => {
+            let d = home.join(".claude");
+            (d.clone(), home.join(".claude.json"), Some(d.join("CLAUDE.md")), None, None)
+        }
         Harness::Pi => {
             let d = home.join(".pi/agent");
             (d.clone(), d.join("mcp.json"), None, None, None)
@@ -199,22 +202,26 @@ fn plan_setup_writes(paths: &HarnessPaths, bin: &str) -> Result<Vec<PlannedWrite
             }
             w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
             if let Some(ref h) = paths.hooks_file {
-                let hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 10 });
+                let start_hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 15 });
+                let edit_hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 10 });
                 let s = serde_json::to_string_pretty(&serde_json::json!({
                     "codeatlas-refresh": {
-                        "SessionStart": [hook],
-                        "PostToolUse": [{ "matcher": "write_file|edit_file", "hooks": [hook] }]
+                        "SessionStart": [start_hook],
+                        "PostToolUse": [{
+                            "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+                            "hooks": [edit_hook]
+                        }]
                     }
                 }))? + "\n";
                 w.push(PlannedWrite { path: h.clone(), content: s, kind: Kind::Json });
             }
-            if let Some(ref r) = paths.rules_file {
-                let cur = fs::read_to_string(resolve_write_target(r)).unwrap_or_default();
-                w.push(PlannedWrite { path: r.clone(), content: upsert_marked_markdown(&cur, MICRO_RULE_BODY), kind: Kind::Md });
-            }
         }
         Harness::Codex => w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_codex_toml(existing_cfg.as_deref(), bin)?, kind: Kind::Toml }),
         Harness::Claude | Harness::Pi => w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json }),
+    }
+    if let Some(ref r) = paths.rules_file {
+        let cur = fs::read_to_string(resolve_write_target(r)).unwrap_or_default();
+        w.push(PlannedWrite { path: r.clone(), content: upsert_marked_markdown(&cur, MICRO_RULE_BODY), kind: Kind::Md });
     }
     w.push(PlannedWrite { path: paths.skill_file.clone(), content: CANONICAL_SKILL_MD.to_string(), kind: Kind::Md });
     Ok(w)
@@ -369,6 +376,19 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                     if !dry_run { atomic_write(&t, updated.as_bytes())?; }
                 }
             }
+            if let Some(ref rules) = paths.rules_file {
+                let rt = resolve_write_target(rules);
+                if let Ok(raw) = fs::read_to_string(&rt) {
+                    let cleaned = remove_marked_markdown(&raw);
+                    if cleaned != raw {
+                        actions.push(format!("remove CodeAtlas rule block from {}", rt.display()));
+                        if !dry_run {
+                            if cleaned.trim().is_empty() { let _ = fs::remove_file(&rt); }
+                            else { atomic_write(&rt, cleaned.as_bytes())?; }
+                        }
+                    }
+                }
+            }
             if let Some(skill_dir) = paths.skill_file.parent().filter(|p| p.exists()) {
                 actions.push(format!("remove skill dir {}", skill_dir.display()));
                 if !dry_run { fs::remove_dir_all(skill_dir)?; }
@@ -437,10 +457,25 @@ mod tests {
             let p = resolve_harness_paths_with_home(*h, &home);
             assert!(run_setup(&p, "/usr/local/bin/codeatlas", false, &backups).unwrap().contains("SETUP OK"));
             assert!(p.skill_file.exists() && p.config_file.exists());
+            if let Some(ref rf) = p.rules_file {
+                let raw = fs::read_to_string(rf).unwrap();
+                assert!(raw.contains(MARKER_START) && raw.contains("map_bridge"));
+            }
+            if let Some(ref hf) = p.hooks_file {
+                let raw = fs::read_to_string(hf).unwrap();
+                assert!(raw.contains("write_to_file") && raw.contains("replace_file_content") && raw.contains("\"timeout\": 15"));
+            }
         }
+        // Verify user rules in Codex AGENTS.md & Claude CLAUDE.md survive setup + uninstall
+        let codex_p = resolve_harness_paths_with_home(Harness::Codex, &home);
+        fs::write(codex_p.rules_file.as_ref().unwrap(), "# My Codex Rules\nKeep this.\n").unwrap();
+        run_setup(&codex_p, "/usr/local/bin/codeatlas", false, &backups).unwrap();
+        let after_setup = fs::read_to_string(codex_p.rules_file.as_ref().unwrap()).unwrap();
+        assert!(after_setup.contains("Keep this.") && after_setup.contains(MARKER_START));
         for h in &all {
             let p = resolve_harness_paths_with_home(*h, &home);
             assert!(run_uninstall(&p, false).unwrap().contains("UNINSTALLED"));
         }
+        assert_eq!(fs::read_to_string(codex_p.rules_file.as_ref().unwrap()).unwrap(), "# My Codex Rules\nKeep this.\n");
     }
 }

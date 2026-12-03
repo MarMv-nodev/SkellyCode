@@ -164,6 +164,8 @@ pub struct NodeRecord {
     pub language: String, pub start_line: u32, pub end_line: u32,
     pub signature: String, pub doc: String, pub content_hash: String,
     pub rank_score: f64, pub subsystem: String,
+    #[serde(default)] pub is_test: bool,
+    #[serde(default)] pub is_public: bool,
 }
 
 impl NodeRecord {
@@ -176,6 +178,7 @@ impl NodeRecord {
             id: id.into(), kind, name: name.into(), path: path.into(), language: language.into(),
             start_line: 1, end_line: 1, signature: String::new(), doc: String::new(),
             content_hash: content_hash.into(), rank_score, subsystem: subsystem.into(),
+            is_test: false, is_public: false,
         }
     }
 }

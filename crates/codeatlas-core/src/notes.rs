@@ -130,10 +130,14 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
     }).collect()
 }
 
-/// Fast metadata-only fingerprint of the 3 annotation directories (0 file content reads).
+/// Fast metadata-only fingerprint of the 3 annotation directories and mode configs (0 file content reads).
 pub fn annotations_fingerprint(paths: &ProjectPaths) -> String {
     let mut entries: Vec<(String, u64, u128)> = Vec::new();
     for (dir, layer) in [(&paths.team_data_dir, "t"), (&paths.vault_project_dir, "v"), (&paths.solo_data_dir, "s")] {
+        if let Ok(m) = fs::metadata(dir.join("config.toml")) {
+            let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            entries.push((format!("{layer}:config.toml"), m.len(), mt));
+        }
         let Ok(rd) = fs::read_dir(dir.join("domains")) else { continue; };
         for e in rd.flatten() {
             let p = e.path();

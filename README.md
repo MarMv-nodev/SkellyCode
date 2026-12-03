@@ -23,15 +23,16 @@
 ```mermaid
 flowchart TD
   N0["crates/codeatlas-core"]
-  N1["crates/codeatlas-parse"]
-  N2["crates/codeatlas-cli"]
+  N1["crates/codeatlas-cli"]
+  N2["crates/codeatlas-parse"]
   N3["crates/codeatlas-graph"]
   N4["crates/codeatlas-view"]
-  N1 -->|"6 refs"| N0
-  N2 -->|"2 refs"| N3
-  N2 -->|"2 refs"| N4
+  N2 -->|"5 refs"| N0
+  N3 -->|"3 refs"| N0
+  N1 -->|"2 refs"| N3
+  N1 -->|"2 refs"| N2
+  N1 -->|"2 refs"| N4
   N4 -->|"2 refs"| N0
-  N3 --> N1
   %% +5 standalone/config/docs subsystems omitted from backbone diagram
 ```
 

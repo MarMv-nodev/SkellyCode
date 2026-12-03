@@ -29,7 +29,7 @@ pub fn is_code_workspace(path: &Path) -> bool {
         ".git", ".codeatlas", "Cargo.toml", "package.json", "pyproject.toml", "requirements.txt",
         "go.mod", "pom.xml", "build.gradle", "CMakeLists.txt", "Makefile", "Dockerfile", "Gemfile", "composer.json",
     ];
-    path.is_dir() && MARKERS.iter().any(|m| path.join(m).exists())
+    path.is_dir() && (MARKERS.iter().any(|m| path.join(m).exists()) || discover_git_dirs(path).is_some())
 }
 
 pub fn normalize_remote_url(raw: &str) -> Option<String> {
@@ -351,5 +351,19 @@ mod tests {
         assert!(Command::new("git").args(["clone", "--depth", "1", &url, shallow.to_str().unwrap()]).status().unwrap().success());
         let id = resolve_project_identity(&shallow).unwrap();
         assert!(id.is_shallow && id.root_commit.is_none());
+    }
+
+    #[test]
+    fn recognizes_git_subdirectories_as_code_workspaces_and_skips_plain_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("packages/nested/leaf");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let plain = tmp.path().join("notes");
+        fs::create_dir_all(&plain).unwrap();
+        assert!(is_code_workspace(&repo));
+        assert!(is_code_workspace(&sub));
+        assert!(!is_code_workspace(&plain));
     }
 }

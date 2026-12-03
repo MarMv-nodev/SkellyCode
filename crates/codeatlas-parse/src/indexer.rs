@@ -6,7 +6,7 @@ use anyhow::Result;
 use codeatlas_core::{
     AtlasStore, Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
     ProjectIdentity, ProjectPaths, SymbolCandidate, annotations_fingerprint, cache_root_commit,
-    load_merged_annotations, subsystem_of,
+    is_test_entity, load_merged_annotations, subsystem_of,
 };
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "5";
+pub const PARSER_VERSION: &str = "6";
 
 static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -74,6 +74,7 @@ fn parse_one(df: &DiscoveredFile, existing: &HashMap<String, (String, u64, i64)>
     let fname = df.rel_path.rsplit('/').next().unwrap_or(&df.rel_path);
     let mut fnode = NodeRecord::simple(&file_id, NodeKind::File, fname, &df.rel_path, &lang, &hash, 0.7, &subsystem);
     fnode.end_line = line_count.max(1);
+    fnode.is_test = is_test_entity(&df.rel_path, "file", "");
     let (mut nodes, mut edges, mut raw_imports, mut raw_calls, mut cargo_deps) = (vec![fnode], Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
     match df.category {
@@ -113,7 +114,9 @@ fn resolve_bundle(
     for imp in &b.raw_imports {
         let res = resolver.resolve_import(&b.file.path, &b.file.language, imp);
         if res.is_empty() {
-            edges.push(EdgeRecord::new(&file_id, format!("ext:import:{}", imp.chars().take(60).collect::<String>()), EdgeKind::Imports, Confidence::ResolvedAst, ""));
+            for ext in resolver.external_import_targets(&b.file.language, imp) {
+                edges.push(EdgeRecord::new(&file_id, format!("ext:import:{ext}"), EdgeKind::Imports, Confidence::ResolvedAst, ""));
+            }
         } else {
             let meta: String = imp.chars().take(80).collect();
             for (t, conf) in res {
@@ -186,6 +189,72 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
 
     let total_updated = changed_all.len();
     let is_cold = existing.is_empty();
+    let mut changed_all = changed_all;
+
+    // Heal cross-file edges on incremental updates (removed targets, newly added modules, modified exports).
+    if !is_cold {
+        let already: HashSet<String> = changed_all.iter().map(|b| b.file.path.clone())
+            .chain(removed_paths.iter().cloned()).collect();
+        let mut heal_paths: HashSet<String> = HashSet::new();
+
+        if !removed_paths.is_empty() {
+            for p in store.files_referencing_paths(&removed_paths)?.into_iter().take(64) {
+                if !already.contains(&p) { heal_paths.insert(p); }
+            }
+        }
+        let added_paths: Vec<String> = changed_all.iter()
+            .filter(|b| !existing.contains_key(&b.file.path))
+            .map(|b| b.file.path.clone()).collect();
+        if !added_paths.is_empty() {
+            let mut hints: Vec<String> = Vec::new();
+            for ap in &added_paths {
+                if let Some(stem) = Path::new(ap).file_stem().and_then(|s| s.to_str()).filter(|s| s.len() >= 2) {
+                    hints.push(stem.to_ascii_lowercase());
+                }
+                let parent = ap.rfind('/').map(|i| &ap[..i]).unwrap_or("");
+                if let Some(pdir) = parent.rsplit('/').next().filter(|s| s.len() >= 2) {
+                    hints.push(pdir.to_ascii_lowercase());
+                }
+                for entry in ["lib.rs", "main.rs", "mod.rs", "index.ts", "index.js", "__init__.py"] {
+                    let sib = if parent.is_empty() { entry.to_string() } else { format!("{parent}/{entry}") };
+                    if existing.contains_key(&sib) && !already.contains(&sib) {
+                        heal_paths.insert(sib);
+                    }
+                }
+            }
+            if !hints.is_empty() {
+                let mut added_ext = 0usize;
+                for (fpath, ext_dst) in store.files_with_external_imports()? {
+                    if already.contains(&fpath) || heal_paths.contains(&fpath) { continue; }
+                    let low = ext_dst.to_ascii_lowercase();
+                    if hints.iter().any(|h| low.contains(h.as_str())) {
+                        heal_paths.insert(fpath);
+                        added_ext += 1;
+                        if added_ext >= 64 { break; }
+                    }
+                }
+            }
+        }
+        let modified_paths: Vec<String> = changed_all.iter()
+            .filter(|b| existing.contains_key(&b.file.path))
+            .map(|b| b.file.path.clone()).collect();
+        if !modified_paths.is_empty() {
+            let importers = store.direct_importers_of(&modified_paths)?;
+            if importers.len() <= 32 {
+                for p in importers {
+                    if !already.contains(&p) { heal_paths.insert(p); }
+                }
+            }
+        }
+        if !heal_paths.is_empty() {
+            let empty_existing = HashMap::new();
+            for df in discovered.iter().filter(|d| heal_paths.contains(&d.rel_path)) {
+                if let Some(b) = parse_one(df, &empty_existing) {
+                    changed_all.push(b);
+                }
+            }
+        }
+    }
     let mut finalized = false;
 
     if !changed_all.is_empty() {
@@ -379,5 +448,56 @@ mod tests {
         // Search: production `EngineRoute` must outrank `TestEngineRouteMiddleware`
         let hits = store.search("EngineRoute", None, None, 5).unwrap();
         assert_eq!(hits[0].name, "EngineRoute");
+    }
+
+    #[test]
+    fn resolves_rust_sibling_reexports_and_skips_internal_super_ext_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "rust_reexport", &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", "pub mod store;\npub use store::Store;\nuse anyhow::Result;\n"),
+            ("src/store.rs", "pub struct Store;\npub fn open_store() -> Store { Store }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_store() { let _ = open_store(); }\n}\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        assert!(edges.iter().any(|e| e.src_id == "file:src/lib.rs" && e.dst_id == "file:src/store.rs" && e.kind == "imports"));
+        assert!(!edges.iter().any(|e| e.dst_id.contains("use super") || e.dst_id.contains("pub use store")), "bogus ext imports: {edges:?}");
+        assert!(edges.iter().any(|e| e.src_id == "file:src/lib.rs" && e.dst_id == "ext:import:anyhow"));
+        let test_fn = nodes.iter().find(|n| n.id == "sym:src/store.rs#checks_store").unwrap();
+        let prod_fn = nodes.iter().find(|n| n.id == "sym:src/store.rs#open_store").unwrap();
+        assert!(test_fn.is_test && !prod_fn.is_test);
+    }
+
+    #[test]
+    fn incremental_updates_heal_added_deleted_and_renamed_cross_file_edges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "inc_heal", &[
+            ("Cargo.toml", "[package]\nname = \"heal\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", "pub mod helper;\npub fn entry() { helper::run_v1(); helper::run_v2(); }\n"),
+        ]);
+        // Initial index BEFORE src/helper.rs exists
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e0) = store.export_graph_snapshot().unwrap();
+        assert!(!e0.iter().any(|e| e.dst_id == "file:src/helper.rs"));
+
+        // Add src/helper.rs -> src/lib.rs must heal import + call to run_v1
+        fs::write(id.worktree_root.join("src/helper.rs"), "pub fn run_v1() {}\n").unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e1) = store.export_graph_snapshot().unwrap();
+        assert!(e1.iter().any(|e| e.src_id == "file:src/lib.rs" && e.dst_id == "file:src/helper.rs" && e.kind == "imports"), "edges: {e1:?}");
+        assert!(e1.iter().any(|e| e.src_id == "sym:src/lib.rs#entry" && e.dst_id == "sym:src/helper.rs#run_v1" && e.kind == "calls"), "edges: {e1:?}");
+
+        // Rename run_v1 -> run_v2 in src/helper.rs -> stale edge removed, new call edge healed
+        fs::write(id.worktree_root.join("src/helper.rs"), "pub fn run_v2() {}\n").unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e2) = store.export_graph_snapshot().unwrap();
+        assert!(!e2.iter().any(|e| e.dst_id == "sym:src/helper.rs#run_v1"), "stale call remained: {e2:?}");
+        assert!(e2.iter().any(|e| e.src_id == "sym:src/lib.rs#entry" && e.dst_id == "sym:src/helper.rs#run_v2" && e.kind == "calls"), "edges: {e2:?}");
+
+        // Delete src/helper.rs -> zero dangling edges pointing to src/helper.rs
+        fs::remove_file(id.worktree_root.join("src/helper.rs")).unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e3) = store.export_graph_snapshot().unwrap();
+        assert!(!e3.iter().any(|e| e.dst_id.contains("src/helper.rs")), "dangling edges remained: {e3:?}");
     }
 }

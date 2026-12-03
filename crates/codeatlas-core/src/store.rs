@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-const SCHEMA_USER_VERSION: i32 = 3;
+const SCHEMA_USER_VERSION: i32 = 4;
 
 const SECONDARY_INDEXES_CREATE: &str = "
     CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
@@ -78,15 +78,15 @@ impl AtlasStore {
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              DELETE FROM meta WHERE key='parser_version';
              CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, language TEXT NOT NULL, content_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, line_count INTEGER NOT NULL, mtime_secs INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, language TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT NOT NULL, doc TEXT NOT NULL, content_hash TEXT NOT NULL, rank_score REAL NOT NULL DEFAULT 0.0, subsystem TEXT NOT NULL DEFAULT '');
+             CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, language TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT NOT NULL, doc TEXT NOT NULL, content_hash TEXT NOT NULL, rank_score REAL NOT NULL DEFAULT 0.0, subsystem TEXT NOT NULL DEFAULT '', is_test INTEGER NOT NULL DEFAULT 0, is_public INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS edges (src_id TEXT NOT NULL, dst_id TEXT NOT NULL, kind TEXT NOT NULL, confidence TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '', PRIMARY KEY (src_id, dst_id, kind));
              {SECONDARY_INDEXES_CREATE}
              CREATE TABLE IF NOT EXISTS annotations_index (target_id TEXT PRIMARY KEY, source_layer TEXT NOT NULL, summary TEXT NOT NULL, tags TEXT NOT NULL, invariants TEXT NOT NULL, content_hash TEXT NOT NULL, lamport INTEGER NOT NULL, machine_id TEXT NOT NULL, updated_at TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0);
              CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(entity_id UNINDEXED, kind UNINDEXED, path UNINDEXED, name_tokens, path_tokens, doc_tokens, annotation_tokens, tokenize='unicode61');
              CREATE TABLE IF NOT EXISTS embeddings (entity_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL);
-             PRAGMA user_version = 3;"
+             PRAGMA user_version = 4;"
         ))?;
-        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '3')", [])?;
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -138,12 +138,13 @@ impl AtlasStore {
         }
         if !nodes.is_empty() {
             let mut ns = tx.prepare_cached(
-                "INSERT INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                "INSERT INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem, is_test, is_public)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                  ON CONFLICT(id) DO UPDATE SET
                    kind=excluded.kind, name=excluded.name, short_name=excluded.short_name, path=excluded.path, language=excluded.language,
                    start_line=excluded.start_line, end_line=excluded.end_line, signature=excluded.signature,
-                   doc=excluded.doc, content_hash=excluded.content_hash, rank_score=excluded.rank_score, subsystem=excluded.subsystem
+                   doc=excluded.doc, content_hash=excluded.content_hash, rank_score=excluded.rank_score, subsystem=excluded.subsystem,
+                   is_test=excluded.is_test, is_public=excluded.is_public
                  RETURNING rowid"
             )?;
             let mut fs = tx.prepare_cached(
@@ -153,7 +154,7 @@ impl AtlasStore {
             for n in nodes {
                 let sn = short_sym_name(&n.name);
                 let rowid: i64 = ns.query_row(
-                    params![n.id, n.kind.as_str(), n.name, sn, n.path, n.language, n.start_line as i64, n.end_line as i64, n.signature, n.doc, n.content_hash, n.rank_score, n.subsystem],
+                    params![n.id, n.kind.as_str(), n.name, sn, n.path, n.language, n.start_line as i64, n.end_line as i64, n.signature, n.doc, n.content_hash, n.rank_score, n.subsystem, i32::from(n.is_test), i32::from(n.is_public)],
                     |r| r.get(0),
                 )?;
                 name_buf.clear();
@@ -184,8 +185,8 @@ impl AtlasStore {
         }
         {
             let mut ns = tx.prepare_cached(
-                "INSERT INTO nodes (rowid, id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
+                "INSERT INTO nodes (rowid, id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem, is_test, is_public)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
             )?;
             let mut fs = tx.prepare_cached(
                 "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
@@ -196,7 +197,7 @@ impl AtlasStore {
             for n in nodes {
                 if !seen_ids.insert(n.id.as_str()) { continue; }
                 let sn = short_sym_name(&n.name);
-                ns.execute(params![rid, n.id, n.kind.as_str(), n.name, sn, n.path, n.language, n.start_line as i64, n.end_line as i64, n.signature, n.doc, n.content_hash, n.rank_score, n.subsystem])?;
+                ns.execute(params![rid, n.id, n.kind.as_str(), n.name, sn, n.path, n.language, n.start_line as i64, n.end_line as i64, n.signature, n.doc, n.content_hash, n.rank_score, n.subsystem, i32::from(n.is_test), i32::from(n.is_public)])?;
                 name_buf.clear();
                 name_buf.push_str(&n.name);
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
@@ -210,12 +211,25 @@ impl AtlasStore {
             for e in edges { es.execute(params![e.src_id, e.dst_id, e.kind.as_str(), e.confidence.as_str(), e.metadata])?; }
         }
         tx.execute_batch(SECONDARY_INDEXES_CREATE)?;
-        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version))?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), false)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn refresh_dirs_and_meta_in_tx(tx: &Transaction<'_>, identity: &ProjectIdentity, parser_version: Option<&str>) -> Result<()> {
+    fn prune_dangling_edges_in_tx(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute(
+            "DELETE FROM edges
+             WHERE (dst_id LIKE 'file:%' OR dst_id LIKE 'sym:%')
+               AND NOT EXISTS (SELECT 1 FROM nodes WHERE id = edges.dst_id)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn refresh_dirs_and_meta_in_tx(tx: &Transaction<'_>, identity: &ProjectIdentity, parser_version: Option<&str>, prune_dangling: bool) -> Result<()> {
+        if prune_dangling {
+            Self::prune_dangling_edges_in_tx(tx)?;
+        }
         tx.execute("DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE kind IN ('directory','repo'))", [])?;
         tx.execute("DELETE FROM nodes WHERE kind IN ('directory','repo')", [])?;
         tx.execute(
@@ -231,33 +245,42 @@ impl AtlasStore {
                AND NOT EXISTS (SELECT 1 FROM edges WHERE dst_id=nodes.id)", [],
         )?;
 
-        let mut dir_hashes: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut dir_direct_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut dir_subtree_hashes: BTreeMap<String, blake3::Hasher> = BTreeMap::new();
         let mut total_files = 0usize;
         {
             let mut st = tx.prepare_cached("SELECT path, content_hash FROM files ORDER BY path")?;
             for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
                 let (p, h) = r?;
                 total_files += 1;
-                dir_hashes.entry(dir_of(&p)).or_default().push((p, h));
+                let direct_dir = dir_of(&p);
+                *dir_direct_counts.entry(direct_dir.clone()).or_default() += 1;
+                let mut cur = direct_dir;
+                loop {
+                    let hasher = dir_subtree_hashes.entry(cur.clone()).or_default();
+                    hasher.update(p.as_bytes()); hasher.update(b":"); hasher.update(h.as_bytes()); hasher.update(b"\n");
+                    if cur == "." { break; }
+                    cur = match cur.rfind('/') { Some(i) => cur[..i].to_string(), None => ".".into() };
+                }
             }
         }
         let tier = ScaleTier::from_file_count(total_files);
         let repo_name = identity.worktree_root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
-        tx.execute("INSERT OR REPLACE INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem) VALUES ('repo:root','repo',?1,?1,'.','multi',0,0,?2,'','',1.0,'root')", params![repo_name, format!("{total_files} files ({})", tier.as_str())])?;
+        tx.execute("INSERT OR REPLACE INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem, is_test, is_public) VALUES ('repo:root','repo',?1,?1,'.','multi',0,0,?2,'','',1.0,'root',0,0)", params![repo_name, format!("{total_files} files ({})", tier.as_str())])?;
 
         {
             let mut ns = tx.prepare_cached(
-                "INSERT INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem)
-                 VALUES (?1,'directory',?2,?2,?3,'dir',0,0,?4,'',?5,0.5,?6)
-                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, short_name=excluded.short_name, path=excluded.path, signature=excluded.signature, content_hash=excluded.content_hash, subsystem=excluded.subsystem
+                "INSERT INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem, is_test, is_public)
+                 VALUES (?1,'directory',?2,?2,?3,'dir',0,0,?4,'',?5,0.5,?6,?7,0)
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, short_name=excluded.short_name, path=excluded.path, signature=excluded.signature, content_hash=excluded.content_hash, subsystem=excluded.subsystem, is_test=excluded.is_test
                  RETURNING rowid"
             )?;
             let mut fs = tx.prepare_cached("INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,'directory',?3,?4,?5,'','')")?;
-            for (dir, items) in &dir_hashes {
-                let mut hasher = blake3::Hasher::new();
-                for (p, h) in items { hasher.update(p.as_bytes()); hasher.update(b":"); hasher.update(h.as_bytes()); hasher.update(b"\n"); }
+            for (dir, direct_cnt) in &dir_direct_counts {
+                let hash = dir_subtree_hashes.get(dir).map(|h| h.finalize().to_hex()[..16].to_string()).unwrap_or_default();
                 let (dir_id, dir_name, tok) = (format!("dir:{dir}"), Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or(dir), tokenize_code(dir));
-                let rowid: i64 = ns.query_row(params![dir_id, dir_name, dir, format!("{} files", items.len()), &hasher.finalize().to_hex()[..16], subsystem_of(dir, true)], |r| r.get(0))?;
+                let dir_is_test = i32::from(is_test_entity(dir, "directory", ""));
+                let rowid: i64 = ns.query_row(params![dir_id, dir_name, dir, format!("{direct_cnt} files"), hash, subsystem_of(dir, true), dir_is_test], |r| r.get(0))?;
                 fs.execute(params![rowid, dir_id, dir, tok, tok])?;
             }
         }
@@ -284,7 +307,7 @@ impl AtlasStore {
 
     pub fn finalize_index(&mut self, identity: &ProjectIdentity, parser_version: &str) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version))?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), true)?;
         tx.commit()?;
         Ok(())
     }
@@ -302,7 +325,7 @@ impl AtlasStore {
         }
         drop(check_exists);
         Self::write_batch_in_tx(&tx, &dirty, files, nodes, edges)?;
-        Self::refresh_dirs_and_meta_in_tx(&tx, identity, None)?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, None, true)?;
         tx.commit()?;
         Ok(())
     }
@@ -314,14 +337,23 @@ impl AtlasStore {
         if let Some(h) = self.conn.prepare_cached("SELECT content_hash FROM files WHERE path=?1")?.query_row(params![target_id], |r| r.get::<_, String>(0)).optional()? {
             return Ok(h);
         }
-        let prefix = target_id.strip_prefix("dir:").or_else(|| target_id.strip_prefix("subsystem:")).unwrap_or(target_id);
-        let like = if prefix == "." || prefix == "repo:root" { "%".into() } else { format!("{prefix}%") };
-        let mut st = self.conn.prepare_cached("SELECT path, content_hash FROM files WHERE path LIKE ?1 ORDER BY path")?;
+        let prefix = target_id.strip_prefix("dir:").or_else(|| target_id.strip_prefix("subsystem:")).or_else(|| target_id.strip_prefix("sub:")).unwrap_or(target_id).trim_end_matches('/');
         let (mut hasher, mut found) = (blake3::Hasher::new(), false);
-        for r in st.query_map(params![like], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (p, h) = r?;
-            hasher.update(p.as_bytes()); hasher.update(b":"); hasher.update(h.as_bytes());
-            found = true;
+        if prefix == "." || prefix == "repo:root" {
+            let mut st = self.conn.prepare_cached("SELECT path, content_hash FROM files ORDER BY path")?;
+            for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (p, h) = r?;
+                hasher.update(p.as_bytes()); hasher.update(b":"); hasher.update(h.as_bytes()); hasher.update(b"\n");
+                found = true;
+            }
+        } else {
+            let like = format!("{prefix}/%");
+            let mut st = self.conn.prepare_cached("SELECT path, content_hash FROM files WHERE path=?1 OR path LIKE ?2 ORDER BY path")?;
+            for r in st.query_map(params![prefix, like], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (p, h) = r?;
+                hasher.update(p.as_bytes()); hasher.update(b":"); hasher.update(h.as_bytes()); hasher.update(b"\n");
+                found = true;
+            }
         }
         Ok(if found { hasher.finalize().to_hex()[..16].to_string() } else { "untracked".into() })
     }
@@ -360,7 +392,7 @@ impl AtlasStore {
         let sql = if kind_f.is_none() && scope_f.is_none() {
             "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
                     COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                    f.bm, a.summary, COALESCE(a.stale,0), COALESCE(n.rank_score,0.5)
+                    f.bm, a.summary, COALESCE(a.stale,0), COALESCE(n.is_test,0)
              FROM (SELECT entity_id, kind, path, bm25(search_fts,6.0,3.0,1.5,5.0) AS bm
                    FROM search_fts WHERE search_fts MATCH ?1 ORDER BY bm ASC LIMIT ?4) f
              LEFT JOIN nodes n ON n.id=f.entity_id LEFT JOIN annotations_index a ON a.target_id=f.entity_id
@@ -368,7 +400,7 @@ impl AtlasStore {
         } else {
             "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
                     COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                    bm25(search_fts,6.0,3.0,1.5,5.0) AS bm, a.summary, COALESCE(a.stale,0), COALESCE(n.rank_score,0.5)
+                    bm25(search_fts,6.0,3.0,1.5,5.0) AS bm, a.summary, COALESCE(a.stale,0), COALESCE(n.is_test,0)
              FROM search_fts f LEFT JOIN nodes n ON n.id=f.entity_id LEFT JOIN annotations_index a ON a.target_id=f.entity_id
              WHERE search_fts MATCH ?1 AND (?2 IS NULL OR COALESCE(n.kind,f.kind)=?2) AND (?3 IS NULL OR COALESCE(n.path,f.path) LIKE ?3)
              ORDER BY bm ASC LIMIT ?4"
@@ -379,11 +411,11 @@ impl AtlasStore {
             let kind: String = r.get(1)?;
             let name: String = r.get(2)?;
             let path: String = r.get(3)?;
-            let rank: f64 = r.get(11)?;
+            let is_test = r.get::<_, i64>(11)? != 0;
             let mut score = -r.get::<_, f64>(8)?;
             let nl = name.to_ascii_lowercase();
             if nl == ql { score += 20.0; } else if nl.contains(ql) { score += 6.0; }
-            if !wants_tests && (rank <= 0.30 || is_test_entity(&path, &kind, &name)) {
+            if !wants_tests && (is_test || is_test_entity(&path, &kind, &name)) {
                 score *= 0.35;
             }
             Ok(SearchHit {
@@ -537,15 +569,40 @@ impl AtlasStore {
                 dir_files.entry(dir_of(&p)).or_default().push((p, lang, lines));
             }
             let (mut file_syms, mut dir_sym_counts) = (HashMap::<String, Vec<String>>::new(), HashMap::<String, usize>::new());
-            for r in self.conn.prepare_cached("SELECT path, kind, name, signature FROM nodes WHERE kind IN ('type','callable','data_channel') ORDER BY path, CASE kind WHEN 'type' THEN 0 WHEN 'callable' THEN 1 ELSE 2 END, rank_score DESC, start_line ASC")?
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+            for r in self.conn.prepare_cached(
+                "SELECT path, kind, name, signature, is_public, is_test
+                 FROM nodes
+                 WHERE kind IN ('type','callable','data_channel')
+                 ORDER BY path,
+                          is_test ASC,
+                          is_public DESC,
+                          CASE WHEN instr(name, '::') = 0 THEN 0 ELSE 1 END ASC,
+                          CASE kind WHEN 'type' THEN 0 WHEN 'callable' THEN 1 ELSE 2 END,
+                          rank_score DESC,
+                          start_line ASC"
+            )?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(5)? != 0)))?
             {
-                let (path, kind, name, sig) = r?;
+                let (path, kind, name, sig, is_test) = r?;
                 *dir_sym_counts.entry(dir_of(&path)).or_default() += 1;
+                if is_test && !is_test_entity(&path, "file", "") {
+                    continue;
+                }
                 let e = file_syms.entry(path).or_default();
                 if e.len() < 8 {
                     let label = if kind == "data_channel" {
-                        if !sig.is_empty() && sig.len() <= 36 { sig } else { name }
+                        if sig.starts_with("doc heading: ")
+                            || sig.starts_with("json key \"")
+                            || sig.starts_with("cargo package ")
+                            || sig.starts_with("npm package ")
+                            || sig.starts_with("yaml section ")
+                            || sig.is_empty()
+                            || sig.len() > 36
+                        {
+                            name
+                        } else {
+                            sig
+                        }
                     } else {
                         name
                     };
@@ -609,10 +666,11 @@ impl AtlasStore {
     }
 
     pub fn export_graph_snapshot(&self) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
-        let nodes = self.conn.prepare_cached("SELECT id, kind, name, path, language, start_line, signature, subsystem, rank_score FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')")?
+        let nodes = self.conn.prepare_cached("SELECT id, kind, name, path, language, start_line, signature, subsystem, rank_score, is_test FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')")?
             .query_map([], |r| Ok(GraphNodeLite {
                 id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, path: r.get(3)?, language: r.get(4)?,
                 start_line: r.get::<_, i64>(5)? as u32, signature: r.get(6)?, subsystem: r.get(7)?, rank_score: r.get(8)?,
+                is_test: r.get::<_, i64>(9)? != 0,
             }))?.collect::<std::result::Result<Vec<_>, _>>()?;
         let edges = self.conn.prepare_cached("SELECT src_id, dst_id, kind, confidence FROM edges")?
             .query_map([], |r| Ok(GraphEdgeLite { src_id: r.get(0)?, dst_id: r.get(1)?, kind: r.get(2)?, confidence: r.get(3)? }))?
@@ -622,15 +680,71 @@ impl AtlasStore {
 
     /// Lightweight snapshot for analytics (omits unused path/language/start_line/signature/confidence columns).
     pub fn export_analytics_snapshot(&self) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
-        let nodes = self.conn.prepare_cached("SELECT id, kind, name, subsystem, rank_score FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')")?
+        let nodes = self.conn.prepare_cached("SELECT id, kind, name, subsystem, rank_score, is_test FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')")?
             .query_map([], |r| Ok(GraphNodeLite {
                 id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, path: String::new(), language: String::new(),
                 start_line: 0, signature: String::new(), subsystem: r.get(3)?, rank_score: r.get(4)?,
+                is_test: r.get::<_, i64>(5)? != 0,
             }))?.collect::<std::result::Result<Vec<_>, _>>()?;
         let edges = self.conn.prepare_cached("SELECT src_id, dst_id, kind FROM edges")?
             .query_map([], |r| Ok(GraphEdgeLite { src_id: r.get(0)?, dst_id: r.get(1)?, kind: r.get(2)?, confidence: String::new() }))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((nodes, edges))
+    }
+
+    /// Returns distinct source file paths that have edges targeting any node in `paths`.
+    pub fn files_referencing_paths(&self, paths: &[String]) -> Result<Vec<String>> {
+        if paths.is_empty() { return Ok(Vec::new()); }
+        let excluded: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut found = HashSet::new();
+        let mut st = self.conn.prepare_cached(
+            "SELECT DISTINCT n1.path
+             FROM edges e
+             INNER JOIN nodes n1 ON n1.id = e.src_id
+             INNER JOIN nodes n2 ON n2.id = e.dst_id
+             WHERE n2.path = ?1 AND n1.kind IN ('file','type','callable') AND n2.kind IN ('file','type','callable')",
+        )?;
+        for p in paths {
+            for r in st.query_map(params![p], |r| r.get::<_, String>(0))? {
+                let sp = r?;
+                if !excluded.contains(sp.as_str()) { found.insert(sp); }
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    /// Returns `(file_path, ext_dst_id)` pairs for unresolved `ext:import:` edges.
+    pub fn files_with_external_imports(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT n.path, e.dst_id
+             FROM edges e
+             INNER JOIN nodes n ON n.id = e.src_id
+             WHERE e.kind = 'imports' AND e.dst_id LIKE 'ext:import:%' AND n.kind = 'file'",
+        )?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Returns distinct file paths that directly import any file in `paths`.
+    pub fn direct_importers_of(&self, paths: &[String]) -> Result<Vec<String>> {
+        if paths.is_empty() { return Ok(Vec::new()); }
+        let excluded: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut found = HashSet::new();
+        let mut st = self.conn.prepare_cached(
+            "SELECT DISTINCT n1.path
+             FROM edges e
+             INNER JOIN nodes n1 ON n1.id = e.src_id
+             WHERE e.kind = 'imports' AND n1.kind = 'file' AND e.dst_id = ?1",
+        )?;
+        for p in paths {
+            let dst = format!("file:{p}");
+            for r in st.query_map(params![dst], |r| r.get::<_, String>(0))? {
+                let sp = r?;
+                if !excluded.contains(sp.as_str()) { found.insert(sp); }
+            }
+        }
+        Ok(found.into_iter().collect())
     }
 
     /// Updates rank_score (index-free when subsystem is None) and optional subsystem changes.
@@ -768,17 +882,42 @@ pub struct SymbolCandidate { pub id: String, pub file_path: String, pub language
 pub struct GraphNodeLite {
     pub id: String, pub kind: String, pub name: String, pub path: String, pub language: String,
     pub start_line: u32, pub signature: String, pub subsystem: String, pub rank_score: f64,
+    pub is_test: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct GraphEdgeLite { pub src_id: String, pub dst_id: String, pub kind: String, pub confidence: String }
+
+fn truncate_word_boundary(s: &str, max_chars: usize) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let prefix: String = line.chars().take(max_chars).collect();
+    let trimmed = match prefix.rfind(' ') {
+        Some(idx) if idx >= max_chars / 2 => &prefix[..idx],
+        _ => prefix.as_str(),
+    };
+    format!("{}…", trimmed.trim_end_matches(|c: char| matches!(c, ' ' | ',' | ';' | ':')))
+}
 
 pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(400);
     let langs = r.languages.iter().take(6).map(|(l, c)| format!("{l}:{c}")).collect::<Vec<_>>().join(", ");
     let mut out = format!("ATLAS {} [{}] mode={}\nstats: {} files, {} nodes, {} edges | langs: {langs}\n", r.project_id, r.scale_tier.as_str(), r.persistence_mode, r.file_count, r.node_count, r.edge_count);
     if r.annotated_count > 0 || !r.stale_annotations.is_empty() {
-        out.push_str(&format!("notes: {} active, {} stale\n", r.annotated_count, r.stale_annotations.len()));
+        let stale_cnt = r.stale_annotations.len();
+        let active_cnt = r.annotated_count.saturating_sub(stale_cnt);
+        out.push_str(&format!("notes: {active_cnt} active, {stale_cnt} stale\n"));
+        if !r.stale_annotations.is_empty() {
+            let shown: Vec<&str> = r.stale_annotations.iter().take(5).map(String::as_str).collect();
+            let extra = r.stale_annotations.len().saturating_sub(shown.len());
+            if extra > 0 {
+                out.push_str(&format!("stale_notes: {} (+{extra} more)\n", shown.join(", ")));
+            } else {
+                out.push_str(&format!("stale_notes: {}\n", shown.join(", ")));
+            }
+        }
     }
     out.push_str("tree:\n");
     let mut omitted = 0;
@@ -786,7 +925,7 @@ pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> Strin
         let br = if idx + 1 == r.directories.len() { "└─" } else { "├─" };
         let mut blk = format!("{br} {}/ ({}f, {}s)", d.path, d.file_count, d.symbol_count);
         if let Some(ref ann) = d.annotation {
-            let short: String = ann.lines().next().unwrap_or("").chars().take(48).collect();
+            let short = truncate_word_boundary(ann, 84);
             blk.push_str(&format!(" — {short}{}", if d.stale { " [STALE]" } else { "" }));
         }
         blk.push('\n');
@@ -940,7 +1079,7 @@ mod tests {
             ).unwrap();
         }
         let store = AtlasStore::open(&db).unwrap();
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("3"));
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("4"));
         assert_eq!(store.get_meta("parser_version").unwrap(), None);
         assert_eq!(store.file_count().unwrap(), 0);
     }
@@ -981,5 +1120,76 @@ mod tests {
         let ov = store.overview(&id, "solo", 10, true).unwrap();
         let compact = format_overview_compact(&ov, 1500);
         assert!(compact.contains("target_fn") && !compact.contains("callable:"));
+    }
+
+    #[test]
+    fn overview_reports_exact_active_vs_stale_notes_and_surfaces_stale_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![mk_file("crates/a/Cargo.toml", "cargo_toml", "h1"), mk_file("crates/a/src/lib.rs", "rust", "h2")];
+        let nodes = vec![
+            NodeRecord::simple("file:crates/a/Cargo.toml", NodeKind::File, "Cargo.toml", "crates/a/Cargo.toml", "cargo_toml", "h1", 0.5, "crates/a"),
+            NodeRecord::simple("file:crates/a/src/lib.rs", NodeKind::File, "lib.rs", "crates/a/src/lib.rs", "rust", "h2", 0.7, "crates/a"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+        let old_dir_hash = store.current_content_hash("dir:crates/a").unwrap();
+        let ann = SemanticAnnotation {
+            target_id: "dir:crates/a".into(), source_layer: "solo".into(),
+            summary: "Core crate A with recursive subtree hashing for accurate staleness detection across nested files".into(),
+            tags: vec!["core".into()], invariants: vec![], content_hash: old_dir_hash,
+            lamport: 1, machine_id: "m1".into(), updated_at: "2026-12-01T00:00:00Z".into(), stale: false,
+        };
+        store.sync_annotations(&[ann.clone()]).unwrap();
+        let ov1 = store.overview(&id, "solo", 10, true).unwrap();
+        let c1 = format_overview_compact(&ov1, 1500);
+        assert!(c1.contains("notes: 1 active, 0 stale"), "got:\n{c1}");
+
+        // Edit nested file -> parent dir:crates/a must become stale!
+        let f2 = mk_file("crates/a/src/lib.rs", "rust", "h2_changed");
+        let n2 = NodeRecord::simple("file:crates/a/src/lib.rs", NodeKind::File, "lib.rs", "crates/a/src/lib.rs", "rust", "h2_changed", 0.7, "crates/a");
+        store.apply_incremental_update(&id, &[], &[f2], &[n2], &[]).unwrap();
+        store.sync_annotations(&[ann]).unwrap();
+        let ov2 = store.overview(&id, "solo", 10, true).unwrap();
+        let c2 = format_overview_compact(&ov2, 1500);
+        assert!(c2.contains("notes: 0 active, 1 stale"), "got:\n{c2}");
+        assert!(c2.contains("stale_notes: dir:crates/a"), "got:\n{c2}");
+        // Boundary check: dir:crates_extra must NOT match crates/a
+        assert_eq!(store.current_content_hash("dir:crates_extra").unwrap(), "untracked");
+    }
+
+    #[test]
+    fn search_deprioritizes_is_test_flag_without_penalizing_low_pagerank_prod_and_prunes_dangling_edges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![mk_file("src/a.rs", "rust", "ha"), mk_file("src/b.rs", "rust", "hb")];
+        let mut prod = NodeRecord::simple("sym:src/a.rs#parse_route", NodeKind::Callable, "parse_route", "src/a.rs", "rust", "h1", 0.08, "src");
+        prod.is_public = true;
+        let mut unit = NodeRecord::simple("sym:src/a.rs#parse_route_check", NodeKind::Callable, "parse_route_check", "src/a.rs", "rust", "h2", 0.25, "src");
+        unit.is_test = true;
+        let nodes = vec![
+            NodeRecord::simple("file:src/a.rs", NodeKind::File, "a.rs", "src/a.rs", "rust", "ha", 0.5, "src"),
+            prod, unit,
+            NodeRecord::simple("file:src/b.rs", NodeKind::File, "b.rs", "src/b.rs", "rust", "hb", 0.5, "src"),
+            NodeRecord::simple("sym:src/b.rs#helper_b", NodeKind::Callable, "helper_b", "src/b.rs", "rust", "h3", 0.5, "src"),
+        ];
+        let edges = vec![
+            EdgeRecord::new("file:src/a.rs", "file:src/b.rs", EdgeKind::Imports, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("sym:src/a.rs#parse_route", "sym:src/b.rs#helper_b", EdgeKind::Calls, Confidence::HeuristicName, "helper_b"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+
+        let hits = store.search("parse_route", None, None, 5).unwrap();
+        assert_eq!(hits[0].name, "parse_route");
+        // Outline in prod file omits is_test symbol
+        let ov = store.overview(&id, "solo", 10, true).unwrap();
+        let compact = format_overview_compact(&ov, 1500);
+        assert!(compact.contains("parse_route") && !compact.contains("parse_route_check"), "got:\n{compact}");
+
+        // Removing src/b.rs must prune dangling incoming edges from src/a.rs
+        store.apply_incremental_update(&id, &["src/b.rs".into()], &[], &[], &[]).unwrap();
+        let (_, snap_edges) = store.export_graph_snapshot().unwrap();
+        assert!(!snap_edges.iter().any(|e| e.dst_id.contains("src/b.rs")), "dangling edges remained: {snap_edges:?}");
     }
 }

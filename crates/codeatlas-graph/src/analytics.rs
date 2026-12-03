@@ -154,9 +154,9 @@ pub fn compute_stabilized_clusters(tg: &TransientGraph, pagerank: &[f64]) -> Vec
             id
         });
         prior_cid.push(cid);
-        // Keep files, directories, and data channels anchored to their real structural subsystem
-        // so heavily imported entry files (e.g. `src/canvas/mod.rs`) are never hijacked by callers.
-        skip_node.push(matches!(node.kind.as_str(), "file" | "data_channel" | "directory"));
+        // Anchor all structural code nodes (files, symbols, directories, channels) to their defining
+        // subsystem so cross-crate calls never hijack symbols into another crate's subsystem.
+        skip_node.push(matches!(node.kind.as_str(), "file" | "type" | "callable" | "data_channel" | "directory"));
     }
 
     let mut labels = prior_cid.clone();
@@ -251,7 +251,10 @@ pub fn run_transient_analytics(store: &mut AtlasStore) -> Result<AnalyticsSummar
     let inv_k = if max_k_core > 0 { 0.25 / max_k_core as f64 } else { 0.0 };
     for idx in tg.graph.node_indices() {
         let (i, node) = (idx.index(), &tg.graph[idx]);
-        let score = (0.75 * pr[i] + kcore[i] as f64 * inv_k).clamp(0.0, 1.0);
+        let mut score = (0.75 * pr[i] + kcore[i] as f64 * inv_k).clamp(0.0, 1.0);
+        if node.is_test {
+            score *= 0.15;
+        }
         unique.insert(clusters[i].as_str());
         let sub_changed = clusters[i] != node.subsystem;
         if (score - node.rank_score).abs() >= 1e-3 || sub_changed {
@@ -267,4 +270,51 @@ pub fn run_transient_analytics(store: &mut AtlasStore) -> Result<AnalyticsSummar
     drop(tg);
     store.persist_graph_analytics(&updates)?;
     Ok(AnalyticsSummary { nodes_analyzed, edges_analyzed, clusters_count, max_k_core, top_hubs: hubs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codeatlas_core::{Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, resolve_project_identity};
+
+    #[test]
+    fn preserves_defining_subsystem_and_deprioritizes_test_nodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let files = vec![
+            FileRecord { path: "crates/cli/src/ops.rs".into(), language: "rust".into(), content_hash: "h1".into(), size_bytes: 50, line_count: 10, mtime_secs: 0 },
+            FileRecord { path: "crates/core/src/store.rs".into(), language: "rust".into(), content_hash: "h2".into(), size_bytes: 50, line_count: 10, mtime_secs: 0 },
+        ];
+        let mut test_fn = NodeRecord::simple("sym:crates/cli/src/ops.rs#test_runner", NodeKind::Callable, "test_runner", "crates/cli/src/ops.rs", "rust", "ht", 0.25, "crates/cli");
+        test_fn.is_test = true;
+        let nodes = vec![
+            NodeRecord::simple("file:crates/cli/src/ops.rs", NodeKind::File, "ops.rs", "crates/cli/src/ops.rs", "rust", "h1", 0.7, "crates/cli"),
+            NodeRecord::simple("sym:crates/cli/src/ops.rs#run_cmd", NodeKind::Callable, "run_cmd", "crates/cli/src/ops.rs", "rust", "hc", 0.6, "crates/cli"),
+            test_fn,
+            NodeRecord::simple("file:crates/core/src/store.rs", NodeKind::File, "store.rs", "crates/core/src/store.rs", "rust", "h2", 0.7, "crates/core"),
+            NodeRecord::simple("sym:crates/core/src/store.rs#open_db", NodeKind::Callable, "open_db", "crates/core/src/store.rs", "rust", "ho", 0.6, "crates/core"),
+            NodeRecord::simple("sym:crates/core/src/store.rs#query_db", NodeKind::Callable, "query_db", "crates/core/src/store.rs", "rust", "hq", 0.6, "crates/core"),
+        ];
+        let edges = vec![
+            EdgeRecord::new("file:crates/cli/src/ops.rs", "sym:crates/cli/src/ops.rs#run_cmd", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("file:crates/cli/src/ops.rs", "sym:crates/cli/src/ops.rs#test_runner", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("file:crates/core/src/store.rs", "sym:crates/core/src/store.rs#open_db", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("file:crates/core/src/store.rs", "sym:crates/core/src/store.rs#query_db", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+            EdgeRecord::new("sym:crates/cli/src/ops.rs#run_cmd", "sym:crates/core/src/store.rs#open_db", EdgeKind::Calls, Confidence::HeuristicName, "open_db"),
+            EdgeRecord::new("sym:crates/cli/src/ops.rs#run_cmd", "sym:crates/core/src/store.rs#query_db", EdgeKind::Calls, Confidence::HeuristicName, "query_db"),
+            EdgeRecord::new("sym:crates/cli/src/ops.rs#test_runner", "sym:crates/core/src/store.rs#open_db", EdgeKind::Calls, Confidence::HeuristicName, "open_db"),
+            EdgeRecord::new("sym:crates/cli/src/ops.rs#test_runner", "sym:crates/core/src/store.rs#query_db", EdgeKind::Calls, Confidence::HeuristicName, "query_db"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+        run_transient_analytics(&mut store).unwrap();
+
+        let (snap, _) = store.export_graph_snapshot().unwrap();
+        let run_cmd = snap.iter().find(|n| n.id == "sym:crates/cli/src/ops.rs#run_cmd").unwrap();
+        let open_db = snap.iter().find(|n| n.id == "sym:crates/core/src/store.rs#open_db").unwrap();
+        let runner = snap.iter().find(|n| n.id == "sym:crates/cli/src/ops.rs#test_runner").unwrap();
+        assert_eq!(run_cmd.subsystem, "crates/cli");
+        assert_eq!(open_db.subsystem, "crates/core");
+        assert!(runner.rank_score < run_cmd.rank_score, "test rank {} >= prod rank {}", runner.rank_score, run_cmd.rank_score);
+    }
 }
