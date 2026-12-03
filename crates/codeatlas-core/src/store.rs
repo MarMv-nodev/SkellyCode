@@ -360,7 +360,7 @@ impl AtlasStore {
         let sql = if kind_f.is_none() && scope_f.is_none() {
             "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
                     COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                    f.bm, a.summary, COALESCE(a.stale,0)
+                    f.bm, a.summary, COALESCE(a.stale,0), COALESCE(n.rank_score,0.5)
              FROM (SELECT entity_id, kind, path, bm25(search_fts,6.0,3.0,1.5,5.0) AS bm
                    FROM search_fts WHERE search_fts MATCH ?1 ORDER BY bm ASC LIMIT ?4) f
              LEFT JOIN nodes n ON n.id=f.entity_id LEFT JOIN annotations_index a ON a.target_id=f.entity_id
@@ -368,7 +368,7 @@ impl AtlasStore {
         } else {
             "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
                     COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                    bm25(search_fts,6.0,3.0,1.5,5.0) AS bm, a.summary, COALESCE(a.stale,0)
+                    bm25(search_fts,6.0,3.0,1.5,5.0) AS bm, a.summary, COALESCE(a.stale,0), COALESCE(n.rank_score,0.5)
              FROM search_fts f LEFT JOIN nodes n ON n.id=f.entity_id LEFT JOIN annotations_index a ON a.target_id=f.entity_id
              WHERE search_fts MATCH ?1 AND (?2 IS NULL OR COALESCE(n.kind,f.kind)=?2) AND (?3 IS NULL OR COALESCE(n.path,f.path) LIKE ?3)
              ORDER BY bm ASC LIMIT ?4"
@@ -376,11 +376,15 @@ impl AtlasStore {
         let mut st = self.conn.prepare_cached(sql)?;
         let rows = st.query_map(params![fts_q, kind_f, scope_f, cap], |r| {
             let name: String = r.get(2)?;
+            let path: String = r.get(3)?;
+            let rank: f64 = r.get(11)?;
             let mut score = -r.get::<_, f64>(8)?;
             let nl = name.to_ascii_lowercase();
             if nl == ql { score += 20.0; } else if nl.contains(ql) { score += 6.0; }
+            let is_test_hit = rank <= 0.30 || path.contains("/__tests__/") || path.contains(".test.") || path.contains(".spec.");
+            if !is_test_hit { score += 1.5; }
             Ok(SearchHit {
-                id: r.get(0)?, kind: r.get(1)?, name, path: r.get(3)?,
+                id: r.get(0)?, kind: r.get(1)?, name, path,
                 start_line: r.get::<_, i64>(4)? as u32, end_line: r.get::<_, i64>(5)? as u32,
                 signature: r.get(6)?, subsystem: r.get(7)?, score,
                 annotation_summary: r.get(9)?, annotation_stale: r.get::<_, i64>(10)? != 0,
@@ -402,8 +406,9 @@ impl AtlasStore {
         if let Some(and_q) = build_fts_query_and(query) {
             self.run_fts_pass(&and_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
         }
-        // Pass 2: OR fallback only when single-term or AND returned 0 hits.
-        if hits.is_empty() {
+        // Pass 2: OR fallback when single-term, or when AND had no exact identifier hit and < 3 hits.
+        let has_exact = hits.iter().any(|h| h.name.eq_ignore_ascii_case(&ql));
+        if hits.is_empty() || (!has_exact && hits.len() < limit.min(3)) {
             self.run_fts_pass(&or_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));

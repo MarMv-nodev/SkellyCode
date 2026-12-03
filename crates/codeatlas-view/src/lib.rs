@@ -127,7 +127,7 @@ pub fn build_viewer_payload(store: &AtlasStore, identity: &ProjectIdentity, pers
     let file_count = store.file_count()?;
     let scale_tier = ScaleTier::from_file_count(file_count);
 
-    let (mut sym_to_file, mut file_syms, mut file_shorts) = (HashMap::new(), HashMap::<String, Vec<String>>::new(), HashMap::<String, Vec<String>>::new());
+    let (mut sym_to_file, mut file_syms, mut file_shorts) = (HashMap::new(), HashMap::<String, Vec<String>>::new(), HashMap::<String, Vec<(bool, f64, String)>>::new());
     let (mut file_nodes, mut raw_channels) = (Vec::new(), Vec::new());
     for n in &raw_nodes {
         match n.kind.as_str() {
@@ -137,14 +137,23 @@ pub fn build_viewer_payload(store: &AtlasStore, identity: &ProjectIdentity, pers
                 let fid = format!("file:{}", n.path);
                 sym_to_file.insert(n.id.clone(), fid.clone());
                 let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
-                let se = file_shorts.entry(fid.clone()).or_default();
-                if se.len() < 4 && !se.contains(&short) { se.push(short); }
+                let is_boilerplate = matches!(short.as_str(), "new" | "default" | "constructor" | "as_ref" | "fmt" | "drop" | "clone" | "from" | "into" | "eq" | "hash" | "main");
+                if !is_boilerplate {
+                    let se = file_shorts.entry(fid.clone()).or_default();
+                    if !se.iter().any(|(_, _, s)| s == &short) {
+                        se.push((n.kind == "type", n.rank_score, short));
+                    }
+                }
                 let e = file_syms.entry(fid).or_default();
                 if e.len() < 24 { e.push(if !n.signature.is_empty() && n.signature.len() <= 72 { n.signature.clone() } else { format!("{}: {}", n.kind, n.name) }); }
             }
             _ => {}
         }
     }
+    let file_shorts: HashMap<String, Vec<String>> = file_shorts.into_iter().map(|(k, mut v)| {
+        v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+        (k, v.into_iter().take(4).map(|(_, _, s)| s).collect())
+    }).collect();
     file_nodes.sort_by(|a, b| b.rank_score.total_cmp(&a.rank_score).then_with(|| a.path.cmp(&b.path)));
     file_nodes.truncate(max_files.max(1));
 

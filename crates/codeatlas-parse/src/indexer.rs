@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "3";
+pub const PARSER_VERSION: &str = "4";
 
 static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -339,5 +339,23 @@ mod tests {
         assert!(edges.iter().any(|e| e.src_id == "file:web/src/app.js" && e.dst_id == "file:web/src/util.js" && e.kind == "imports"));
         assert!(!edges.iter().any(|e| e.src_id.contains("core-lib") && e.dst_id.contains("cli-app")));
         assert!(!edges.iter().any(|e| e.src_id.contains("web/") && e.dst_id.contains("crates/")));
+    }
+
+    #[test]
+    fn extracts_tsx_arrow_components_and_calls_and_deprioritizes_rust_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "tsx_demo", &[
+            ("src/util.ts", "export const formatNote = (n: number): string => String(n);\n"),
+            ("src/App.tsx", "import { formatNote } from './util';\nexport const App: React.FC = () => { return formatNote(60); };\n"),
+            ("src/lib.rs", "pub fn prod_fn() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn prod_fn_unit_test() {}\n}\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        assert!(nodes.iter().any(|n| n.id == "sym:src/App.tsx#App" && n.kind == "callable"));
+        assert!(nodes.iter().any(|n| n.id == "sym:src/util.ts#formatNote" && n.kind == "callable"));
+        assert!(edges.iter().any(|e| e.src_id == "sym:src/App.tsx#App" && e.dst_id == "sym:src/util.ts#formatNote" && e.kind == "calls"));
+        let prod = nodes.iter().find(|n| n.id == "sym:src/lib.rs#prod_fn").unwrap();
+        let test = nodes.iter().find(|n| n.id == "sym:src/lib.rs#prod_fn_unit_test").unwrap();
+        assert!(prod.rank_score > test.rank_score);
     }
 }

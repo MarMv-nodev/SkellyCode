@@ -154,7 +154,9 @@ pub fn compute_stabilized_clusters(tg: &TransientGraph, pagerank: &[f64]) -> Vec
             id
         });
         prior_cid.push(cid);
-        skip_node.push(matches!(node.kind.as_str(), "data_channel" | "directory"));
+        // Keep files, directories, and data channels anchored to their real structural subsystem
+        // so heavily imported entry files (e.g. `src/canvas/mod.rs`) are never hijacked by callers.
+        skip_node.push(matches!(node.kind.as_str(), "file" | "data_channel" | "directory"));
     }
 
     let mut labels = prior_cid.clone();
