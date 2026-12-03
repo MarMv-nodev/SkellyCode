@@ -246,8 +246,10 @@ impl AtlasStore {
             let mut fs = tx.prepare_cached(
                 "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
             )?;
+            let mut seen_chunk_ids: HashSet<&str> = HashSet::with_capacity(nodes.len());
             let mut name_buf = String::with_capacity(128);
             for n in nodes {
+                if !seen_chunk_ids.insert(n.id.as_str()) { continue; }
                 if n.kind == NodeKind::DataChannel && !seen_chan_ids.insert(n.id.clone()) { continue; }
                 let rid = *next_rid;
                 *next_rid += 1;
@@ -555,8 +557,9 @@ impl AtlasStore {
         let (mut visited, mut frontier, mut collected, mut has_uncertain) = (HashSet::from([root_id.clone()]), vec![root_id.clone()], Vec::new(), false);
         let mut in_deg_cache: HashMap<String, u32> = HashMap::new();
 
-        let mut out_st = self.conn.prepare_cached("SELECT e.dst_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.dst_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.dst_id WHERE e.src_id=?1")?;
-        let mut in_st = self.conn.prepare_cached("SELECT e.src_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.src_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.src_id WHERE e.dst_id=?1")?;
+        let per_node_cap = (limit.max(1) * 8).max(256) as i64;
+        let mut out_st = self.conn.prepare_cached("SELECT e.dst_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.dst_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.dst_id WHERE e.src_id=?1 LIMIT ?2")?;
+        let mut in_st = self.conn.prepare_cached("SELECT e.src_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.src_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.src_id WHERE e.dst_id=?1 LIMIT ?2")?;
         let mut deg_st = self.conn.prepare_cached("SELECT COUNT(*) FROM edges WHERE dst_id=?1")?;
 
         for depth in 1..=max_hops.clamp(1, 4) {
@@ -569,7 +572,7 @@ impl AtlasStore {
                 for &(active, dir_lbl) in dirs {
                     if !active { continue; }
                     let st = if dir_lbl == "out" { &mut out_st } else { &mut in_st };
-                    let rows = st.query_map(params![cur], |r| {
+                    let rows = st.query_map(params![cur, per_node_cap], |r| {
                         Ok(TraverseItem {
                             depth, direction: dir_lbl.into(), edge_kind: r.get(1)?, confidence: r.get(2)?,
                             node_id: r.get(0)?, node_kind: r.get(3)?, name: r.get(4)?, path: r.get(5)?,
@@ -589,10 +592,11 @@ impl AtlasStore {
                                     d
                                 }
                             };
-                            // Avoid sibling explosion: when traversing from a symbol, record the enclosing
-                            // file reached via `contains`, but don't fan out into all unrelated siblings in that file.
+                            // Avoid sibling & mega-hub explosion: skip `contains` fan-out from symbols and
+                            // stop expanding mega-hubs (in_degree > 250) into depth 2+.
                             let expand = !(root_is_symbol && !explicit_contains && item.edge_kind == "contains")
-                                && item.node_kind != "external";
+                                && item.node_kind != "external"
+                                && item.in_degree <= 250;
                             if expand { next_frontier.push(item.node_id.clone()); }
                             collected.push(item);
                         }
@@ -691,21 +695,73 @@ impl AtlasStore {
             (td, dirs)
         } else {
             let mut dir_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut sub_counts: HashMap<String, usize> = HashMap::new();
+            let mut file_paths: Vec<String> = Vec::with_capacity(file_count);
             for r in self.conn.prepare_cached("SELECT path FROM files")?.query_map([], |r| r.get::<_, String>(0))? {
-                *dir_counts.entry(dir_of(&r?)).or_default() += 1;
+                let p = r?;
+                *dir_counts.entry(dir_of(&p)).or_default() += 1;
+                let sub = subsystem_of(&p, false);
+                let mod_dir = if sub == "root" { ".".to_string() } else { sub };
+                *sub_counts.entry(mod_dir).or_default() += 1;
+                file_paths.push(p);
             }
             let mut dir_sym_counts: HashMap<String, usize> = HashMap::with_capacity(dir_counts.len());
+            let mut sub_sym_counts: HashMap<String, usize> = HashMap::with_capacity(sub_counts.len());
             for r in self.conn.prepare_cached("SELECT path, COUNT(*) FROM nodes WHERE kind IN ('type','callable','data_channel') GROUP BY path")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
             {
                 let (path, cnt) = r?;
                 *dir_sym_counts.entry(dir_of(&path)).or_default() += cnt;
+                let sub = subsystem_of(&path, false);
+                let mod_dir = if sub == "root" { ".".to_string() } else { sub };
+                *sub_sym_counts.entry(mod_dir).or_default() += cnt;
             }
             let td = dir_counts.len();
-            let dirs = dir_counts.into_iter().take(max_dirs).map(|(dir, fc)| {
-                let (ann, stale) = dir_anns.get(&format!("dir:{dir}")).or_else(|| dir_anns.get(&dir)).cloned().map(|(s, st)| (Some(s), st)).unwrap_or((None, false));
-                DirectorySummary { path: dir.clone(), file_count: fc, symbol_count: dir_sym_counts.get(&dir).copied().unwrap_or(0), annotation: ann, stale, key_files: Vec::new() }
-            }).collect();
+            let dirs = if td <= max_dirs {
+                dir_counts.into_iter().take(max_dirs).map(|(dir, fc)| {
+                    let (ann, stale) = dir_anns.get(&format!("dir:{dir}")).or_else(|| dir_anns.get(&dir)).cloned().map(|(s, st)| (Some(s), st)).unwrap_or((None, false));
+                    DirectorySummary { path: dir.clone(), file_count: fc, symbol_count: dir_sym_counts.get(&dir).copied().unwrap_or(0), annotation: ann, stale, key_files: Vec::new() }
+                }).collect()
+            } else {
+                // Massive/large repo architectural roll-up: aggregate by subsystem module so dotdirs
+                // (e.g. `.github/actions/*`) and deep alphabetical leaves never drown out real modules.
+                let mut entries: HashMap<String, (usize, usize)> = sub_counts.into_iter()
+                    .map(|(m, fc)| {
+                        let sc = sub_sym_counts.get(&m).copied().unwrap_or(0);
+                        (m, (fc, sc))
+                    })
+                    .collect();
+                // Always surface explicitly annotated directories even if deeper than subsystem level.
+                for tid in dir_anns.keys() {
+                    if let Some(d) = tid.strip_prefix("dir:") {
+                        if !entries.contains_key(d) {
+                            let prefix = format!("{d}/");
+                            let fc = file_paths.iter().filter(|p| p.as_str() == d || p.starts_with(&prefix)).count();
+                            if fc > 0 {
+                                let sc = dir_sym_counts.iter().filter(|(k, _)| k.as_str() == d || k.starts_with(&prefix)).map(|(_, &v)| v).sum();
+                                entries.insert(d.to_string(), (fc, sc));
+                            }
+                        }
+                    }
+                }
+                let mut ranked: Vec<(String, usize, usize, Option<String>, bool)> = entries.into_iter().map(|(dir, (fc, sc))| {
+                    let (ann, stale) = dir_anns.get(&format!("dir:{dir}")).or_else(|| dir_anns.get(&dir)).cloned().map(|(s, st)| (Some(s), st)).unwrap_or((None, false));
+                    (dir, fc, sc, ann, stale)
+                }).collect();
+                ranked.sort_by(|a, b| {
+                    let tier = |d: &str, has_ann: bool| -> u8 {
+                        if has_ann { 0 }
+                        else if d == "." || d.starts_with('.') || is_test_entity(d, "directory", "") || matches!(d, "tests" | "test" | "CHANGELOG") { 2 }
+                        else { 1 }
+                    };
+                    tier(&a.0, a.3.is_some()).cmp(&tier(&b.0, b.3.is_some()))
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                ranked.into_iter().take(max_dirs).map(|(dir, fc, sc, ann, stale)| {
+                    DirectorySummary { path: dir, file_count: fc, symbol_count: sc, annotation: ann, stale, key_files: Vec::new() }
+                }).collect()
+            };
             (td, dirs)
         };
 
@@ -970,6 +1026,7 @@ impl AtlasStore {
     }
 
     pub fn sync_semantic_card_embeddings(&mut self, embedder: &crate::embeddings::LocalEmbedder) -> Result<usize> {
+        self.conn.execute("DELETE FROM embeddings WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = embeddings.entity_id AND n.kind = 'file')", [])?;
         let existing: HashMap<String, (String, String)> = self.conn.prepare("SELECT entity_id, model_id, content_hash FROM embeddings")?
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<std::result::Result<_, _>>()?;
         let mut file_syms: HashMap<String, Vec<String>> = HashMap::new();
@@ -995,25 +1052,36 @@ impl AtlasStore {
             pending.push((id, hash, card));
         }
         if pending.is_empty() { return Ok(0); }
-        let texts: Vec<String> = pending.iter().map(|(_, _, t)| t.clone()).collect();
-        let vectors = embedder.embed_batch(&texts);
-        let count = vectors.len();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut st = tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES (?1,?2,?3,?4,?5)")?;
-            for ((id, hash, _), vec) in pending.into_iter().zip(vectors) {
-                st.execute(params![id, embedder.model_id, hash, vec.len() as i64, crate::embeddings::encode_f32_blob(&vec)])?;
+        let mut total = 0usize;
+        for chunk in pending.chunks(2000) {
+            let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
+            let vectors = embedder.embed_batch(&texts);
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut st = tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES (?1,?2,?3,?4,?5)")?;
+                for ((id, hash, _), vec) in chunk.iter().zip(vectors) {
+                    st.execute(params![id, embedder.model_id, hash, vec.len() as i64, crate::embeddings::encode_f32_blob(&vec)])?;
+                    total += 1;
+                }
             }
+            tx.commit()?;
         }
-        tx.commit()?;
-        Ok(count)
+        Ok(total)
     }
 
-    pub fn vector_search(&self, query_vec: &[f32], model_id: &str, limit: usize) -> Result<Vec<(String, f32)>> {
-        let mut scored: Vec<(String, f32)> = self.conn.prepare("SELECT entity_id, vector FROM embeddings WHERE model_id=?1")?
-            .query_map(params![model_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-            .filter_map(|r| r.ok().and_then(|(id, blob)| {
-                let sim = crate::embeddings::cosine_similarity(query_vec, &crate::embeddings::decode_f32_blob(&blob));
+    pub fn vector_search(&self, query_vec: &[f32], model_id: &str, scope: Option<&str>, wants_tests: bool, limit: usize) -> Result<Vec<(String, f32)>> {
+        let scope_f = scope.map(|s| format!("{}%", s.trim_start_matches("./")));
+        let mut st = self.conn.prepare_cached(
+            "SELECT e.entity_id, e.vector, n.is_test
+             FROM embeddings e
+             INNER JOIN nodes n ON n.id = e.entity_id
+             WHERE e.model_id = ?1 AND (?2 IS NULL OR n.path LIKE ?2)"
+        )?;
+        let mut scored: Vec<(String, f32)> = st
+            .query_map(params![model_id, scope_f.as_deref()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)? != 0)))?
+            .filter_map(|r| r.ok().and_then(|(id, blob, is_test)| {
+                let mut sim = crate::embeddings::cosine_similarity_le_bytes(query_vec, &blob);
+                if !wants_tests && is_test { sim *= 0.35; }
                 (sim > 0.08).then_some((id, sim))
             })).collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1441,5 +1509,75 @@ mod tests {
         let (nodes, edges) = store.export_graph_snapshot().unwrap();
         assert_eq!(nodes.iter().filter(|n| n.id == "chan:event:tick").count(), 1);
         assert!(edges.iter().any(|e| e.src_id == "file:src/a.rs" && e.dst_id == "file:src/b.rs"));
+    }
+
+    #[test]
+    fn vector_search_enforces_scope_and_deprioritizes_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("vec.db")).unwrap();
+        let files = vec![
+            mk_file("pkg/scheduler/sched.go", "go", "h1"),
+            mk_file("pkg/scheduler/sched_test.go", "go", "h2"),
+            mk_file("other/noise.go", "go", "h3"),
+        ];
+        let mut n_test = NodeRecord::simple("file:pkg/scheduler/sched_test.go", NodeKind::File, "sched_test.go", "pkg/scheduler/sched_test.go", "go", "h2", 0.5, "pkg/scheduler");
+        n_test.is_test = true;
+        let nodes = vec![
+            NodeRecord::simple("file:pkg/scheduler/sched.go", NodeKind::File, "sched.go", "pkg/scheduler/sched.go", "go", "h1", 0.5, "pkg/scheduler"),
+            n_test,
+            NodeRecord::simple("file:other/noise.go", NodeKind::File, "noise.go", "other/noise.go", "go", "h3", 0.5, "other"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+        let blob_high = crate::embeddings::encode_f32_blob(&[1.0, 0.0, 0.0, 0.0]);
+        let blob_mid = crate::embeddings::encode_f32_blob(&[0.9, 0.1, 0.0, 0.0]);
+        store.conn.execute("INSERT INTO embeddings VALUES ('file:other/noise.go', 'm', 'h3', 4, ?1)", params![blob_high]).unwrap();
+        store.conn.execute("INSERT INTO embeddings VALUES ('file:pkg/scheduler/sched_test.go', 'm', 'h2', 4, ?1)", params![blob_high]).unwrap();
+        store.conn.execute("INSERT INTO embeddings VALUES ('file:pkg/scheduler/sched.go', 'm', 'h1', 4, ?1)", params![blob_mid]).unwrap();
+
+        let hits = store.vector_search(&[1.0, 0.0, 0.0, 0.0], "m", Some("pkg/scheduler"), false, 5).unwrap();
+        assert!(!hits.iter().any(|(id, _)| id.contains("other/noise.go")), "scope leaked: {hits:?}");
+        assert_eq!(hits[0].0, "file:pkg/scheduler/sched.go", "test file outranked prod file: {hits:?}");
+    }
+
+    #[test]
+    fn overview_rolls_up_large_repos_architecturally_above_dotdirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("ov.db")).unwrap();
+        let (mut files, mut nodes) = (Vec::new(), Vec::new());
+        for i in 0..80 {
+            let p = format!(".github/actions/act_{i:02}/action.yml");
+            files.push(mk_file(&p, "yaml", "h"));
+            nodes.push(NodeRecord::simple(format!("file:{p}"), NodeKind::File, "action.yml", &p, "yaml", "h", 0.3, ".github"));
+        }
+        for i in 0..30 {
+            let p = format!("pkg/scheduler/f_{i}.go");
+            files.push(mk_file(&p, "go", "h"));
+            nodes.push(NodeRecord::simple(format!("file:{p}"), NodeKind::File, format!("f_{i}.go"), &p, "go", "h", 0.7, "pkg/scheduler"));
+        }
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+        let ov = store.overview(&id, "solo", 10, false).unwrap();
+        assert_eq!(ov.directories[0].path, "pkg/scheduler", "dotdirs drowned real modules: {:?}", ov.directories);
+        assert_eq!(ov.directories[0].file_count, 30);
+    }
+
+    #[test]
+    fn traverse_bounds_high_degree_hubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("hub.db")).unwrap();
+        let mut files = vec![mk_file("src/hub.rs", "rust", "h0")];
+        let mut nodes = vec![NodeRecord::simple("file:src/hub.rs", NodeKind::File, "hub.rs", "src/hub.rs", "rust", "h0", 0.9, "src")];
+        let mut edges = Vec::new();
+        for i in 0..350 {
+            let p = format!("src/c_{i}.rs");
+            files.push(mk_file(&p, "rust", "h"));
+            nodes.push(NodeRecord::simple(format!("file:{p}"), NodeKind::File, format!("c_{i}.rs"), &p, "rust", "h", 0.5, "src"));
+            edges.push(EdgeRecord::new(format!("file:{p}"), "file:src/hub.rs", EdgeKind::Imports, Confidence::ResolvedAst, ""));
+        }
+        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+        let rep = store.traverse("file:src/hub.rs", TraverseDirection::Incoming, None, 2, 10).unwrap().unwrap();
+        assert_eq!(rep.items.len(), 10);
     }
 }

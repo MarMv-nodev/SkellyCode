@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_LOCAL_MODEL: &str = "minishlab/potion-base-8M";
 pub const RRF_K: f64 = 60.0;
@@ -38,6 +39,20 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() { return 0.0; }
     let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
     for (&x, &y) in a.iter().zip(b) { dot += x * y; na += x * x; nb += y * y; }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom > 1e-12 { dot / denom } else { 0.0 }
+}
+
+/// Zero-allocation cosine similarity directly over little-endian `f32` SQLite BLOBs.
+pub fn cosine_similarity_le_bytes(a: &[f32], blob: &[u8]) -> f32 {
+    if blob.len() != a.len() * 4 || a.is_empty() { return 0.0; }
+    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+    for (&x, chunk) in a.iter().zip(blob.chunks_exact(4)) {
+        let y = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
     let denom = na.sqrt() * nb.sqrt();
     if denom > 1e-12 { dot / denom } else { 0.0 }
 }
@@ -92,6 +107,20 @@ impl LocalEmbedder {
             if !p.exists() { download_file_atomic(&format!("https://huggingface.co/{model_id}/resolve/main/{fname}"), &p)?; }
         }
         Self::load_from_dir(model_id, &dir)
+    }
+
+    /// Process-wide cached loader keyed by `(models_cache_dir, model_id)` so persistent MCP servers
+    /// never re-read the ~30 MB safetensors file from disk on every Tier 2 search.
+    pub fn load_or_download_cached(model_id: &str) -> Result<Arc<Self>> {
+        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Arc<LocalEmbedder>>>> = OnceLock::new();
+        let key = (models_cache_dir()?, model_id.to_string());
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let loaded = Arc::new(Self::load_or_download(model_id)?);
+        map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::clone(&loaded));
+        Ok(loaded)
     }
 
     pub fn load_from_dir(model_id: &str, dir: &Path) -> Result<Self> {

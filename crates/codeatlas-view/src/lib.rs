@@ -154,7 +154,13 @@ pub fn build_viewer_payload(store: &AtlasStore, identity: &ProjectIdentity, pers
         v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
         (k, v.into_iter().take(4).map(|(_, _, s)| s).collect())
     }).collect();
-    file_nodes.sort_by(|a, b| b.rank_score.total_cmp(&a.rank_score).then_with(|| a.path.cmp(&b.path)));
+    file_nodes.sort_by(|a, b| {
+        let a_test = a.is_test || is_test_entity(&a.path, "file", "");
+        let b_test = b.is_test || is_test_entity(&b.path, "file", "");
+        a_test.cmp(&b_test)
+            .then_with(|| b.rank_score.total_cmp(&a.rank_score))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     file_nodes.truncate(max_files.max(1));
 
     let (mut file_to_sub, mut sub_rank_cnt, mut sub_langs, mut sub_syms, mut included) = (
@@ -360,12 +366,25 @@ pub fn build_viewer_payload(store: &AtlasStore, identity: &ProjectIdentity, pers
         });
     }
 
+    // Bound file-level edges serialized into HTML payload so massive repos stay fast & compact (< ~1.5 MB).
+    let (mut bb_ch_edges, mut detail_edges): (Vec<ViewerEdge>, Vec<ViewerEdge>) =
+        edges_out.into_iter().partition(|e| e.layer != "detail");
+    if bb_ch_edges.len() > 2000 {
+        bb_ch_edges.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
+        bb_ch_edges.truncate(2000);
+    }
+    if detail_edges.len() > 1500 {
+        detail_edges.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
+        detail_edges.truncate(1500);
+    }
+    bb_ch_edges.extend(detail_edges);
+
     let root_name = identity.worktree_root.file_name().and_then(|n| n.to_str()).unwrap_or(&identity.project_id).to_string();
     Ok(ViewerPayload {
         project_id: identity.project_id.clone(), root_name, scale_tier: scale_tier.as_str().into(),
         persistence_mode: persistence_mode.into(), file_count, total_nodes: raw_nodes.len(), total_edges: raw_edges.len(),
         auto_promote_files: connected_subs <= 1 && sub_internal.values().sum::<usize>() > 0,
-        shared_hubs, nodes: nodes_out, edges: edges_out, overview_edges,
+        shared_hubs, nodes: nodes_out, edges: bb_ch_edges, overview_edges,
     })
 }
 
@@ -688,5 +707,19 @@ mod tests {
         assert!(!p.overview_edges.iter().any(|e| e.source == "sub:crates/graph" && e.target == "sub:crates/parse" && e.layer == "backbone"));
         let cli_parse = p.overview_edges.iter().find(|e| e.source == "sub:crates/cli" && e.target == "sub:crates/parse" && e.layer == "backbone").unwrap();
         assert!(!cli_parse.transitive, "cli -> parse must not be hidden by dev-dependency graph -> parse");
+    }
+
+    #[test]
+    fn viewer_payload_prioritizes_prod_files_over_tests_under_max_files_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = AtlasStore::open(&tmp.path().join("g.db")).unwrap();
+        let (f1, mut n1) = mk_file_pair("tests/huge_test.rs", "rust", "tests", 0.99);
+        n1.is_test = true;
+        let (f2, n2) = mk_file_pair("src/core.rs", "rust", "src", 0.2);
+        store.apply_incremental_update(&id, &[], &[f1, f2], &[n1, n2], &[]).unwrap();
+        let p = build_viewer_payload(&store, &id, "solo", 1).unwrap();
+        assert!(p.nodes.iter().any(|n| n.id == "file:src/core.rs"));
+        assert!(!p.nodes.iter().any(|n| n.id == "file:tests/huge_test.rs"));
     }
 }

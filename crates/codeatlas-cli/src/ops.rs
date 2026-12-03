@@ -229,15 +229,18 @@ pub fn overview_on(id: &ProjectIdentity, paths: &ProjectPaths, store: &AtlasStor
 }
 
 pub fn search_on(paths: &ProjectPaths, store: &mut AtlasStore, query: &str, scope: Option<&str>, kind: Option<&str>, limit: usize, token_budget: usize, json: bool) -> Result<String> {
-    let bm25 = store.search(query, scope, kind.and_then(NodeKind::parse), limit)?;
+    let kind_parsed = kind.and_then(NodeKind::parse);
+    let bm25 = store.search(query, scope, kind_parsed, limit)?;
     let cfg = load_effective_config(paths);
     let tier = ScaleTier::from_file_count(store.file_count()?);
-    let hits = if should_activate_embeddings(tier, &cfg.embeddings) {
-        let emb = LocalEmbedder::load_or_download(DEFAULT_LOCAL_MODEL)?;
+    let allow_file_vectors = kind_parsed.is_none() || kind_parsed == Some(NodeKind::File);
+    let hits = if allow_file_vectors && should_activate_embeddings(tier, &cfg.embeddings) {
+        let emb = LocalEmbedder::load_or_download_cached(DEFAULT_LOCAL_MODEL)?;
         store.sync_semantic_card_embeddings(&emb)?;
+        let wants_tests = query.to_ascii_lowercase().contains("test");
         match emb.embed_batch(&[query.to_string()]).first() {
             Some(q_vec) => {
-                let vec_ranked = store.vector_search(q_vec, &emb.model_id, limit * 2)?;
+                let vec_ranked = store.vector_search(q_vec, &emb.model_id, scope, wants_tests, limit * 2)?;
                 rrf_fuse_hits(bm25, &vec_ranked, |id| store.lookup_node_as_hit(id).ok().flatten(), limit)
             }
             None => bm25,
