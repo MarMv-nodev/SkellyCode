@@ -1,13 +1,14 @@
 //! On-demand compact, vertical Mermaid, and self-contained offline ELK.js + SVG viewers.
 
 use anyhow::{Context, Result};
-use codeatlas_core::{AtlasStore, ProjectIdentity, ScaleTier, base64_encode};
+use codeatlas_core::{AtlasStore, ProjectIdentity, ScaleTier};
 use flate2::read::GzDecoder;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::sync::OnceLock;
 
 pub const MAX_MERMAID_NODES: usize = 25;
 pub const MAX_MERMAID_EDGES: usize = 60;
@@ -15,7 +16,8 @@ pub const MAX_MERMAID_BYTES: usize = 10_000;
 
 static VIEWER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.js.gz"));
 static VIEWER_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.css.gz"));
-static ELK_WORKER_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elk-worker.min.js.gz"));
+static ELK_WORKER_B64: &str = include_str!(concat!(env!("OUT_DIR"), "/elk-worker.min.js.gz.b64"));
+static VIEWER_ASSETS: OnceLock<(String, String)> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewerNode {
@@ -394,17 +396,29 @@ pub fn render_mermaid(payload: &ViewerPayload, max_nodes: usize) -> String {
 
 fn escape_json_for_script_tag(json: &str) -> String {
     let mut out = String::with_capacity(json.len() + 32);
-    for ch in json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"), '>' => out.push_str("\\u003e"), '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"), '\u{2029}' => out.push_str("\\u2029"), o => out.push(o),
-        }
+    let mut last = 0;
+    for (i, ch) in json.char_indices() {
+        let rep = match ch {
+            '<' => "\\u003c", '>' => "\\u003e", '&' => "\\u0026",
+            '\u{2028}' => "\\u2028", '\u{2029}' => "\\u2029", _ => continue,
+        };
+        out.push_str(&json[last..i]);
+        out.push_str(rep);
+        last = i + ch.len_utf8();
     }
+    out.push_str(&json[last..]);
     out
 }
 
 pub fn render_html(payload: &ViewerPayload) -> Result<String> {
-    let (js, css, worker_b64) = (gunzip_to_string(VIEWER_JS_GZ)?, gunzip_to_string(VIEWER_CSS_GZ)?, base64_encode(ELK_WORKER_GZ));
+    let (js, css) = match VIEWER_ASSETS.get() {
+        Some(cached) => cached,
+        None => {
+            let built = (gunzip_to_string(VIEWER_JS_GZ)?, gunzip_to_string(VIEWER_CSS_GZ)?);
+            VIEWER_ASSETS.get_or_init(|| built)
+        }
+    };
+    let worker_b64 = ELK_WORKER_B64;
     let safe_json = escape_json_for_script_tag(&serde_json::to_string(payload)?);
     let title = payload.root_name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
 

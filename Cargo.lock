@@ -310,6 +310,7 @@ dependencies = [
  "codeatlas-parse",
  "codeatlas-view",
  "directories",
+ "libc",
  "rmcp",
  "schemars",
  "serde",

@@ -1,5 +1,6 @@
 use crate::languages::CodeLang;
 use codeatlas_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use tree_sitter::{Language, Node, Parser};
 
@@ -9,6 +10,11 @@ pub struct ParsedCode {
     pub edges: Vec<EdgeRecord>,
     pub raw_imports: Vec<String>,
     pub raw_calls: Vec<(String, String)>,
+}
+
+thread_local! {
+    /// Reuses C tree-sitter Parser allocations per thread & language (avoids ~64KB alloc/free per file).
+    static PARSERS: RefCell<Vec<(CodeLang, Parser)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn ts_language(lang: CodeLang) -> Option<Language> {
@@ -32,13 +38,22 @@ fn ts_language(lang: CodeLang) -> Option<Language> {
 
 pub fn parse_code_file(lang: CodeLang, rel_path: &str, source: &str, file_hash: &str, subsystem: &str) -> ParsedCode {
     let mut result = ParsedCode::default();
-    let Some(language) = ts_language(lang) else { return result; };
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() { return result; }
-    let Some(tree) = parser.parse(source, None) else { return result; };
+    let tree = PARSERS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some((_, p)) = list.iter_mut().find(|(l, _)| *l == lang) {
+            return p.parse(source, None);
+        }
+        let language = ts_language(lang)?;
+        let mut p = Parser::new();
+        p.set_language(&language).ok()?;
+        let t = p.parse(source, None);
+        list.push((lang, p));
+        t
+    });
+    let Some(tree) = tree else { return result; };
 
     let file_id = format!("file:{rel_path}");
-    let mut seen_ids = HashSet::new();
+    let mut seen_ids = HashSet::with_capacity(16);
     let mut ctx = WalkCtx { lang, rel_path, file_id: &file_id, bytes: source.as_bytes(), file_hash, subsystem, seen_ids: &mut seen_ids, result: &mut result };
     walk_node(tree.root_node(), None, &mut ctx);
     result
@@ -49,29 +64,44 @@ struct WalkCtx<'a> {
     file_hash: &'a str, subsystem: &'a str, seen_ids: &'a mut HashSet<String>, result: &'a mut ParsedCode,
 }
 
+#[inline]
 fn txt<'a>(n: Node<'_>, bytes: &'a [u8]) -> &'a str { n.utf8_text(bytes).unwrap_or("") }
+
+#[inline]
+fn short_blake3(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let h = blake3::hash(bytes);
+    let b = h.as_bytes();
+    let mut out = [0u8; 16];
+    for i in 0..8 {
+        out[i * 2] = HEX[(b[i] >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b[i] & 0xf) as usize];
+    }
+    String::from_utf8(out.to_vec()).unwrap_or_default()
+}
 
 fn first_line_sig(n: Node<'_>, bytes: &[u8]) -> String {
     txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim().chars().take(120).collect()
 }
 
 fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
-    let mut lines = Vec::new();
     let mut cur = n.prev_sibling();
+    if !cur.is_some_and(|s| s.kind().contains("comment")) { return String::new(); }
+    let mut lines = Vec::new();
     while let Some(s) = cur.filter(|s| s.kind().contains("comment")) {
         let c = txt(s, bytes).trim().trim_start_matches("///").trim_start_matches("//!").trim_start_matches("//")
             .trim_start_matches('#').trim_start_matches("/**").trim_end_matches("*/").trim();
-        if !c.is_empty() { lines.push(c.to_string()); }
+        if !c.is_empty() { lines.push(c); }
         cur = s.prev_sibling();
     }
     lines.reverse();
     lines.join(" ").chars().take(240).collect()
 }
 
-fn extract_declarator_name(n: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn extract_declarator_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
     if matches!(n.kind(), "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name") {
         let s = txt(n, bytes).trim();
-        if !s.is_empty() { return Some(s.into()); }
+        if !s.is_empty() { return Some(s); }
     }
     if let Some(found) = n.child_by_field_name("declarator").and_then(|d| extract_declarator_name(d, bytes)) {
         return Some(found);
@@ -80,9 +110,9 @@ fn extract_declarator_name(n: Node<'_>, bytes: &[u8]) -> Option<String> {
     n.children(&mut c).find_map(|ch| extract_declarator_name(ch, bytes))
 }
 
-fn child_name(n: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn child_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
     if let Some(s) = n.child_by_field_name("name").map(|c| txt(c, bytes).trim()).filter(|s| !s.is_empty()) {
-        return Some(s.into());
+        return Some(s);
     }
     if let Some(s) = n.child_by_field_name("declarator").and_then(|d| extract_declarator_name(d, bytes)) {
         return Some(s);
@@ -92,7 +122,6 @@ fn child_name(n: Node<'_>, bytes: &[u8]) -> Option<String> {
         .filter(|ch| matches!(ch.kind(), "identifier" | "type_identifier" | "property_identifier" | "field_identifier" | "constant" | "name" | "word"))
         .map(|ch| txt(ch, bytes).trim())
         .find(|s| !s.is_empty())
-        .map(String::from)
 }
 
 fn first_string_literal(node: Node<'_>, bytes: &[u8]) -> Option<String> {
@@ -122,25 +151,39 @@ fn emit_data_channel(ctx: &mut WalkCtx<'_>, caller_id: &str, prefix: &str, topic
     ctx.result.edges.push(EdgeRecord::new(caller_id, id, kind, Confidence::HeuristicName, clean));
 }
 
+#[inline]
+fn contains_env_ignore_case(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"env"))
+}
+
+#[inline]
+fn classify_channel_call(term: &str, callee: &str) -> Option<(&'static str, EdgeKind)> {
+    if term.len() > 20 || !term.is_ascii() { return None; }
+    let mut buf = [0u8; 20];
+    for (i, &b) in term.as_bytes().iter().enumerate() { buf[i] = b.to_ascii_lowercase(); }
+    let tl = std::str::from_utf8(&buf[..term.len()]).ok()?;
+    match tl {
+        "emit" | "publish" | "dispatch" | "broadcast" | "trigger" | "fire" | "send_event" | "post_event" => Some(("event", EdgeKind::Emits)),
+        "subscribe" | "on" | "once" | "listen" | "addeventlistener" | "register_handler" | "on_event" => Some(("event", EdgeKind::Subscribes)),
+        "setuniform" | "getuniformlocation" | "set_uniform" | "setvector" | "setfloat" | "setmatrix" | "set_shader_param" | "bind_uniform" => Some(("shader", EdgeKind::ReadsWrites)),
+        "getenv" | "var" | "env_var" if contains_env_ignore_case(callee) => Some(("env", EdgeKind::ReadsWrites)),
+        _ => None,
+    }
+}
+
 fn extract_calls_and_channels(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx<'_>) {
-    let (mut stack, mut seen) = (vec![node], HashSet::new());
+    let mut stack = Vec::with_capacity(32);
+    stack.push(node);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(8);
     while let Some(curr) = stack.pop() {
         if matches!(curr.kind(), "call_expression" | "call" | "command" | "invocation_expression" | "method_invocation" | "function_call_expression" | "member_call_expression") {
             let callee = curr.child_by_field_name("function").or_else(|| curr.child_by_field_name("name")).or_else(|| curr.child_by_field_name("method")).map(|n| txt(n, ctx.bytes)).unwrap_or("");
             let term = callee.rsplit([':', '.', ' ', '>']).next().unwrap_or("").trim();
-            if term.len() >= 2 && term.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) && seen.insert(term.to_string()) {
+            if term.len() >= 2 && term.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) && seen.insert(term) {
                 ctx.result.raw_calls.push((caller_id.into(), term.into()));
             }
-            let tl = term.to_ascii_lowercase();
-            let args = curr.child_by_field_name("arguments").unwrap_or(curr);
-            let chan = match tl.as_str() {
-                "emit" | "publish" | "dispatch" | "broadcast" | "trigger" | "fire" | "send_event" | "post_event" => Some(("event", EdgeKind::Emits)),
-                "subscribe" | "on" | "once" | "listen" | "addeventlistener" | "register_handler" | "on_event" => Some(("event", EdgeKind::Subscribes)),
-                "setuniform" | "getuniformlocation" | "set_uniform" | "setvector" | "setfloat" | "setmatrix" | "set_shader_param" | "bind_uniform" => Some(("shader", EdgeKind::ReadsWrites)),
-                "getenv" | "var" | "env_var" if callee.to_ascii_lowercase().contains("env") => Some(("env", EdgeKind::ReadsWrites)),
-                _ => None,
-            };
-            if let Some((pfx, ek)) = chan {
+            if let Some((pfx, ek)) = classify_channel_call(term, callee) {
+                let args = curr.child_by_field_name("arguments").unwrap_or(curr);
                 if let Some(topic) = first_string_literal(args, ctx.bytes) { emit_data_channel(ctx, caller_id, pfx, &topic, ek); }
             }
         }
@@ -149,6 +192,7 @@ fn extract_calls_and_channels(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx
     }
 }
 
+#[inline]
 fn classify_symbol(lang: CodeLang, kind: &str) -> Option<NodeKind> {
     Some(match (lang, kind) {
         (CodeLang::Rust, "struct_item" | "enum_item" | "trait_item" | "type_item")
@@ -174,7 +218,6 @@ fn classify_symbol(lang: CodeLang, kind: &str) -> Option<NodeKind> {
 
 fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) {
     let kind = node.kind();
-    let (start_line, end_line) = (node.start_position().row as u32 + 1, node.end_position().row as u32 + 1);
 
     let is_import = match ctx.lang {
         CodeLang::Rust => kind == "use_declaration" || (kind == "mod_item" && !txt(node, ctx.bytes).contains('{')),
@@ -189,16 +232,21 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
         CodeLang::Php => kind == "namespace_use_declaration",
     };
     if is_import {
-        let raw: String = txt(node, ctx.bytes).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(512).collect();
+        let mut raw = String::new();
+        for tok in txt(node, ctx.bytes).split_whitespace() {
+            if !raw.is_empty() { raw.push(' '); }
+            raw.push_str(tok);
+            if raw.len() >= 512 { raw.truncate(512); break; }
+        }
         if !raw.is_empty() { ctx.result.raw_imports.push(raw); }
     }
 
     if ctx.lang == CodeLang::Rust && kind == "impl_item" {
-        let ty = node.child_by_field_name("type").map(|n| txt(n, ctx.bytes).trim().to_string());
-        if let (Some(tr), Some(ty_s)) = (node.child_by_field_name("trait").map(|n| txt(n, ctx.bytes).trim()), ty.as_deref()) {
+        let ty = node.child_by_field_name("type").map(|n| txt(n, ctx.bytes).trim());
+        if let (Some(tr), Some(ty_s)) = (node.child_by_field_name("trait").map(|n| txt(n, ctx.bytes).trim()), ty) {
             ctx.result.edges.push(EdgeRecord::new(format!("sym:{}#{ty_s}", ctx.rel_path), format!("ext:trait:{tr}"), EdgeKind::Implements, Confidence::ResolvedAst, format!("impl {tr} for {ty_s}")));
         }
-        let next = ty.as_deref().or(parent_scope);
+        let next = ty.or(parent_scope);
         let mut c = node.walk();
         for ch in node.children(&mut c) { walk_node(ch, next, ctx); }
         return;
@@ -206,16 +254,17 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
 
     if let Some(nk) = classify_symbol(ctx.lang, kind) {
         if let Some(name) = child_name(node, ctx.bytes) {
+            let (start_line, end_line) = (node.start_position().row as u32 + 1, node.end_position().row as u32 + 1);
             let scoped = match parent_scope {
                 Some(s) if nk == NodeKind::Callable && !name.contains("::") => format!("{s}::{name}"),
-                _ => name.clone(),
+                _ => name.to_string(),
             };
             let mut sym_id = format!("sym:{}#{scoped}", ctx.rel_path);
             if !ctx.seen_ids.insert(sym_id.clone()) {
                 sym_id = format!("sym:{}#{scoped}@{start_line}", ctx.rel_path);
                 ctx.seen_ids.insert(sym_id.clone());
             }
-            let sym_hash = blake3::hash(txt(node, ctx.bytes).as_bytes()).to_hex()[..16].to_string();
+            let sym_hash = short_blake3(txt(node, ctx.bytes).as_bytes());
             ctx.result.nodes.push(NodeRecord {
                 id: sym_id.clone(), kind: nk, name: scoped, path: ctx.rel_path.into(), language: ctx.lang.as_str().into(),
                 start_line, end_line, signature: first_line_sig(node, ctx.bytes), doc: preceding_doc(node, ctx.bytes),
@@ -225,7 +274,7 @@ fn walk_node(node: Node<'_>, parent_scope: Option<&str>, ctx: &mut WalkCtx<'_>) 
             ctx.result.edges.push(EdgeRecord::new(ctx.file_id, &sym_id, EdgeKind::Contains, Confidence::ResolvedAst, ""));
             if nk == NodeKind::Callable { extract_calls_and_channels(node, &sym_id, ctx); return; }
             let mut c = node.walk();
-            for ch in node.children(&mut c) { walk_node(ch, Some(&name), ctx); }
+            for ch in node.children(&mut c) { walk_node(ch, Some(name), ctx); }
             return;
         }
     }

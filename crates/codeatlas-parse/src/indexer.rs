@@ -5,7 +5,8 @@ use crate::treesitter::parse_code_file;
 use anyhow::Result;
 use codeatlas_core::{
     AtlasStore, Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
-    ProjectIdentity, ProjectPaths, SymbolCandidate, load_merged_annotations, subsystem_of,
+    ProjectIdentity, ProjectPaths, SymbolCandidate, annotations_fingerprint, cache_root_commit,
+    load_merged_annotations, subsystem_of,
 };
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -13,11 +14,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const STREAMING_CHUNK_SIZE: usize = 500;
+const STREAMING_CHUNK_SIZE: usize = 4000;
 pub const PARSER_VERSION: &str = "3";
+
+static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+fn parse_pool() -> &'static rayon::ThreadPool {
+    PARSE_POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("rayon thread pool")
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -50,64 +61,155 @@ fn discover_files(root: &Path) -> Vec<DiscoveredFile> {
         .collect()
 }
 
+fn parse_one(df: &DiscoveredFile, existing: &HashMap<String, (String, u64, i64)>) -> Option<ParsedBundle> {
+    let bytes = fs::read(&df.abs_path).ok()?;
+    if bytes.iter().take(4096).any(|&b| b == 0) { return None; }
+    let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
+    if existing.get(&df.rel_path).is_some_and(|(h, _, _)| h == &hash) { return None; }
+    let source = String::from_utf8_lossy(&bytes);
+    let line_count = source.bytes().filter(|&b| b == b'\n').count() as u32 + u32::from(!source.is_empty() && !source.ends_with('\n'));
+    if bytes.len() > 8_192 && (bytes.len() / (line_count.max(1) as usize)) > 400 { return None; }
+
+    let (lang, subsystem, file_id) = (df.category.language_name().to_string(), subsystem_of(&df.rel_path, false), format!("file:{}", df.rel_path));
+    let fname = df.rel_path.rsplit('/').next().unwrap_or(&df.rel_path);
+    let mut fnode = NodeRecord::simple(&file_id, NodeKind::File, fname, &df.rel_path, &lang, &hash, 0.7, &subsystem);
+    fnode.end_line = line_count.max(1);
+    let (mut nodes, mut edges, mut raw_imports, mut raw_calls, mut cargo_deps) = (vec![fnode], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+    match df.category {
+        FileCategory::Code(cl) => {
+            let p = parse_code_file(cl, &df.rel_path, &source, &hash, &subsystem);
+            nodes.extend(p.nodes); edges.extend(p.edges); raw_imports = p.raw_imports; raw_calls = p.raw_calls;
+        }
+        FileCategory::Config(cfg) => {
+            let p = parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
+            nodes.extend(p.nodes); edges.extend(p.edges); cargo_deps = p.cargo_deps;
+        }
+    }
+    Some(ParsedBundle {
+        file: FileRecord { path: df.rel_path.clone(), language: lang, content_hash: hash, size_bytes: df.size_bytes, line_count, mtime_secs: df.mtime_secs },
+        subsystem, nodes, edges, raw_imports, raw_calls, cargo_deps,
+    })
+}
+
+fn resolve_bundle(
+    b: ParsedBundle, resolver: &RepoResolutionContext, symbol_candidates: &HashMap<String, Vec<SymbolCandidate>>,
+) -> (FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>) {
+    let file_id = format!("file:{}", b.file.path);
+    let mut edges = b.edges;
+    edges.reserve(b.cargo_deps.len() + b.raw_imports.len() + b.raw_calls.len());
+    let (mut imp_files, mut imp_subs) = (HashSet::new(), HashSet::new());
+
+    for dep in &b.cargo_deps {
+        let meta = format!("cargo {} {}", dep.section, dep.dep_name);
+        if let Some(target) = resolver.resolve_cargo_dep(&b.file.path, dep) {
+            let ek = if dep.section == "dev-dependencies" { EdgeKind::Configures } else { EdgeKind::Imports };
+            edges.push(EdgeRecord::new(&file_id, format!("file:{target}"), ek, Confidence::ResolvedAst, meta));
+        } else {
+            edges.push(EdgeRecord::new(&file_id, format!("ext:crate:{}", dep.dep_name), EdgeKind::Imports, Confidence::ResolvedAst, meta));
+        }
+    }
+    let mut resolved_targets: Vec<String> = Vec::new();
+    for imp in &b.raw_imports {
+        let res = resolver.resolve_import(&b.file.path, &b.file.language, imp);
+        if res.is_empty() {
+            edges.push(EdgeRecord::new(&file_id, format!("ext:import:{}", imp.chars().take(60).collect::<String>()), EdgeKind::Imports, Confidence::ResolvedAst, ""));
+        } else {
+            let meta: String = imp.chars().take(80).collect();
+            for (t, conf) in res {
+                edges.push(EdgeRecord::new(&file_id, format!("file:{t}"), EdgeKind::Imports, conf, &meta));
+                resolved_targets.push(t);
+            }
+        }
+    }
+    for t in &resolved_targets {
+        if let Some(sub) = resolver.file_subsystem.get(t) { imp_subs.insert(sub.as_str()); }
+        imp_files.insert(t.as_str());
+    }
+    for (caller, callee) in &b.raw_calls {
+        if let Some(target) = symbol_candidates.get(callee)
+            .and_then(|c| resolver.resolve_call(caller, &b.file.path, &b.file.language, &b.subsystem, &imp_files, &imp_subs, callee, c))
+        {
+            edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
+        }
+    }
+    (b.file, b.nodes, edges)
+}
+
 pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store: &mut AtlasStore) -> Result<IndexStats> {
     let started = Instant::now();
-    if store.get_meta("parser_version")?.as_deref() != Some(PARSER_VERSION) {
-        store.clear_indexed_graph()?;
-    }
+    let version_ok = store.get_meta("parser_version")?.as_deref() == Some(PARSER_VERSION);
+    if !version_ok { store.clear_indexed_graph()?; }
+
     let discovered = discover_files(&identity.worktree_root);
-    let existing = store.get_indexed_file_hashes()?;
+    let existing = if version_ok { store.get_indexed_file_meta()? } else { HashMap::new() };
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+
     let current: HashSet<&str> = discovered.iter().map(|d| d.rel_path.as_str()).collect();
     let removed_paths: Vec<String> = existing.keys().filter(|p| !current.contains(p.as_str())).cloned().collect();
 
-    let meta: Vec<(String, String, String)> = discovered.iter()
-        .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
-        .collect();
-    let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta);
-    let mut symbol_candidates: HashMap<String, Vec<SymbolCandidate>> = store.load_symbol_candidates()?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2)).build()?;
+    // Racy-git safe stat cache: skip reading & hashing unchanged files whose mtime is >= 2s in the past.
+    let candidates: Vec<&DiscoveredFile> = discovered.iter().filter(|df| {
+        match existing.get(&df.rel_path) {
+            Some((_, sz, mt)) if *sz == df.size_bytes && *mt == df.mtime_secs && df.mtime_secs <= now_secs - 2 => false,
+            _ => true,
+        }
+    }).collect();
 
-    let (mut total_updated, mut pending_removed) = (0usize, removed_paths.clone());
+    // Fast path: 0 candidate changes, 0 removals, parser version already current -> ZERO disk reads, ZERO writes!
+    if candidates.is_empty() && removed_paths.is_empty() && version_ok {
+        let ann_sig = annotations_fingerprint(paths);
+        if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+            store.sync_annotations(&load_merged_annotations(paths))?;
+            store.set_meta("ann_sig", &ann_sig)?;
+        }
+        let total_files = existing.len();
+        return Ok(IndexStats { total_files, updated_files: 0, removed_files: 0, skipped_unchanged: total_files, elapsed_ms: started.elapsed().as_millis() });
+    }
 
-    for chunk in discovered.chunks(STREAMING_CHUNK_SIZE) {
-        let changed: Vec<ParsedBundle> = pool.install(|| {
-            chunk.par_iter().filter_map(|df| {
-                let bytes = fs::read(&df.abs_path).ok()?;
-                if bytes.iter().take(4096).any(|&b| b == 0) { return None; }
-                let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
-                if existing.get(&df.rel_path).map(String::as_str) == Some(hash.as_str()) { return None; }
-                let source = String::from_utf8_lossy(&bytes);
-                let line_count = source.lines().count() as u32;
-                if bytes.len() > 8_192 && (bytes.len() / (line_count.max(1) as usize)) > 400 { return None; }
+    // Parse only candidate files (in parallel when >= 8 files, inline otherwise to avoid pool wake overhead).
+    let changed_all: Vec<ParsedBundle> = if candidates.len() >= 8 {
+        parse_pool().install(|| candidates.par_iter().filter_map(|df| parse_one(df, &existing)).collect())
+    } else {
+        candidates.iter().filter_map(|df| parse_one(df, &existing)).collect()
+    };
 
-                let (lang, subsystem, file_id) = (df.category.language_name().to_string(), subsystem_of(&df.rel_path, false), format!("file:{}", df.rel_path));
-                let fname = Path::new(&df.rel_path).file_name().and_then(|n| n.to_str()).unwrap_or(&df.rel_path);
-                let mut fnode = NodeRecord::simple(&file_id, NodeKind::File, fname, &df.rel_path, &lang, &hash, 0.7, &subsystem);
-                fnode.end_line = line_count.max(1);
-                let (mut nodes, mut edges, mut raw_imports, mut raw_calls, mut cargo_deps) = (vec![fnode], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    if changed_all.is_empty() && removed_paths.is_empty() && version_ok {
+        let ann_sig = annotations_fingerprint(paths);
+        if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+            store.sync_annotations(&load_merged_annotations(paths))?;
+            store.set_meta("ann_sig", &ann_sig)?;
+        }
+        let total_files = existing.len();
+        return Ok(IndexStats { total_files, updated_files: 0, removed_files: 0, skipped_unchanged: total_files, elapsed_ms: started.elapsed().as_millis() });
+    }
 
-                match df.category {
-                    FileCategory::Code(cl) => {
-                        let p = parse_code_file(cl, &df.rel_path, &source, &hash, &subsystem);
-                        nodes.extend(p.nodes); edges.extend(p.edges); raw_imports = p.raw_imports; raw_calls = p.raw_calls;
-                    }
-                    FileCategory::Config(cfg) => {
-                        let p = parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
-                        nodes.extend(p.nodes); edges.extend(p.edges); cargo_deps = p.cargo_deps;
-                    }
-                }
-                Some(ParsedBundle {
-                    file: FileRecord { path: df.rel_path.clone(), language: lang, content_hash: hash, size_bytes: df.size_bytes, line_count, mtime_secs: df.mtime_secs },
-                    subsystem, nodes, edges, raw_imports, raw_calls, cargo_deps,
-                })
-            }).collect()
-        });
-        if changed.is_empty() && pending_removed.is_empty() { continue; }
-        total_updated += changed.len();
+    let total_updated = changed_all.len();
+    let is_cold = existing.is_empty();
+    let mut finalized = false;
 
-        let dirty: HashSet<&str> = changed.iter().map(|b| b.file.path.as_str()).collect();
-        for cands in symbol_candidates.values_mut() { cands.retain(|c| !dirty.contains(c.file_path.as_str())); }
-        for b in &changed {
+    if !changed_all.is_empty() {
+        let meta: Vec<(String, String, String)> = discovered.iter()
+            .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
+            .collect();
+        let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta);
+        let mut symbol_candidates: HashMap<String, Vec<SymbolCandidate>> = if is_cold {
+            HashMap::with_capacity(changed_all.len() * 4)
+        } else if changed_all.len() <= 32 {
+            // Fast indexed lookup ONLY for callee short names referenced by the small incremental edit.
+            let callees: Vec<&str> = changed_all.iter()
+                .flat_map(|b| b.raw_calls.iter().map(|(_, c)| c.as_str()))
+                .collect::<HashSet<_>>().into_iter().collect();
+            store.load_symbol_candidates_for(&callees)?
+        } else {
+            store.load_symbol_candidates()?
+        };
+
+        if !is_cold {
+            let dirty: HashSet<&str> = changed_all.iter().map(|b| b.file.path.as_str()).chain(removed_paths.iter().map(String::as_str)).collect();
+            for cands in symbol_candidates.values_mut() { cands.retain(|c| !dirty.contains(c.file_path.as_str())); }
+        }
+        for b in &changed_all {
             for n in &b.nodes {
                 if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
                     let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
@@ -118,47 +220,53 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
             }
         }
 
-        let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(changed.len()), Vec::new(), Vec::new());
-        for b in changed {
-            let file_id = format!("file:{}", b.file.path);
-            let (mut imp_files, mut imp_subs) = (HashSet::new(), HashSet::new());
-            for dep in &b.cargo_deps {
-                let meta = format!("cargo {} {}", dep.section, dep.dep_name);
-                if let Some(target) = resolver.resolve_cargo_dep(&b.file.path, dep) {
-                    let ek = if dep.section == "dev-dependencies" { EdgeKind::Configures } else { EdgeKind::Imports };
-                    all_edges.push(EdgeRecord::new(&file_id, format!("file:{target}"), ek, Confidence::ResolvedAst, meta));
+        if is_cold && changed_all.len() <= STREAMING_CHUNK_SIZE && removed_paths.is_empty() {
+            let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if changed_all.len() >= 16 {
+                parse_pool().install(|| changed_all.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect())
+            } else {
+                changed_all.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect()
+            };
+            let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
+            for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
+            store.apply_cold_bulk_load(identity, PARSER_VERSION, &all_files, &all_nodes, &all_edges)?;
+            finalized = true;
+        } else {
+            let mut iter = changed_all.into_iter();
+            let mut removed_pending = removed_paths.clone();
+            loop {
+                let chunk: Vec<ParsedBundle> = iter.by_ref().take(STREAMING_CHUNK_SIZE).collect();
+                if chunk.is_empty() { break; }
+
+                let existing_dirty: Vec<String> = removed_pending.drain(..)
+                    .chain(chunk.iter().filter(|b| existing.contains_key(&b.file.path)).map(|b| b.file.path.clone()))
+                    .collect();
+                let dirty_refs: Vec<&str> = existing_dirty.iter().map(String::as_str).collect();
+
+                let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if chunk.len() >= 16 {
+                    parse_pool().install(|| chunk.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect())
                 } else {
-                    all_edges.push(EdgeRecord::new(&file_id, format!("ext:crate:{}", dep.dep_name), EdgeKind::Imports, Confidence::ResolvedAst, meta));
-                }
+                    chunk.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect()
+                };
+
+                let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
+                for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
+                store.apply_indexed_batch(&dirty_refs, &all_files, &all_nodes, &all_edges)?;
             }
-            for imp in &b.raw_imports {
-                let res = resolver.resolve_import(&b.file.path, &b.file.language, imp);
-                if res.is_empty() {
-                    all_edges.push(EdgeRecord::new(&file_id, format!("ext:import:{}", imp.chars().take(60).collect::<String>()), EdgeKind::Imports, Confidence::ResolvedAst, ""));
-                } else {
-                    for (t, conf) in res {
-                        if let Some(sub) = resolver.file_subsystem.get(&t) { imp_subs.insert(sub.clone()); }
-                        imp_files.insert(t.clone());
-                        all_edges.push(EdgeRecord::new(&file_id, format!("file:{t}"), EdgeKind::Imports, conf, imp.chars().take(80).collect::<String>()));
-                    }
-                }
-            }
-            for (caller, callee) in &b.raw_calls {
-                if let Some(target) = symbol_candidates.get(callee)
-                    .and_then(|c| resolver.resolve_call(caller, &b.file.path, &b.file.language, &b.subsystem, &imp_files, &imp_subs, callee, c))
-                {
-                    all_edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
-                }
-            }
-            all_files.push(b.file); all_nodes.extend(b.nodes); all_edges.extend(b.edges);
         }
-        store.apply_incremental_update(identity, &pending_removed, &all_files, &all_nodes, &all_edges)?;
-        pending_removed.clear();
+    } else if !removed_paths.is_empty() {
+        let dirty_refs: Vec<&str> = removed_paths.iter().map(String::as_str).collect();
+        store.apply_indexed_batch(&dirty_refs, &[], &[], &[])?;
     }
 
-    if !pending_removed.is_empty() { store.apply_incremental_update(identity, &pending_removed, &[], &[], &[])?; }
-    store.set_meta("parser_version", PARSER_VERSION)?;
-    store.sync_annotations(&load_merged_annotations(paths))?;
+    if !finalized { store.finalize_index(identity, PARSER_VERSION)?; }
+    cache_root_commit(identity);
+
+    let ann_sig = annotations_fingerprint(paths);
+    let anns = load_merged_annotations(paths);
+    if !anns.is_empty() || store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+        store.sync_annotations(&anns)?;
+        store.set_meta("ann_sig", &ann_sig)?;
+    }
 
     let total_files = store.file_count()?;
     Ok(IndexStats {

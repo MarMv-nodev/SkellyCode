@@ -12,16 +12,16 @@ pub use embeddings::{
     encode_f32_blob, models_cache_dir, rrf_fuse_hits, should_activate_embeddings,
 };
 pub use identity::{
-    ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, detect_unsafe_sqlite_fs,
-    is_code_workspace, resolve_project_identity, resolve_project_paths,
+    ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, cache_root_commit,
+    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_identity, resolve_project_paths,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
     SearchHit, SemanticAnnotation, TraverseDirection, TraverseReport, base64_encode, subsystem_of,
 };
 pub use notes::{
-    PersistenceMode, ProjectConfig, detect_active_mode, load_effective_config,
-    load_merged_annotations, switch_persistence_mode, write_annotation,
+    PersistenceMode, ProjectConfig, annotations_fingerprint, detect_active_mode,
+    load_effective_config, load_merged_annotations, switch_persistence_mode, write_annotation,
 };
 pub use redact::redact_sensitive;
 pub use store::{

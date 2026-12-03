@@ -6,23 +6,33 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct CargoDepRaw { pub dep_name: String, pub path: Option<String>, pub workspace: bool, pub section: String }
 
+/// Strictly sorted for O(log N) binary_search in hot `resolve_call`.
 const GENERIC_CALLS: &[&str] = &[
-    "new", "default", "from", "into", "try_from", "try_into", "clone", "fmt", "eq", "ne", "cmp",
-    "partial_cmp", "hash", "drop", "deref", "open", "close", "read", "write", "flush", "run",
-    "exec", "execute", "init", "start", "stop", "parse", "render", "build", "create", "update",
-    "delete", "remove", "get", "set", "push", "pop", "len", "is_empty", "iter", "into_iter",
-    "next", "map", "filter", "collect", "find", "sort", "clear", "reset", "load", "save", "check",
-    "test", "main", "log", "info", "warn", "error", "debug", "trace", "ok", "err", "unwrap",
-    "expect", "to_string", "as_str", "as_ref", "on", "off", "emit", "add", "contains", "insert",
-    "keys", "values", "entries", "split", "join", "trim", "replace", "format", "print", "println",
-    "status", "apply", "handle", "process", "fetch", "send", "recv", "call", "bind",
+    "add", "apply", "as_ref", "as_str", "bind", "build", "call", "check", "clear", "clone",
+    "close", "cmp", "collect", "contains", "create", "debug", "default", "delete", "deref", "drop",
+    "emit", "entries", "eq", "err", "error", "exec", "execute", "expect", "fetch", "filter",
+    "find", "flush", "fmt", "format", "from", "get", "handle", "hash", "info", "init",
+    "insert", "into", "into_iter", "is_empty", "iter", "join", "keys", "len", "load", "log",
+    "main", "map", "ne", "new", "next", "off", "ok", "on", "open", "parse",
+    "partial_cmp", "pop", "print", "println", "process", "push", "read", "recv", "remove", "render",
+    "replace", "reset", "run", "save", "send", "set", "sort", "split", "start", "status",
+    "stop", "test", "to_string", "trace", "trim", "try_from", "try_into", "unwrap", "update", "values",
+    "warn", "write",
 ];
 
+#[inline]
+fn is_generic_call(name: &str) -> bool { GENERIC_CALLS.binary_search(&name).is_ok() }
+
+#[inline]
 fn lang_family(lang: &str) -> &str {
     match lang { "javascript" | "typescript" | "tsx" => "js", "c" | "cpp" => "c_cpp", other => other }
 }
 
 pub fn normalize_rel_path(path: &str) -> Option<String> {
+    if !path.contains("..") && !path.starts_with('/') && !path.contains("./") && !path.contains("//") && !path.contains('\\') {
+        let trimmed = path.trim_start_matches("./");
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
     let mut parts = Vec::new();
     for comp in Path::new(path).components() {
         match comp {
@@ -36,9 +46,16 @@ pub fn normalize_rel_path(path: &str) -> Option<String> {
 }
 
 fn join_rel(base: &str, rel: &str) -> Option<String> {
-    normalize_rel_path(&if base.is_empty() || base == "." { rel.into() } else { format!("{base}/{rel}") })
+    if base.is_empty() || base == "." {
+        normalize_rel_path(rel)
+    } else if !rel.contains("..") && !rel.starts_with('/') && !rel.starts_with("./") && !rel.contains('\\') {
+        Some(format!("{base}/{rel}"))
+    } else {
+        normalize_rel_path(&format!("{base}/{rel}"))
+    }
 }
 
+#[inline]
 fn parent_dir(p: &str) -> &str { p.rfind('/').map(|i| &p[..i]).unwrap_or("") }
 
 /// O(F) repository-wide workspace, module, and scoped call resolver.
@@ -62,29 +79,40 @@ impl RepoResolutionContext {
         let mut file_set = HashSet::with_capacity(files.len());
         let mut file_subsystem = HashMap::with_capacity(files.len());
         let mut file_lang = HashMap::with_capacity(files.len());
-        let (mut suffix_index, mut stem_index): (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) = (HashMap::new(), HashMap::new());
+        let need_fuzzy = files.iter().any(|(_, l, _)| !matches!(l.as_str(), "rust" | "javascript" | "typescript" | "tsx" | "python" | "go" | "cargo_toml" | "package_json" | "json" | "yaml" | "toml" | "markdown" | "dockerfile"));
+        let (mut suffix_index, mut stem_index): (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>) = if need_fuzzy {
+            (HashMap::with_capacity(files.len()), HashMap::with_capacity(files.len()))
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         let mut go_dir_files = HashMap::new();
 
         for (rel, lang, sub) in files {
             file_set.insert(rel.clone());
             file_subsystem.insert(rel.clone(), sub.clone());
             file_lang.insert(rel.clone(), lang.clone());
-            let segs: Vec<&str> = rel.split('/').collect();
-            if let Some(&last) = segs.last() {
-                suffix_index.entry(last.into()).or_default().push(rel.clone());
-                if segs.len() >= 2 { suffix_index.entry(format!("{}/{}", segs[segs.len() - 2], last)).or_default().push(rel.clone()); }
+            let (parent, fname) = match rel.rfind('/') {
+                Some(i) => (&rel[..i], &rel[i + 1..]),
+                None => ("", rel.as_str()),
+            };
+            if need_fuzzy {
+                suffix_index.entry(fname.into()).or_default().push(rel.clone());
+                if !parent.is_empty() {
+                    let p_last = parent.rsplit('/').next().unwrap_or(parent);
+                    suffix_index.entry(format!("{p_last}/{fname}")).or_default().push(rel.clone());
+                }
+                if let Some(stem) = fname.rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty()) {
+                    stem_index.entry(stem.into()).or_default().push(rel.clone());
+                }
             }
-            if let Some(stem) = Path::new(rel).file_stem().and_then(|s| s.to_str()) {
-                stem_index.entry(stem.into()).or_default().push(rel.clone());
-            }
-            if lang == "go" && !rel.ends_with("_test.go") { go_dir_files.entry(parent_dir(rel).into()).or_insert_with(|| rel.clone()); }
+            if lang == "go" && !rel.ends_with("_test.go") { go_dir_files.entry(parent.into()).or_insert_with(|| rel.clone()); }
         }
 
         let (mut rust_crates, mut rust_crate_entries, mut rust_ws_deps) = (HashMap::new(), HashMap::new(), HashMap::new());
         let (mut js_aliases, mut js_packages) = (Vec::new(), HashMap::new());
 
         for (rel, _, _) in files {
-            let fname = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let fname = rel.rsplit('/').next().unwrap_or(rel.as_str());
             let dir = parent_dir(rel);
             match fname {
                 "Cargo.toml" => if let Some(tbl) = fs::read_to_string(root.join(rel)).ok().and_then(|c| toml::from_str::<toml::Table>(&c).ok()) {
@@ -149,7 +177,7 @@ impl RepoResolutionContext {
     }
 
     pub fn resolve_import(&self, src: &str, lang: &str, raw: &str) -> Vec<(String, Confidence)> {
-        let found = match lang {
+        let mut found = match lang {
             "rust" => self.resolve_rust(src, raw),
             "javascript" | "typescript" | "tsx" => self.resolve_js(src, raw),
             "python" => self.resolve_python(src, raw),
@@ -157,7 +185,11 @@ impl RepoResolutionContext {
             "c" | "cpp" => self.resolve_c(src, raw),
             _ => self.resolve_generic(src, lang, raw),
         };
-        let mut seen = HashSet::new();
+        if found.len() <= 1 {
+            found.retain(|(t, _)| t != src);
+            return found;
+        }
+        let mut seen = HashSet::with_capacity(found.len());
         found.into_iter().filter(|(t, _)| t != src && seen.insert(t.clone())).collect()
     }
 
@@ -167,12 +199,12 @@ impl RepoResolutionContext {
         exts.iter().find_map(|e| join_rel(base, &format!("{joined}{e}")).filter(|p| self.file_set.contains(p)))
     }
 
-    fn enclosing_rust_crate(&self, rel: &str) -> String {
-        let mut cur = PathBuf::from(parent_dir(rel));
+    fn enclosing_rust_crate<'a>(&self, rel: &'a str) -> &'a str {
+        let mut cur = parent_dir(rel);
         loop {
-            let s = cur.to_string_lossy().replace('\\', "/");
-            if self.rust_crate_entries.contains_key(&s) { return s; }
-            if !cur.pop() { return String::new(); }
+            if self.rust_crate_entries.contains_key(cur) { return cur; }
+            if cur.is_empty() { return ""; }
+            cur = parent_dir(cur);
         }
     }
 
@@ -278,12 +310,19 @@ impl RepoResolutionContext {
     }
 
     fn pick_best(&self, cands: &[String], pref_sub: &str, family: Option<&str>) -> Option<String> {
-        let filtered: Vec<&String> = cands.iter().filter(|p| {
-            family.is_none_or(|f| self.file_lang.get(*p).is_some_and(|l| lang_family(l) == f))
-        }).collect();
-        if filtered.len() == 1 { return Some(filtered[0].clone()); }
-        let same: Vec<&&String> = filtered.iter().filter(|p| self.file_subsystem.get(**p).map(String::as_str) == Some(pref_sub)).collect();
-        (same.len() == 1).then(|| (*same[0]).clone())
+        let (mut first_match, mut match_cnt) = (None, 0usize);
+        let (mut first_same, mut same_cnt) = (None, 0usize);
+        for p in cands {
+            if family.is_some_and(|f| !self.file_lang.get(p).is_some_and(|l| lang_family(l) == f)) { continue; }
+            if match_cnt == 0 { first_match = Some(p); }
+            match_cnt += 1;
+            if self.file_subsystem.get(p).map(String::as_str) == Some(pref_sub) {
+                if same_cnt == 0 { first_same = Some(p); }
+                same_cnt += 1;
+            }
+        }
+        if match_cnt == 1 { return first_match.cloned(); }
+        (same_cnt == 1).then(|| first_same.unwrap().clone())
     }
 
     fn resolve_c(&self, src: &str, raw: &str) -> Vec<(String, Confidence)> {
@@ -296,8 +335,14 @@ impl RepoResolutionContext {
         if let Some(h) = join_rel(parent_dir(src), &inc).filter(|p| self.file_set.contains(p)) {
             return vec![(h, Confidence::ResolvedAst)];
         }
-        let segs: Vec<&str> = inc.split('/').collect();
-        let key = if segs.len() >= 2 { format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]) } else { inc.clone() };
+        let key = match inc.rfind('/') {
+            Some(i) => {
+                let before = &inc[..i];
+                let p_last = before.rsplit('/').next().unwrap_or(before);
+                format!("{p_last}/{}", &inc[i + 1..])
+            }
+            None => inc.clone(),
+        };
         if let Some(h) = self.suffix_index.get(&key).and_then(|c| self.pick_best(c, sub, None)) {
             return vec![(h, Confidence::ResolvedAst)];
         }
@@ -332,27 +377,47 @@ impl RepoResolutionContext {
         out
     }
 
+    /// Zero-allocation single-pass import-scoped call resolver.
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_call(
+    pub fn resolve_call<'a>(
         &self, caller_id: &str, caller_rel: &str, caller_lang: &str, caller_sub: &str,
-        imported_files: &HashSet<String>, imported_subs: &HashSet<String>,
-        callee: &str, candidates: &[SymbolCandidate],
-    ) -> Option<String> {
+        imported_files: &HashSet<&str>, imported_subs: &HashSet<&str>,
+        callee: &str, candidates: &'a [SymbolCandidate],
+    ) -> Option<&'a str> {
         let fam = lang_family(caller_lang);
-        let compat: Vec<&SymbolCandidate> = candidates.iter().filter(|c| c.id != caller_id && lang_family(&c.language) == fam).collect();
-        if compat.is_empty() { return None; }
-        if let Some(h) = compat.iter().find(|c| c.file_path == caller_rel) { return Some(h.id.clone()); }
-        let generic = GENERIC_CALLS.contains(&callee);
-        let in_imp: Vec<_> = compat.iter().filter(|c| imported_files.contains(&c.file_path)).collect();
-        if in_imp.len() == 1 || (!generic && !in_imp.is_empty()) { return Some(in_imp[0].id.clone()); }
+        let generic = is_generic_call(callee);
+
+        let (mut compat_cnt, mut first_compat) = (0usize, None);
+        let (mut imp_cnt, mut first_imp) = (0usize, None);
+        let (mut imp_sub_cnt, mut first_imp_sub) = (0usize, None);
+        let (mut same_sub_cnt, mut first_same_sub) = (0usize, None);
+
+        for c in candidates {
+            if c.id == caller_id || lang_family(&c.language) != fam { continue; }
+            if c.file_path == caller_rel { return Some(c.id.as_str()); }
+            if compat_cnt == 0 { first_compat = Some(c.id.as_str()); }
+            compat_cnt += 1;
+            if imported_files.contains(c.file_path.as_str()) {
+                if imp_cnt == 0 { first_imp = Some(c.id.as_str()); }
+                imp_cnt += 1;
+            }
+            if !generic {
+                if imported_subs.contains(c.subsystem.as_str()) {
+                    if imp_sub_cnt == 0 { first_imp_sub = Some(c.id.as_str()); }
+                    imp_sub_cnt += 1;
+                }
+                if c.subsystem == caller_sub {
+                    if same_sub_cnt == 0 { first_same_sub = Some(c.id.as_str()); }
+                    same_sub_cnt += 1;
+                }
+            }
+        }
+        if compat_cnt == 0 { return None; }
+        if imp_cnt == 1 || (!generic && imp_cnt > 0) { return first_imp; }
         if generic { return None; }
-        let unique = |pred: &dyn Fn(&SymbolCandidate) -> bool| -> Option<String> {
-            let m: Vec<_> = compat.iter().filter(|c| pred(c)).collect();
-            (m.len() == 1).then(|| m[0].id.clone())
-        };
-        unique(&|c| imported_subs.contains(&c.subsystem))
-            .or_else(|| unique(&|c| c.subsystem == caller_sub))
-            .or_else(|| (fam == "c_cpp" && compat.len() == 1).then(|| compat[0].id.clone()))
+        if imp_sub_cnt == 1 { return first_imp_sub; }
+        if same_sub_cnt == 1 { return first_same_sub; }
+        (fam == "c_cpp" && compat_cnt == 1).then(|| first_compat.unwrap())
     }
 }
 
@@ -393,17 +458,29 @@ fn expand_rust_use_tree(expr: &str) -> Vec<String> {
 }
 
 fn extract_quoted(s: &str) -> Vec<String> {
-    let (mut out, chars, mut i) = (Vec::new(), s.chars().collect::<Vec<_>>(), 0);
-    while i < chars.len() {
-        let q = chars[i];
-        if q == '"' || q == '\'' {
+    let (mut out, b, mut i) = (Vec::new(), s.as_bytes(), 0);
+    while i < b.len() {
+        let q = b[i];
+        if q == b'"' || q == b'\'' {
             let mut buf = String::new();
             i += 1;
-            while i < chars.len() && chars[i] != q {
-                if chars[i] == '\\' && i + 1 < chars.len() { i += 1; }
-                buf.push(chars[i]); i += 1;
+            let start = i;
+            let mut has_escape = false;
+            while i < b.len() && b[i] != q {
+                if b[i] == b'\\' && i + 1 < b.len() { has_escape = true; i += 2; continue; }
+                i += 1;
             }
-            if !buf.is_empty() { out.push(buf); }
+            if !has_escape {
+                if i > start { out.push(s[start..i].to_string()); }
+            } else {
+                let mut j = start;
+                while j < i {
+                    if b[j] == b'\\' && j + 1 < i { j += 1; }
+                    buf.push(b[j] as char);
+                    j += 1;
+                }
+                if !buf.is_empty() { out.push(buf); }
+            }
         }
         i += 1;
     }

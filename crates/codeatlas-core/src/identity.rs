@@ -36,9 +36,7 @@ pub fn normalize_remote_url(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() { return None; }
     let stripped = ["https://", "http://", "ssh://", "git://"]
-        .iter()
-        .find_map(|p| t.strip_prefix(p))
-        .map(String::from)
+        .iter().find_map(|p| t.strip_prefix(p)).map(String::from)
         .unwrap_or_else(|| match t.find(':') {
             Some(i) if !t[..i].contains('/') => format!("{}/{}", &t[..i], &t[i + 1..]),
             _ => t.to_string(),
@@ -48,11 +46,7 @@ pub fn normalize_remote_url(raw: &str) -> Option<String> {
         _ => stripped.as_str(),
     };
     let (host, path) = no_user.split_once('/').unwrap_or((no_user, ""));
-    let host = [":22", ":443", ":80"]
-        .iter()
-        .find_map(|p| host.strip_suffix(p))
-        .unwrap_or(host)
-        .to_ascii_lowercase();
+    let host = [":22", ":443", ":80"].iter().find_map(|p| host.strip_suffix(p)).unwrap_or(host).to_ascii_lowercase();
     let path = path.trim_end_matches('/').strip_suffix(".git").unwrap_or(path.trim_end_matches('/')).to_ascii_lowercase();
     match (host.is_empty(), path.is_empty()) {
         (true, true) => None,
@@ -81,42 +75,153 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Resolves portable cross-machine project identity: explicit override -> normalized remote ->
-/// non-shallow root commit -> persistent git-common-dir ULID / local dir hash.
+/// Pure-Rust upward `.git` discovery (0 subprocesses). Returns `(worktree_root, git_dir, git_common_dir)`.
+fn discover_git_dirs(start: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let mut cur = start;
+    loop {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            let root = cur.to_path_buf();
+            return Some((root, dot_git.clone(), dot_git));
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) = fs::read_to_string(&dot_git)
+                && let Some(gd) = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:")).map(str::trim)
+            {
+                let p = Path::new(gd);
+                let git_dir = if p.is_absolute() { p.to_path_buf() } else { cur.join(p) };
+                let git_dir = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+                let common = fs::read_to_string(git_dir.join("commondir")).ok()
+                    .map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+                    .map(|c| {
+                        let cp = Path::new(&c);
+                        let joined = if cp.is_absolute() { cp.to_path_buf() } else { git_dir.join(cp) };
+                        fs::canonicalize(&joined).unwrap_or(joined)
+                    })
+                    .unwrap_or_else(|| git_dir.clone());
+                return Some((cur.to_path_buf(), git_dir, common));
+            }
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// Pure-Rust `.git/config` parser for origin/upstream URL and `codeatlas.projectId`.
+fn parse_git_config(config_path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(config_path) else { return (None, None, None); };
+    let (mut sec, mut origin, mut upstream, mut proj_id) = ("", None, None, None);
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') { continue; }
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let s = inner.trim();
+            sec = if s.eq_ignore_ascii_case("remote \"origin\"") { "origin" }
+                else if s.eq_ignore_ascii_case("remote \"upstream\"") { "upstream" }
+                else if s.eq_ignore_ascii_case("codeatlas") { "codeatlas" }
+                else { "" };
+            continue;
+        }
+        if sec.is_empty() { continue; }
+        let Some((k, v)) = t.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim().trim_matches('"').trim();
+        if v.is_empty() { continue; }
+        match sec {
+            "origin" if k.eq_ignore_ascii_case("url") && origin.is_none() => origin = Some(v.to_string()),
+            "upstream" if k.eq_ignore_ascii_case("url") && upstream.is_none() => upstream = Some(v.to_string()),
+            "codeatlas" if k.eq_ignore_ascii_case("projectid") && proj_id.is_none() => proj_id = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    (origin, upstream, proj_id)
+}
+
+fn read_head_oid(git_dir: &Path, common_dir: &Path) -> Option<String> {
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let h = head.trim();
+    if let Some(ref_name) = h.strip_prefix("ref:").map(str::trim) {
+        if let Ok(oid) = fs::read_to_string(git_dir.join(ref_name)).or_else(|_| fs::read_to_string(common_dir.join(ref_name))) {
+            let t = oid.trim();
+            if !t.is_empty() { return Some(t.to_string()); }
+        }
+        if let Ok(packed) = fs::read_to_string(common_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                if let Some((oid, r)) = line.trim().split_once(' ') {
+                    if r.trim() == ref_name { return Some(oid.to_string()); }
+                }
+            }
+        }
+        None
+    } else {
+        (!h.is_empty()).then(|| h.to_string())
+    }
+}
+
+fn root_commit_cache_path(wt_hash: &str) -> Option<PathBuf> {
+    base_cache_dir().ok().map(|c| c.join("root-commits").join(wt_hash))
+}
+
+/// Persists `(head_oid, root_commit)` in the local cache dir so subsequent runs need 0 `git` spawns.
+pub fn cache_root_commit(identity: &ProjectIdentity) {
+    if identity.remote_url.is_some() || identity.is_shallow { return; }
+    let (Some(rc), Some(common)) = (&identity.root_commit, &identity.git_common_dir) else { return; };
+    let git_dir = identity.worktree_root.join(".git");
+    let gd = if git_dir.is_dir() { git_dir } else { common.clone() };
+    let Some(head_oid) = read_head_oid(&gd, common) else { return; };
+    let Some(p) = root_commit_cache_path(&identity.worktree_hash) else { return; };
+    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+    let _ = fs::write(p, format!("{head_oid} {rc}\n"));
+}
+
+/// Resolves portable cross-machine project identity with 0 `git` subprocesses on steady-state repos.
 pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
     let canon = fs::canonicalize(input_path)
         .with_context(|| format!("failed to canonicalize path {}", input_path.display()))?;
     let start = if canon.is_file() { canon.parent().unwrap_or(&canon).to_path_buf() } else { canon };
-    let (worktree_root, is_git_repo) = match run_git(&start, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) {
-        Some(r) => (fs::canonicalize(&r).unwrap_or(r), true),
-        None => (start, false),
-    };
-    let git_common_dir = is_git_repo.then(|| {
-        run_git(&worktree_root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .map(PathBuf::from)
-            .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)))
-    }).flatten();
-    let is_shallow = is_git_repo && run_git(&worktree_root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true");
-    let remote_url = is_git_repo.then(|| {
-        run_git(&worktree_root, &["remote", "get-url", "origin"])
-            .or_else(|| run_git(&worktree_root, &["remote", "get-url", "upstream"]))
-            .and_then(|u| normalize_remote_url(&u))
-    }).flatten();
-    let root_commit = (is_git_repo && !is_shallow).then(|| {
-        run_git(&worktree_root, &["rev-list", "--max-parents=0", "HEAD"]).and_then(|out| {
-            let mut roots: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-            roots.sort_unstable();
-            roots.first().map(|s| (*s).to_string())
-        })
-    }).flatten();
 
+    let git_info = discover_git_dirs(&start);
+    let (worktree_root, git_dir, git_common_dir, is_git_repo) = match git_info {
+        Some((r, gd, gc)) => (r, Some(gd), Some(gc), true),
+        None => (start, None, None, false),
+    };
+    let is_shallow = is_git_repo && (
+        git_dir.as_ref().is_some_and(|d| d.join("shallow").exists())
+            || git_common_dir.as_ref().is_some_and(|d| d.join("shallow").exists())
+    );
+    let (origin_url, upstream_url, git_proj_id) = git_common_dir.as_ref()
+        .map(|gc| parse_git_config(&gc.join("config")))
+        .unwrap_or((None, None, None));
+
+    let remote_url = origin_url.or(upstream_url).and_then(|u| normalize_remote_url(&u));
     let explicit_id = fs::read_to_string(worktree_root.join(".codeatlas/project.toml")).ok()
         .and_then(|s| toml::from_str::<ExplicitProjectToml>(&s).ok())
         .and_then(|t| t.project_id)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| is_git_repo.then(|| run_git(&worktree_root, &["config", "--get", "codeatlas.projectId"])).flatten());
+        .or(git_proj_id);
 
-    let wt_hash = blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex();
+    let wt_hash_full = blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex();
+    let wt_hash = wt_hash_full[..16].to_string();
+
+    // Only compute root_commit when neither explicit_id nor remote_url exists (and repo isn't shallow).
+    let root_commit = if is_git_repo && !is_shallow && explicit_id.is_none() && remote_url.is_none() {
+        let head_oid = git_dir.as_ref().zip(git_common_dir.as_ref()).and_then(|(gd, gc)| read_head_oid(gd, gc));
+        let cached = head_oid.as_deref().and_then(|h| {
+            let p = root_commit_cache_path(&wt_hash)?;
+            let raw = fs::read_to_string(p).ok()?;
+            let (ch, crc) = raw.trim().split_once(' ')?;
+            (ch == h && !crc.is_empty()).then(|| crc.to_string())
+        });
+        cached.or_else(|| {
+            run_git(&worktree_root, &["rev-list", "--max-parents=0", "HEAD"]).and_then(|out| {
+                let mut roots: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                roots.sort_unstable();
+                roots.first().map(|s| (*s).to_string())
+            })
+        })
+    } else {
+        None
+    };
+
     let (project_id, identity_source) = if let Some(id) = explicit_id {
         (slugify_segment(&id), "explicit_override")
     } else if let Some(ref rem) = remote_url {
@@ -132,12 +237,12 @@ pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
         });
         (id, "local_git_ulid")
     } else {
-        (format!("dir--{}", &wt_hash[..16]), "local_dir_hash")
+        (format!("dir--{wt_hash}"), "local_dir_hash")
     };
 
     Ok(ProjectIdentity {
         project_id, identity_source: identity_source.into(), worktree_root, git_common_dir,
-        worktree_hash: wt_hash[..16].to_string(), is_git_repo, is_shallow, remote_url, root_commit,
+        worktree_hash: wt_hash, is_git_repo, is_shallow, remote_url, root_commit,
     })
 }
 

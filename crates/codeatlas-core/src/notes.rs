@@ -130,6 +130,29 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
     }).collect()
 }
 
+/// Fast metadata-only fingerprint of the 3 annotation directories (0 file content reads).
+pub fn annotations_fingerprint(paths: &ProjectPaths) -> String {
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    for (dir, layer) in [(&paths.team_data_dir, "t"), (&paths.vault_project_dir, "v"), (&paths.solo_data_dir, "s")] {
+        let Ok(rd) = fs::read_dir(dir.join("domains")) else { continue; };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("md") { continue; }
+            if let Ok(m) = e.metadata() {
+                let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                entries.push((format!("{layer}:{}", e.file_name().to_string_lossy()), m.len(), mt));
+            }
+        }
+    }
+    if entries.is_empty() { return "empty".into(); }
+    entries.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    for (k, sz, mt) in entries {
+        h.update(k.as_bytes()); h.update(&sz.to_le_bytes()); h.update(&mt.to_le_bytes());
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
 /// 3-tier overlay: Team `.codeatlas/` -> Personal Vault -> Solo Local.
 pub fn load_merged_annotations(paths: &ProjectPaths) -> Vec<SemanticAnnotation> {
     let mut merged = BTreeMap::new();

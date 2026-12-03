@@ -2,11 +2,11 @@ use crate::analytics::TransientGraph;
 use anyhow::Result;
 use codeatlas_core::AtlasStore;
 use petgraph::Direction;
-use petgraph::graph::NodeIndex;
+use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::EdgeRef;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeedSummary { pub id: String, pub name: String, pub path: String, pub start_line: u32 }
@@ -33,41 +33,53 @@ pub struct BridgeReport {
     pub shared_substrates: Vec<SharedSubstrate>, pub has_uncertain_edges: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct QueueState { cost: f64, hops: usize, node: NodeIndex }
 impl PartialEq for QueueState { fn eq(&self, o: &Self) -> bool { self.cost.to_bits() == o.cost.to_bits() && self.node == o.node } }
 impl Eq for QueueState {}
 impl Ord for QueueState { fn cmp(&self, o: &Self) -> Ordering { o.cost.total_cmp(&self.cost).then_with(|| o.hops.cmp(&self.hops)) } }
 impl PartialOrd for QueueState { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
 
-struct PrevEdge { prev: NodeIndex, edge_kind: String, confidence: String, direction: &'static str }
+#[derive(Clone, Copy)]
+struct PrevEdge { prev: NodeIndex, edge: EdgeIndex, direction: &'static str }
 
-fn edge_step_cost(kind: &str, forward: bool, dst_in_degree: u32) -> f64 {
+#[inline]
+fn edge_base_cost(kind: &str, forward: bool) -> f64 {
     let base = match kind {
         "contains" => 0.25, "emits" | "subscribes" | "reads_writes" | "configures" => 0.70,
         "calls" | "implements" | "extends" => 1.00, "imports" => 1.20, _ => 1.50,
     };
-    base + if forward { 0.0 } else { 0.25 } + 0.65 * (1.0 + dst_in_degree as f64).ln()
+    base + if forward { 0.0 } else { 0.25 }
 }
 
-fn run_dijkstra(tg: &TransientGraph, seeds: &[NodeIndex], max_hops: usize, prefer_forward: bool) -> (HashMap<NodeIndex, f64>, HashMap<NodeIndex, PrevEdge>) {
-    let (mut dist, mut prev, mut heap) = (HashMap::new(), HashMap::new(), BinaryHeap::new());
-    for &s in seeds { dist.insert(s, 0.0); heap.push(QueueState { cost: 0.0, hops: 0, node: s }); }
+/// Zero-allocation dense-array hub-damped Dijkstra over an in-memory `TransientGraph`.
+fn run_dijkstra(tg: &TransientGraph, deg_penalties: &[f64], seeds: &[NodeIndex], max_hops: usize, prefer_forward: bool) -> (Vec<f64>, Vec<Option<PrevEdge>>, Vec<NodeIndex>) {
+    let n = tg.graph.node_count();
+    let (mut dist, mut prev, mut heap, mut touched) = (vec![f64::INFINITY; n], vec![None; n], BinaryHeap::with_capacity(64), Vec::with_capacity(64));
+    for &s in seeds {
+        if dist[s.index()].is_infinite() {
+            dist[s.index()] = 0.0;
+            touched.push(s);
+            heap.push(QueueState { cost: 0.0, hops: 0, node: s });
+        }
+    }
     while let Some(QueueState { cost, hops, node }) = heap.pop() {
-        if cost > dist.get(&node).copied().unwrap_or(f64::INFINITY) || hops >= max_hops { continue; }
+        if cost > dist[node.index()] || hops >= max_hops { continue; }
         for (dir, fwd, arrow) in [(Direction::Outgoing, prefer_forward, "->"), (Direction::Incoming, !prefer_forward, "<-")] {
             for e in tg.graph.edges_directed(node, dir) {
                 let next = if dir == Direction::Outgoing { e.target() } else { e.source() };
-                let nc = cost + edge_step_cost(&e.weight().kind, fwd, tg.in_degrees[next.index()]);
-                if nc < dist.get(&next).copied().unwrap_or(f64::INFINITY) {
-                    dist.insert(next, nc);
-                    prev.insert(next, PrevEdge { prev: node, edge_kind: e.weight().kind.clone(), confidence: e.weight().confidence.clone(), direction: arrow });
+                let ni = next.index();
+                let nc = cost + edge_base_cost(&e.weight().kind, fwd) + deg_penalties[ni];
+                if nc < dist[ni] {
+                    if dist[ni].is_infinite() { touched.push(next); }
+                    dist[ni] = nc;
+                    prev[ni] = Some(PrevEdge { prev: node, edge: e.id(), direction: arrow });
                     heap.push(QueueState { cost: nc, hops: hops + 1, node: next });
                 }
             }
         }
     }
-    (dist, prev)
+    (dist, prev, touched)
 }
 
 fn resolve_seeds(store: &AtlasStore, tg: &TransientGraph, queries: &[String], per_q: usize) -> Result<(Vec<NodeIndex>, Vec<SeedSummary>)> {
@@ -93,11 +105,14 @@ fn resolve_seeds(store: &AtlasStore, tg: &TransientGraph, queries: &[String], pe
     Ok((idxs, sums))
 }
 
-fn reconstruct_path(tg: &TransientGraph, prev: &HashMap<NodeIndex, PrevEdge>, target: NodeIndex, total_cost: f64) -> (BridgePath, bool) {
+fn reconstruct_path(tg: &TransientGraph, prev: &[Option<PrevEdge>], target: NodeIndex, total_cost: f64) -> (BridgePath, bool) {
     let (mut chain, mut cur, mut uncertain) = (Vec::new(), target, false);
     for _ in 0..33 {
-        let pe = prev.get(&cur);
-        if pe.is_some_and(|p| p.confidence != "resolved_ast" && p.confidence != "exact_scip") { uncertain = true; }
+        let pe = prev[cur.index()];
+        if let Some(p) = pe {
+            let conf = &tg.graph[p.edge].confidence;
+            if conf != "resolved_ast" && conf != "exact_scip" { uncertain = true; }
+        }
         chain.push((cur, pe));
         match pe { Some(p) => cur = p.prev, None => break }
     }
@@ -106,16 +121,17 @@ fn reconstruct_path(tg: &TransientGraph, prev: &HashMap<NodeIndex, PrevEdge>, ta
         let n = &tg.graph[idx];
         BridgeHop {
             node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.clone(), path: n.path.clone(), start_line: n.start_line,
-            via_edge: pe.map(|p| p.edge_kind.clone()), confidence: pe.map(|p| p.confidence.clone()), direction: pe.map(|p| p.direction.into()),
+            via_edge: pe.map(|p| tg.graph[p.edge].kind.clone()),
+            confidence: pe.map(|p| tg.graph[p.edge].confidence.clone()),
+            direction: pe.map(|p| p.direction.into()),
         }
     }).collect();
     (BridgePath { total_cost, hops }, uncertain)
 }
 
-pub fn find_bridge(store: &AtlasStore, from_q: &[String], to_q: &[String], max_hops: usize, max_paths: usize) -> Result<BridgeReport> {
-    let tg = TransientGraph::load_from_store(store)?;
-    let (from_idxs, from_seeds) = resolve_seeds(store, &tg, from_q, 4)?;
-    let (to_idxs, to_seeds) = resolve_seeds(store, &tg, to_q, 4)?;
+pub fn find_bridge_with_graph(store: &AtlasStore, tg: &TransientGraph, from_q: &[String], to_q: &[String], max_hops: usize, max_paths: usize) -> Result<BridgeReport> {
+    let (from_idxs, from_seeds) = resolve_seeds(store, tg, from_q, 4)?;
+    let (to_idxs, to_seeds) = resolve_seeds(store, tg, to_q, 4)?;
     if from_idxs.is_empty() || to_idxs.is_empty() {
         return Ok(BridgeReport {
             from_queries: from_q.to_vec(), to_queries: to_q.to_vec(), from_seeds, to_seeds,
@@ -123,23 +139,26 @@ pub fn find_bridge(store: &AtlasStore, from_q: &[String], to_q: &[String], max_h
         });
     }
     let hops = max_hops.clamp(1, 8);
-    let (dist_from, prev_from) = run_dijkstra(&tg, &from_idxs, hops, true);
-    let (dist_to, _) = run_dijkstra(&tg, &to_idxs, hops, false);
+    let deg_penalties: Vec<f64> = tg.in_degrees.iter().map(|&d| 0.65 * (1.0 + d as f64).ln()).collect();
+    let (dist_from, prev_from, touched_from) = run_dijkstra(tg, &deg_penalties, &from_idxs, hops, true);
+    let (dist_to, _, _) = run_dijkstra(tg, &deg_penalties, &to_idxs, hops, false);
 
-    let mut reached: Vec<(NodeIndex, f64)> = to_idxs.iter().filter_map(|&t| dist_from.get(&t).map(|&c| (t, c))).collect();
-    reached.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut reached: Vec<(NodeIndex, f64)> = to_idxs.iter()
+        .filter_map(|&t| { let c = dist_from[t.index()]; c.is_finite().then_some((t, c)) })
+        .collect();
+    reached.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
     let (mut direct_paths, mut has_uncertain_edges) = (Vec::new(), false);
     for (t, cost) in reached.into_iter().take(max_paths.max(1)) {
-        let (p, u) = reconstruct_path(&tg, &prev_from, t, cost);
+        let (p, u) = reconstruct_path(tg, &prev_from, t, cost);
         has_uncertain_edges |= u;
         direct_paths.push(p);
     }
 
     let (fset, tset): (HashSet<_>, HashSet<_>) = (from_idxs.into_iter().collect(), to_idxs.into_iter().collect());
-    let mut substrates: Vec<SharedSubstrate> = dist_from.iter()
-        .filter(|(n, _)| !fset.contains(n) && !tset.contains(n) && tg.in_degrees[n.index()] < 50)
-        .filter_map(|(&node, &df)| dist_to.get(&node).map(|&dt| {
-            let n = &tg.graph[node];
+    let mut substrates: Vec<SharedSubstrate> = touched_from.into_iter()
+        .filter(|n| !fset.contains(n) && !tset.contains(n) && tg.in_degrees[n.index()] < 50 && dist_to[n.index()].is_finite())
+        .map(|node| {
+            let (df, dt, n) = (dist_from[node.index()], dist_to[node.index()], &tg.graph[node]);
             let reason = match n.kind.as_str() {
                 "data_channel" => "shared event/shader/config channel",
                 "file" => "shared module/file",
@@ -148,8 +167,8 @@ pub fn find_bridge(store: &AtlasStore, from_q: &[String], to_q: &[String], max_h
                 _ => "shared graph node",
             };
             SharedSubstrate { node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.clone(), path: n.path.clone(), dist_from: df, dist_to: dt, reason: reason.into() }
-        })).collect();
-    substrates.sort_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
+        }).collect();
+    substrates.sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
     substrates.truncate(5);
 
     if direct_paths.is_empty() && substrates.is_empty() {
@@ -163,6 +182,11 @@ pub fn find_bridge(store: &AtlasStore, from_q: &[String], to_q: &[String], max_h
         }
     }
     Ok(BridgeReport { from_queries: from_q.to_vec(), to_queries: to_q.to_vec(), from_seeds, to_seeds, direct_paths, shared_substrates: substrates, has_uncertain_edges })
+}
+
+pub fn find_bridge(store: &AtlasStore, from_q: &[String], to_q: &[String], max_hops: usize, max_paths: usize) -> Result<BridgeReport> {
+    let tg = TransientGraph::load_from_store(store)?;
+    find_bridge_with_graph(store, &tg, from_q, to_q, max_hops, max_paths)
 }
 
 pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
