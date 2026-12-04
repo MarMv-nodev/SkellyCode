@@ -1,5 +1,5 @@
 use crate::ops::{self, RepoSessionCache};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -8,12 +8,83 @@ use rmcp::{
     transport::stdio,
 };
 use serde::Deserialize;
-use std::{path::{Path, PathBuf}, sync::Arc};
+use skellycode_core::{ProjectIdentity, ProjectPaths};
+use std::{fs, path::{Component, Path, PathBuf}, sync::Arc};
 
 #[derive(Clone)]
 pub struct SkellyCodeMcp {
     default_root: Option<PathBuf>,
+    allowed_roots: Arc<Vec<PathBuf>>,
+    remote_mode: bool,
     cache: Arc<RepoSessionCache>,
+}
+
+pub fn canonicalize_allowed_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::with_capacity(roots.len());
+    for r in roots {
+        let c = fs::canonicalize(r)
+            .with_context(|| format!("failed to canonicalize --allowed-root '{}'", r.display()))?;
+        if !c.is_dir() {
+            bail!("--allowed-root '{}' is not a directory", r.display());
+        }
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_mcp_view_output_path(
+    out_path: Option<&Path>, paths: &ProjectPaths, identity: &ProjectIdentity, remote_mode: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(raw) = out_path else { return Ok(None); };
+    if remote_mode {
+        bail!("custom output_path is disabled in remote HTTP MCP mode; omit output_path to use the default cache path or inline output");
+    }
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        bail!("output_path must not contain '..' path traversal components");
+    }
+    let ext = raw.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "html" | "htm" | "mmd" | "mermaid" | "md" | "txt") {
+        bail!("unsupported output_path extension '.{ext}'; allowed: .html, .mmd, .md, .txt");
+    }
+
+    fs::create_dir_all(&paths.worktree_cache_dir)?;
+    let canon_cache = fs::canonicalize(&paths.worktree_cache_dir)?;
+    let canon_ws = fs::canonicalize(&identity.worktree_root)?;
+    let candidate = if raw.is_absolute() { raw.to_path_buf() } else { canon_cache.join(raw) };
+
+    if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("output_path cannot target a symlink");
+    }
+
+    // Walk up to the deepest existing ancestor to verify canonical containment without symlink escape.
+    let mut probe = candidate.parent().unwrap_or(&candidate).to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(fname) = candidate.file_name() {
+        tail.push(fname.to_os_string());
+    } else {
+        bail!("output_path must include a filename");
+    }
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            bail!("output_path has no existing allowed ancestor directory");
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            bail!("output_path has no existing allowed ancestor directory");
+        };
+        probe = parent.to_path_buf();
+    }
+    let canon_ancestor = fs::canonicalize(&probe)?;
+    if !canon_ancestor.starts_with(&canon_cache) && !canon_ancestor.starts_with(&canon_ws) {
+        bail!("output_path is outside the allowed project workspace and cache directory");
+    }
+    let mut safe = canon_ancestor;
+    for comp in tail.into_iter().rev() {
+        safe.push(comp);
+    }
+    Ok(Some(safe))
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -139,13 +210,32 @@ fn resolve_mcp_root(arg_root: Option<&str>, default_root: Option<&Path>, cwd: Op
 }
 
 impl SkellyCodeMcp {
+    #[allow(dead_code)]
     pub fn new(default_root: Option<PathBuf>) -> Self {
-        Self { default_root, cache: Arc::new(RepoSessionCache::default()) }
+        Self::with_policy(default_root, Vec::new(), false)
+    }
+
+    pub fn with_policy(default_root: Option<PathBuf>, allowed_roots: Vec<PathBuf>, remote_mode: bool) -> Self {
+        Self { default_root, allowed_roots: Arc::new(allowed_roots), remote_mode, cache: Arc::new(RepoSessionCache::default()) }
     }
 
     fn effective_root(&self, arg_root: Option<&str>) -> Result<Option<PathBuf>, McpError> {
         let cwd = std::env::current_dir().ok();
-        resolve_mcp_root(arg_root, self.default_root.as_deref(), cwd.as_deref())
+        let resolved = resolve_mcp_root(arg_root, self.default_root.as_deref(), cwd.as_deref())?;
+        if self.allowed_roots.is_empty() {
+            return Ok(resolved);
+        }
+        let candidate = match resolved.or(cwd) {
+            Some(p) => p,
+            None => return Err(McpError::invalid_params("project_root is required when --allowed-root is active", None)),
+        };
+        let canon = fs::canonicalize(&candidate).map_err(|_| {
+            McpError::invalid_params("project_root does not exist or cannot be resolved within allowed roots", None)
+        })?;
+        if !self.allowed_roots.iter().any(|allowed| canon.starts_with(allowed)) {
+            return Err(McpError::invalid_params("project_root is outside the server's allowed roots", None));
+        }
+        Ok(Some(canon))
     }
 }
 
@@ -182,9 +272,11 @@ impl SkellyCodeMcp {
     #[tool(name = "skelly_view", description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch interactive HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree. Always pass project_root.")]
     pub async fn skelly_view(&self, Parameters(a): Parameters<ViewArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
-        let out = a.output_path.map(PathBuf::from);
+        let raw_out = a.output_path.map(PathBuf::from);
+        let remote_mode = self.remote_mode;
         tool_ok(self.cache.with_repo(root.as_deref(), |id, p, s| {
-            ops::view_on(id, p, s, a.format.as_deref().unwrap_or("html"), out.as_deref(), a.max_files.unwrap_or(600), a.max_nodes.unwrap_or(20))
+            let safe_out = validate_mcp_view_output_path(raw_out.as_deref(), p, id, remote_mode)?;
+            ops::view_on(id, p, s, a.format.as_deref().unwrap_or("html"), safe_out.as_deref(), a.max_files.unwrap_or(600), a.max_nodes.unwrap_or(20))
         }))
     }
 
@@ -205,8 +297,9 @@ impl ServerHandler for SkellyCodeMcp {
     }
 }
 
-pub async fn serve_stdio(default_root: Option<PathBuf>) -> Result<()> {
-    SkellyCodeMcp::new(default_root).serve(stdio()).await?.waiting().await?;
+pub async fn serve_stdio(default_root: Option<PathBuf>, allowed_roots: Vec<PathBuf>) -> Result<()> {
+    let canon_roots = canonicalize_allowed_roots(&allowed_roots)?;
+    SkellyCodeMcp::with_policy(default_root, canon_roots, false).serve(stdio()).await?.waiting().await?;
     Ok(())
 }
 
@@ -228,5 +321,74 @@ mod tests {
 
         let ok = resolve_mcp_root(Some("/tmp/my-repo"), None, Some(&plugin_dir)).unwrap();
         assert_eq!(ok, Some(PathBuf::from("/tmp/my-repo")));
+    }
+
+    #[test]
+    fn allowed_roots_enforces_canonical_containment_and_blocks_symlinks_and_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let sub = allowed.join("proj_a");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let roots = canonicalize_allowed_roots(&[allowed.clone()]).unwrap();
+        let mcp = SkellyCodeMcp::with_policy(None, roots, false);
+
+        // Subdir inside allowed root succeeds
+        assert!(mcp.effective_root(Some(sub.to_str().unwrap())).is_ok());
+
+        // Outside sibling rejected
+        assert!(mcp.effective_root(Some(outside.to_str().unwrap())).is_err());
+
+        // Traversal via .. rejected
+        let trav = sub.join("../../outside");
+        assert!(mcp.effective_root(Some(trav.to_str().unwrap())).is_err());
+
+        // Symlink inside allowed root pointing outside rejected
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(mcp.effective_root(Some(link.to_str().unwrap())).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_view_blocks_arbitrary_output_paths_traversal_symlinks_and_remote_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let cache_dir = tmp.path().join("cache_wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let id = skellycode_core::resolve_project_identity(&repo).unwrap();
+        let mut paths = skellycode_core::resolve_project_paths(&id).unwrap();
+        paths.worktree_cache_dir = cache_dir.clone();
+
+        // Remote mode rejects ANY explicit output_path
+        assert!(validate_mcp_view_output_path(Some(Path::new("view.html")), &paths, &id, true).is_err());
+        assert!(validate_mcp_view_output_path(None, &paths, &id, true).unwrap().is_none());
+
+        // Local stdio rejects arbitrary host path, traversal, unsafe extension
+        assert!(validate_mcp_view_output_path(Some(&outside.join("pwn.html")), &paths, &id, false).is_err());
+        assert!(validate_mcp_view_output_path(Some(Path::new("../../escape.html")), &paths, &id, false).is_err());
+        assert!(validate_mcp_view_output_path(Some(Path::new("evil.sh")), &paths, &id, false).is_err());
+
+        // Local stdio rejects symlink escaping workspace/cache
+        #[cfg(unix)]
+        {
+            let esc_dir = repo.join("esc_dir");
+            std::os::unix::fs::symlink(&outside, &esc_dir).unwrap();
+            assert!(validate_mcp_view_output_path(Some(&esc_dir.join("out.html")), &paths, &id, false).is_err());
+        }
+
+        // Safe relative path in cache and safe path inside workspace succeed
+        let ok_rel = validate_mcp_view_output_path(Some(Path::new("arch.html")), &paths, &id, false).unwrap().unwrap();
+        assert!(ok_rel.starts_with(fs::canonicalize(&cache_dir).unwrap()));
+        let ok_ws = validate_mcp_view_output_path(Some(&repo.join("docs/map.mmd")), &paths, &id, false).unwrap().unwrap();
+        assert!(ok_ws.starts_with(fs::canonicalize(&repo).unwrap()));
     }
 }

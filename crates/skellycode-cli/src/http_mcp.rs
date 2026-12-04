@@ -1,7 +1,7 @@
 //! Secure MCP Streamable HTTP server (`skellycode serve --http`) on `rmcp` + Axum:
 //! loopback default, Origin anti-DNS-rebinding (403), constant-time Bearer auth (401).
 
-use crate::mcp::SkellyCodeMcp;
+use crate::mcp::{SkellyCodeMcp, canonicalize_allowed_roots};
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
@@ -24,6 +24,7 @@ pub struct HttpMcpOptions {
     pub auth_token: Option<String>,
     pub insecure_no_auth: bool,
     pub default_root: Option<PathBuf>,
+    pub allowed_roots: Vec<PathBuf>,
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -84,11 +85,26 @@ pub fn validate_http_options(opts: &HttpMcpOptions) -> Result<()> {
             opts.host
         );
     }
+    if !is_loopback_host(&opts.host) && opts.allowed_roots.is_empty() && opts.default_root.is_none() {
+        bail!(
+            "refusing to bind MCP HTTP server on non-loopback host '{}' without --allowed-root <DIR> or --root <DIR>.",
+            opts.host
+        );
+    }
     Ok(())
 }
 
 pub fn build_http_mcp_router(opts: &HttpMcpOptions) -> Result<Router> {
     validate_http_options(opts)?;
+    let raw_roots = if !opts.allowed_roots.is_empty() {
+        opts.allowed_roots.clone()
+    } else if let Some(ref r) = opts.default_root {
+        vec![r.clone()]
+    } else {
+        vec![std::env::current_dir().context("failed to determine current directory for HTTP sandbox")?]
+    };
+    let effective_allowed_roots = canonicalize_allowed_roots(&raw_roots)?;
+
     let mut allowed: HashSet<String> = ["localhost", "127.0.0.1", "::1"].into_iter().map(String::from).collect();
     let bind = opts.host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
     if !bind.is_empty() && bind != "0.0.0.0" && bind != "::" {
@@ -107,7 +123,7 @@ pub fn build_http_mcp_router(opts: &HttpMcpOptions) -> Result<Router> {
 
     let default_root = opts.default_root.clone();
     let mcp = StreamableHttpService::new(
-        move || Ok(SkellyCodeMcp::new(default_root.clone())),
+        move || Ok(SkellyCodeMcp::with_policy(default_root.clone(), effective_allowed_roots.clone(), true)),
         Arc::new(LocalSessionManager::default()),
         cfg,
     );
@@ -152,7 +168,7 @@ mod tests {
     fn base_opts() -> HttpMcpOptions {
         HttpMcpOptions {
             host: "127.0.0.1".into(), port: 0, allow_hosts: vec![],
-            auth_token: None, insecure_no_auth: false, default_root: None,
+            auth_token: None, insecure_no_auth: false, default_root: None, allowed_roots: vec![],
         }
     }
 
@@ -163,6 +179,9 @@ mod tests {
         let err = validate_http_options(&opts).unwrap_err();
         assert!(err.to_string().contains("auth") || err.to_string().contains("loopback"), "unexpected error: {err}");
         opts.auth_token = Some("s3cr3t-token-123456".into());
+        // Non-loopback STILL fails if neither allowed_roots nor default_root is set
+        assert!(validate_http_options(&opts).is_err());
+        opts.allowed_roots = vec![PathBuf::from("/tmp")];
         assert!(validate_http_options(&opts).is_ok());
         assert!(validate_http_options(&base_opts()).is_ok());
     }

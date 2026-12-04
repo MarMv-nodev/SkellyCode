@@ -42,11 +42,53 @@ struct ParsedBundle {
     raw_imports: Vec<String>, raw_calls: Vec<(String, String)>, cargo_deps: Vec<CargoDepRaw>,
 }
 
+/// Default pre-read denylist for sensitive credential/key files (executed BEFORE opening or reading bytes).
+pub fn is_sensitive_file(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let fname = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    if fname == ".env" || fname.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        fname,
+        ".netrc" | "_netrc" | ".npmrc" | ".pypirc" | ".dockercfg" | ".htpasswd"
+            | ".git-credentials" | "credentials.json" | "application_default_credentials.json"
+            | "secrets.json" | "secrets.yml" | "secrets.yaml"
+    ) {
+        return true;
+    }
+    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+        .iter()
+        .any(|k| fname == *k || fname.starts_with(&format!("{k}.")))
+    {
+        return true;
+    }
+    if [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk"]
+        .iter()
+        .any(|ext| fname.ends_with(ext))
+    {
+        return true;
+    }
+    if (fname.contains("service-account") || fname.contains("service_account")) && fname.ends_with(".json") {
+        return true;
+    }
+    if norm.contains(".aws/credentials") || norm.starts_with(".ssh/") || norm.contains("/.ssh/") {
+        return true;
+    }
+    false
+}
+
 fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
     let mut files = Vec::new();
     let mut go_mods = Vec::new();
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for e in WalkBuilder::new(root)
-        .hidden(false).git_ignore(true).git_global(true).git_exclude(true)
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .add_custom_ignore_filename(".skellyignore")
         .filter_entry(|e| !matches!(
             e.file_name().to_string_lossy().as_ref(),
             ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".skellycode"
@@ -55,10 +97,15 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
         .build()
         .flatten()
     {
+        if e.path_is_symlink() { continue; }
         if !e.file_type().is_some_and(|ft| ft.is_file()) { continue; }
         let abs = e.path().to_path_buf();
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) { continue; }
+        let Ok(canon_abs) = fs::canonicalize(&abs) else { continue };
+        if !canon_abs.starts_with(&canon_root) { continue; }
         let Ok(rel) = abs.strip_prefix(root) else { continue };
         let rel_path = rel.to_string_lossy().replace('\\', "/");
+        if is_sensitive_file(&rel_path) { continue; }
         if e.file_name() == "go.mod" {
             go_mods.push(rel_path);
             continue;
@@ -675,5 +722,39 @@ mod tests {
         // Generic calls (then, append) and test-file targets (Fatalf) must NOT produce bogus call edges from prod code
         assert!(!edges.iter().any(|e| e.src_id == "sym:src/editor/app.ts#runApp" && e.dst_id.contains("Lazy::then")));
         assert!(!edges.iter().any(|e| e.src_id == "sym:pkg/scheduler/sched.go#Schedule" && e.dst_id.contains("sched_test.go")));
+    }
+
+    #[test]
+    fn honors_skellyignore_blocks_escaping_symlinks_and_skips_sensitive_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside_secret.rs");
+        fs::write(&outside, "pub fn leaked_outside_symbol() {}\n").unwrap();
+
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "sandbox_repo", &[
+            (".skellyignore", "ignored_dir/\n"),
+            ("ignored_dir/skip.rs", "pub fn ignored_by_skellyignore() {}\n"),
+            ("src/ok.rs", "pub fn safe_public_fn() {}\n"),
+            (".env", "API_KEY=supersecret12345\n"),
+            (".env.local", "DB_PASS=localpass12345\n"),
+            (".env.example", "EXAMPLE_KEY=12345\n"),
+            ("certs/server.pem", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"),
+            ("keys/prod.key", "secret_key_material\n"),
+            ("wallet.p12", "pkcs12\n"),
+            ("ssh/id_rsa", "private_ssh_key\n"),
+            (".netrc", "machine example.com login u password p\n"),
+            (".npmrc", "//registry.npmjs.org/:_authToken=npm_secret\n"),
+            ("credentials.json", "{\"private_key\": \"secret\"}\n"),
+            ("gcp-service-account.json", "{\"private_key\": \"gcp_secret\"}\n"),
+        ]);
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, id.worktree_root.join("src/leak.rs")).unwrap();
+
+        let stats = index_repository(&id, &paths, &mut store).unwrap();
+        assert_eq!(stats.total_files, 1, "expected only src/ok.rs to be indexed");
+        assert!(store.search("safe_public_fn", None, None, 5).unwrap().iter().any(|h| h.name == "safe_public_fn"));
+        for forbidden in ["ignored_by_skellyignore", "leaked_outside_symbol", "credentials", "service-account", "private_key"] {
+            assert!(store.search(forbidden, None, None, 5).unwrap().is_empty(), "forbidden term '{forbidden}' leaked into index");
+        }
     }
 }

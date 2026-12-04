@@ -121,7 +121,11 @@ enum Commands {
     /// Inspect or pre-download optional Tier 2 local CPU embedding models.
     Models { #[command(subcommand)] action: ModelsAction },
     /// Run the stdio MCP server (official rmcp SDK).
-    Mcp { #[arg(long)] root: Option<PathBuf> },
+    Mcp {
+        #[arg(long)] root: Option<PathBuf>,
+        /// Allowed workspace root directory (repeatable; also reads SKELLYCODE_ALLOWED_ROOTS).
+        #[arg(long = "allowed-root")] allowed_roots: Vec<PathBuf>,
+    },
     /// Run a secure MCP Streamable HTTP server (127.0.0.1 default, Origin & Bearer auth guardrails).
     Serve {
         #[arg(long, default_value_t = true)] http: bool,
@@ -131,6 +135,8 @@ enum Commands {
         #[arg(long)] auth_token: Option<String>,
         #[arg(long)] insecure_no_auth: bool,
         #[arg(long)] root: Option<PathBuf>,
+        /// Allowed workspace root directory (repeatable; mandatory or scoped to --root in HTTP mode).
+        #[arg(long = "allowed-root")] allowed_roots: Vec<PathBuf>,
     },
     /// Silent lifecycle hook handler (reads Antigravity hook JSON on stdin).
     Hook,
@@ -218,14 +224,22 @@ async fn main() -> Result<()> {
                 println!("MODEL READY: {} (cache: {}, {:.1} MB)", emb.model_id, dir.display(), dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0));
             }
         },
-        Commands::Mcp { root } => mcp::serve_stdio(root).await?,
-        Commands::Serve { http, host, port, allow_hosts, auth_token, insecure_no_auth, root } => {
+        Commands::Mcp { root, mut allowed_roots } => {
+            if let Some(env_roots) = std::env::var_os("SKELLYCODE_ALLOWED_ROOTS") {
+                allowed_roots.extend(std::env::split_paths(&env_roots).filter(|p| !p.as_os_str().is_empty()));
+            }
+            mcp::serve_stdio(root, allowed_roots).await?;
+        }
+        Commands::Serve { http, host, port, allow_hosts, auth_token, insecure_no_auth, root, mut allowed_roots } => {
+            if let Some(env_roots) = std::env::var_os("SKELLYCODE_ALLOWED_ROOTS") {
+                allowed_roots.extend(std::env::split_paths(&env_roots).filter(|p| !p.as_os_str().is_empty()));
+            }
             if !http {
-                mcp::serve_stdio(root).await?;
+                mcp::serve_stdio(root, allowed_roots).await?;
             } else {
                 let effective = auth_token.or_else(|| std::env::var("SKELLYCODE_TOKEN").ok()).filter(|s| !s.trim().is_empty());
                 http_mcp::serve_http_mcp(http_mcp::HttpMcpOptions {
-                    host, port, allow_hosts, auth_token: effective, insecure_no_auth, default_root: root,
+                    host, port, allow_hosts, auth_token: effective, insecure_no_auth, default_root: root, allowed_roots,
                 }).await?;
             }
         }
