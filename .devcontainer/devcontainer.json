@@ -1,8 +1,8 @@
 {
-  "name": "CodeAtlas Dev",
+  "name": "SkellyCode Dev",
   "image": "mcr.microsoft.com/devcontainers/rust:1",
   "mounts": [
-    "source=codeatlas-cache-${devcontainerId},target=/home/vscode/.cache/codeatlas,type=volume"
+    "source=skellycode-cache-${devcontainerId},target=/home/vscode/.cache/skellycode,type=volume"
   ],
-  "updateContentCommand": "cargo build --release -p codeatlas-cli && ./target/release/codeatlas index || true"
+  "updateContentCommand": "cargo build --release -p skellycode-cli && ./target/release/skellycode index || true"
 }

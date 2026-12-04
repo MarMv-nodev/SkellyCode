@@ -1,0 +1,21 @@
+[package]
+name = "skellycode-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+skellycode-core = { path = "../skellycode-core" }
+flate2.workspace = true
+petgraph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

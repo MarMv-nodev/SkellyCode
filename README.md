@@ -1,37 +1,37 @@
-# CodeAtlas
+# SkellyCode
 
-**Adaptive-scale, polyglot codebase graph & architectural navigation engine built in Rust for AI coding agents** — harness-agnostic (**Antigravity**, **Codex CLI**, **Claude Code**, **Pi**) with strict per-project isolation, low RAM on modest laptops, and on-demand visual maps.
+**Adaptive-scale, polyglot codebase graph & architectural navigation engine built in Rust for AI coding agents** — harness-agnostic (**Antigravity**, **Codex CLI**, **Claude Code**, **Pi**) with strict per-project isolation, low RAM on modest laptops, and on-demand visual maps. Part of the **Skelly** family (alongside the planned **SkellyEmbed** static code+bilingual embedding model).
 
-## Why CodeAtlas?
+## Why SkellyCode?
 
 - **Agent-first, zero boilerplate:** Fixed opinionated 4-level graph schema exposed through **6 orthogonal tools** (CLI = MCP `stdio` = MCP `Streamable HTTP`) so agents never waste tokens grepping blindly or inventing mapping scripts.
 - **Scales adaptively from 15 files to 200k+ files:**
   - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens), zero embeddings.
   - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
-  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + lazy one-time download of a 29.5 MB pure-Rust static Model2Vec model (`minishlab/potion-base-8M`) fused with BM25 via Reciprocal Rank Fusion (RRF).
+  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + lazy one-time download of a 29.5 MB pure-Rust static Model2Vec model (`minishlab/potion-base-8M`, paving the way for **SkellyEmbed**) fused with BM25 via Reciprocal Rank Fusion (RRF).
 - **Zero-touch agent automation:**
   - Persistent MCP servers keep a warm `RepoSessionCache` guarded by Linux `inotify` + SQLite WAL + `config.toml`/annotation fingerprinting (0 ms staleness on edits, instant warm queries).
   - Incremental indexing automatically prunes dangling internal edges and heals cross-file imports/calls when files are added, renamed, or deleted.
   - Antigravity lifecycle hooks (`SessionStart` + `PostToolUse` across CLI and IDE file-edit tools) refresh all open code workspaces (offloading cold repos `> 600` files to background) and inject a compact `SessionStart` status cue with exact `project_root` and `[STALE]` note reminders.
-  - Transactional `codeatlas setup` wires MCP configs, `SKILL.md`, and always-on rules (`AGENTS.md` / `CLAUDE.md`) across harnesses.
+  - Transactional `skellycode setup` wires MCP configs, `SKILL.md`, and always-on rules (`AGENTS.md` / `CLAUDE.md`) across harnesses.
 - **Cross-subsystem concept localization (`bridge`):** Connects distant concepts (e.g. `VehiclePhysics` ↔ `GrassBend.hlsl`) across code, event buses (`emit`/`subscribe`), env keys, and GPU shaders using hub-damped Dijkstra — or surfaces the **nearest shared architectural substrate** when wiring a brand-new feature.
 - **13 languages + config/infra + shaders:** Rust, Python, JavaScript, TypeScript, TSX, Bash, C, C++, C#, Go, Java, Ruby, PHP + native parsers for `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile`, and HLSL/GLSL/WGSL shaders.
 - **3-tier persistence & strict project isolation:**
-  - Derived SQLite WAL caches live strictly outside Git in `~/.cache/codeatlas/projects/<project-id>/worktrees/<wt-hash>/graph.db` (portable ID via normalized remote URL → non-shallow root commit → ULID, guarded by `statfs(2)` against NFS/SMB/FUSE).
-  - **Tier 1 — Solo Local *(default)*:** `~/.local/share/codeatlas/` (zero files added to repos).
-  - **Tier 2 — Solo Synced Multi-PC / Remote / Mobile (*CodeAtlas Vault*):** `codeatlas vault init <private-git-repo>` syncs plain-text notes privately across laptops, devboxes, and cloud sandboxes with deterministic Lamport-clock merging (zero `<<<<<<<` conflict markers).
-  - **Tier 3 — Team Shared (`.codeatlas/`):** `codeatlas mode team` versions compact domain Markdown+YAML cards in Git, overlaid automatically with personal notes.
-- **On-demand visualization (desktop + mobile):** Off by default (`visual.auto_update = false`). Run `codeatlas view` for a self-contained 100% offline **ELK.js Layered orthogonal + pure SVG** architecture viewer (Focus + Context spotlight, 1/2-hop Trail isolation, transitive reduction, typed Standalone/Config/Docs dock, TB/LR flow toggle, light/dark themes), `--format mermaid` for a bounded vertical `flowchart TD`, or `--serve` for local/Tailscale phone access.
+  - Derived SQLite WAL caches live strictly outside Git in `~/.cache/skellycode/projects/<project-id>/worktrees/<wt-hash>/graph.db` (portable ID via normalized remote URL → non-shallow root commit → ULID, guarded by `statfs(2)` against NFS/SMB/FUSE).
+  - **Tier 1 — Solo Local *(default)*:** `~/.local/share/skellycode/` (zero files added to repos).
+  - **Tier 2 — Solo Synced Multi-PC / Remote / Mobile (*SkellyCode Vault*):** `skellycode vault init <private-git-repo>` syncs plain-text notes privately across laptops, devboxes, and cloud sandboxes with deterministic Lamport-clock merging (zero `<<<<<<<` conflict markers).
+  - **Tier 3 — Team Shared (`.skellycode/`):** `skellycode mode team` versions compact domain Markdown+YAML cards in Git, overlaid automatically with personal notes.
+- **On-demand visualization (desktop + mobile):** Off by default (`visual.auto_update = false`). Run `skellycode view` for a self-contained 100% offline **ELK.js Layered orthogonal + pure SVG** architecture viewer (Focus + Context spotlight, 1/2-hop Trail isolation, transitive reduction, typed Standalone/Config/Docs dock, TB/LR flow toggle, light/dark themes), `--format mermaid` for a bounded vertical `flowchart TD`, or `--serve` for local/Tailscale phone access.
 
-## Architecture (generated by `codeatlas view --format mermaid`)
+## Architecture (generated by `skellycode view --format mermaid`)
 
 ```mermaid
 flowchart TD
-  N0["crates/codeatlas-core"]
-  N1["crates/codeatlas-cli"]
-  N2["crates/codeatlas-parse"]
-  N3["crates/codeatlas-graph"]
-  N4["crates/codeatlas-view"]
+  N0["crates/skellycode-core"]
+  N1["crates/skellycode-cli"]
+  N2["crates/skellycode-parse"]
+  N3["crates/skellycode-graph"]
+  N4["crates/skellycode-view"]
   N2 -->|"5 refs"| N0
   N3 -->|"3 refs"| N0
   N1 -->|"2 refs"| N3
@@ -43,60 +43,60 @@ flowchart TD
 
 ## Project Structure & Living Docs
 
-- `crates/codeatlas-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v5), tokenizer, redaction, 3-tier annotations, Vault sync, and cached Model2Vec+RRF embeddings.
-- `crates/codeatlas-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, and true 2-pass streaming incremental indexer.
-- `crates/codeatlas-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem `bridge` with production-first anchor resolution.
-- `crates/codeatlas-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and offline ELK.js + SVG viewer.
-- `crates/codeatlas-cli`: Unified CLI, stdio & Streamable HTTP MCP servers, dynamic `inotify` session cache, non-blocking `flock` lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
-- `skills/codeatlas/SKILL.md` & `devcontainer-feature/codeatlas/`: Canonical agent skill and Dev Container feature.
-- Living docs: [docs/CONTEXTO.md](docs/CONTEXTO.md) (architecture, invariants & technical decisions) and [docs/PLAN.md](docs/PLAN.md) (milestones, checklist & roadmap).
+- `crates/skellycode-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v5), tokenizer, redaction, 3-tier annotations, Vault sync, and cached Model2Vec+RRF embeddings.
+- `crates/skellycode-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, and true 2-pass streaming incremental indexer.
+- `crates/skellycode-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem `bridge` with production-first anchor resolution.
+- `crates/skellycode-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and offline ELK.js + SVG viewer.
+- `crates/skellycode-cli`: Unified CLI, stdio & Streamable HTTP MCP servers, dynamic `inotify` session cache, non-blocking `flock` lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
+- `skills/skellycode/SKILL.md` & `devcontainer-feature/skellycode/`: Canonical agent skill and Dev Container feature.
+- Living docs: [docs/CONTEXTO.md](docs/CONTEXTO.md) (architecture, invariants & technical decisions) and [docs/PLAN.md](docs/PLAN.md) (milestones, checklist & roadmap including **SkellyEmbed**).
 
 ## Quickstart
 
 ```bash
 # Build from source (only rustc + gcc required; no clang, no g++, no Node.js needed)
-cargo build --release -p codeatlas-cli
+cargo build --release -p skellycode-cli
 
 # Wire cleanly into your coding harness (transactional backup + auto-rollback + --dry-run)
-./target/release/codeatlas setup antigravity --dry-run
-./target/release/codeatlas setup antigravity   # or: codex | claude | pi | all
+./target/release/skellycode setup antigravity --dry-run
+./target/release/skellycode setup antigravity   # or: codex | claude | pi | all
 
 # Read-only diagnostics (verifies binary, cache FS, DB + active/stale notes, and full harness wiring)
-./target/release/codeatlas doctor
+./target/release/skellycode doctor
 
 # Safe rollback or removal
-./target/release/codeatlas restore --list
-./target/release/codeatlas uninstall antigravity --dry-run
+./target/release/skellycode restore --list
+./target/release/skellycode uninstall antigravity --dry-run
 ```
 
 ## Dual-Surface Interface (CLI = MCP)
 
 | Operation | CLI Command | MCP Tool |
 | :--- | :--- | :--- |
-| Architectural overview | `codeatlas overview` | `map_overview` |
-| Hybrid code + note search | `codeatlas search "<query>"` | `map_search` |
-| Bounded graph traversal | `codeatlas traverse <entity>` | `map_traverse` |
-| Cross-subsystem bridge | `codeatlas bridge --from A --to B` | `map_bridge` |
-| Hash-anchored domain note | `codeatlas annotate <id> --summary "..." --tag t` | `map_annotate` |
-| On-demand visual map | `codeatlas view [--format html\|mermaid\|compact] [--serve]` | `map_view` |
+| Architectural overview | `skellycode overview` | `skelly_overview` |
+| Hybrid code + note search | `skellycode search "<query>"` | `skelly_search` |
+| Bounded graph traversal | `skellycode traverse <entity>` | `skelly_traverse` |
+| Cross-subsystem bridge | `skellycode bridge --from A --to B` | `skelly_bridge` |
+| Hash-anchored domain note | `skellycode annotate <id> --summary "..." --tag t` | `skelly_annotate` |
+| On-demand visual map | `skellycode view [--format html\|mermaid\|compact] [--serve]` | `skelly_view` |
 
 ### Multi-Machine, Remote & Mobile Commands
 
 ```bash
 # Multi-PC / remote private sync (plain text only, zero repo clutter)
-codeatlas vault init git@github.com:<you>/codeatlas-vault.git
-codeatlas vault sync
+skellycode vault init git@github.com:<you>/skellycode-vault.git
+skellycode vault sync
 
-# Switch a repo to Team Shared (.codeatlas/domains/*.md) or back to Solo
-codeatlas mode team
-codeatlas mode solo
+# Switch a repo to Team Shared (.skellycode/domains/*.md) or back to Solo
+skellycode mode team
+skellycode mode solo
 
 # Secure MCP Streamable HTTP (127.0.0.1 default, Origin 403 check, Bearer 401 auth)
-codeatlas serve --http --port 7879 --allow-host mybox.tailnet.ts.net
+skellycode serve --http --port 7879 --allow-host mybox.tailnet.ts.net
 
 # Optional Tier 2 local CPU model prefetch (29.5 MB pure Rust; 0 MB on Tier 0/1)
-codeatlas models status
-codeatlas models prefetch
+skellycode models status
+skellycode models prefetch
 ```
 
 ## Real Hardware Benchmarks (Intel i5-8250U, 7.5 GiB RAM, Linux NVMe)
@@ -110,8 +110,8 @@ Measured on real massive open-source repositories (schema v5, parser v7, streami
 | Cold index — `rust-lang/rust` (41,833 files, 303k nodes, Tier 2) | **28.4 s** | **754 MB** |
 | Warm no-op index — 0 files changed (`godot` / `rust`) | **62 ms / 449 ms** | **13.7 MB / 37.3 MB** |
 | Incremental 1-file edit + `PostToolUse` hook (`godot` / `k8s` / `rust`) | **0.73 s / 1.47 s / 1.62 s** | **193–334 MB** |
-| Persistent MCP warm `map_overview` / `map_traverse` (`vscode`, `k8s`, `rust`) | **0.5–0.8 ms** | **244–323 MB** |
-| Persistent MCP warm `map_bridge` (`vscode`, `k8s`, `rust`) | **183–322 ms** | **527–604 MB** |
+| Persistent MCP warm `skelly_overview` / `skelly_traverse` (`vscode`, `k8s`, `rust`) | **0.5–0.8 ms** | **244–323 MB** |
+| Persistent MCP warm `skelly_bridge` (`vscode`, `k8s`, `rust`) | **183–322 ms** | **527–604 MB** |
 | Offline ELK.js + SVG HTML generation (`godot` / `rust`, bounded payload) | **0.52 s / 2.14 s** | **2.0–2.5 MB HTML** |
 
 > *Note:* Linux `Max RSS` includes SQLite's read-only `PRAGMA mmap_size` page cache (up to 256 MB on large DBs); private heap during `rust-lang/rust` cold indexing is ~500 MB (~77 MB on 1-file edits). Browser ELK.js Layered orthogonal layout runs off-main-thread in a Blob Web Worker (15–370 ms).

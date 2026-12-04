@@ -21,7 +21,7 @@ function svgEl(tag, attrs = {}, parent = null, text = null) {
 }
 
 async function createOfflineElk() {
-  const b64 = $("codeatlas-elk-worker-gz")?.textContent.trim();
+  const b64 = $("skellycode-elk-worker-gz")?.textContent.trim();
   if (!b64) throw new Error("Missing embedded ELK worker");
   const bin = atob(b64);
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
@@ -122,7 +122,7 @@ class PanZoom {
 }
 
 async function init() {
-  const payload = JSON.parse($("codeatlas-data")?.textContent || "{}");
+  const payload = JSON.parse($("skellycode-data")?.textContent || "{}");
   const nodeById = new Map();
   const childrenBySub = new Map();
   const [dockSubs, mainSubs, chanNodes] = [[], [], []];
@@ -558,7 +558,7 @@ async function init() {
       try {
         const t0 = performance.now();
         layouted = await elk.layout(model.elkGraph);
-        window.__codeatlasLastLayoutMs = Math.round((performance.now() - t0) * 10) / 10;
+        window.__skellycodeLastLayoutMs = Math.round((performance.now() - t0) * 10) / 10;
         layoutCache.set(key, layouted);
       } finally { loading.classList.add("hidden"); }
     }
@@ -601,10 +601,10 @@ async function init() {
   try {
     elk = await createOfflineElk();
     await relayout(true);
-    window.__codeatlasReady = true;
+    window.__skellycodeReady = true;
   } catch (err) {
     loading.innerHTML = `<span style="color:#fb7185">Layout error: ${esc(err.message || err)}</span>`;
-    console.error("CodeAtlas ELK init failed:", err);
+    console.error("SkellyCode ELK init failed:", err);
   }
 }
 

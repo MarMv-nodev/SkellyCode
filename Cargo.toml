@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/codeatlas-core",
-    "crates/codeatlas-parse",
-    "crates/codeatlas-graph",
-    "crates/codeatlas-view",
-    "crates/codeatlas-cli",
+    "crates/skellycode-core",
+    "crates/skellycode-parse",
+    "crates/skellycode-graph",
+    "crates/skellycode-view",
+    "crates/skellycode-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/MarMV/codeatlas"
+repository = "https://github.com/MarMV/skellycode"
 authors = ["MarMV"]
 
 [workspace.dependencies]

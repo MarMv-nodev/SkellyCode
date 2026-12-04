@@ -298,104 +298,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "codeatlas-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "codeatlas-core",
- "codeatlas-graph",
- "codeatlas-parse",
- "codeatlas-view",
- "directories",
- "libc",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml_edit",
-]
-
-[[package]]
-name = "codeatlas-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "directories",
- "libc",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "tempfile",
- "toml",
- "ulid",
-]
-
-[[package]]
-name = "codeatlas-graph"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "codeatlas-core",
- "codeatlas-parse",
- "petgraph",
- "serde",
- "tempfile",
-]
-
-[[package]]
-name = "codeatlas-parse"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "codeatlas-core",
- "ignore",
- "pulldown-cmark",
- "rayon",
- "regex",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "tempfile",
- "toml",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-c",
- "tree-sitter-c-sharp",
- "tree-sitter-cpp",
- "tree-sitter-go",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-php",
- "tree-sitter-python",
- "tree-sitter-ruby",
- "tree-sitter-rust",
- "tree-sitter-typescript",
-]
-
-[[package]]
-name = "codeatlas-view"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "codeatlas-core",
- "flate2",
- "petgraph",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1534,6 +1436,104 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "skellycode-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "directories",
+ "libc",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "skellycode-core",
+ "skellycode-graph",
+ "skellycode-parse",
+ "skellycode-view",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+]
+
+[[package]]
+name = "skellycode-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "directories",
+ "libc",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "toml",
+ "ulid",
+]
+
+[[package]]
+name = "skellycode-graph"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "petgraph",
+ "serde",
+ "skellycode-core",
+ "skellycode-parse",
+ "tempfile",
+]
+
+[[package]]
+name = "skellycode-parse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "ignore",
+ "pulldown-cmark",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "skellycode-core",
+ "tempfile",
+ "toml",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-php",
+ "tree-sitter-python",
+ "tree-sitter-ruby",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+]
+
+[[package]]
+name = "skellycode-view"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "petgraph",
+ "serde",
+ "serde_json",
+ "skellycode-core",
+ "tempfile",
+]
 
 [[package]]
 name = "slab"

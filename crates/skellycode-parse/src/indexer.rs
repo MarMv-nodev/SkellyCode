@@ -1,0 +1,679 @@
+use crate::config_parse::parse_config_file;
+use crate::languages::{FileCategory, classify_file};
+use crate::resolver::{CargoDepRaw, RepoResolutionContext};
+use crate::treesitter::parse_code_file;
+use anyhow::Result;
+use skellycode_core::{
+    SkellyStore, Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
+    ProjectIdentity, ProjectPaths, SymbolCandidate, annotations_fingerprint, cache_root_commit,
+    is_test_entity, load_merged_annotations, subsystem_of,
+};
+use ignore::WalkBuilder;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const STREAMING_CHUNK_SIZE: usize = 4000;
+pub const PARSER_VERSION: &str = "7";
+
+static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+fn parse_pool() -> &'static rayon::ThreadPool {
+    PARSE_POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("rayon thread pool")
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub total_files: usize, pub updated_files: usize, pub removed_files: usize,
+    pub skipped_unchanged: usize, pub elapsed_ms: u128,
+}
+
+struct DiscoveredFile { abs_path: PathBuf, rel_path: String, category: FileCategory, size_bytes: u64, mtime_secs: i64 }
+struct ParsedBundle {
+    file: FileRecord, subsystem: String, nodes: Vec<NodeRecord>, edges: Vec<EdgeRecord>,
+    raw_imports: Vec<String>, raw_calls: Vec<(String, String)>, cargo_deps: Vec<CargoDepRaw>,
+}
+
+fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut go_mods = Vec::new();
+    for e in WalkBuilder::new(root)
+        .hidden(false).git_ignore(true).git_global(true).git_exclude(true)
+        .filter_entry(|e| !matches!(
+            e.file_name().to_string_lossy().as_ref(),
+            ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".skellycode"
+                | "vendor" | "thirdparty" | "third_party"
+        ))
+        .build()
+        .flatten()
+    {
+        if !e.file_type().is_some_and(|ft| ft.is_file()) { continue; }
+        let abs = e.path().to_path_buf();
+        let Ok(rel) = abs.strip_prefix(root) else { continue };
+        let rel_path = rel.to_string_lossy().replace('\\', "/");
+        if e.file_name() == "go.mod" {
+            go_mods.push(rel_path);
+            continue;
+        }
+        let Some(category) = classify_file(&abs) else { continue };
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.len() > MAX_FILE_BYTES { continue; }
+        let mtime_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        files.push(DiscoveredFile { abs_path: abs, rel_path, category, size_bytes: meta.len(), mtime_secs });
+    }
+    (files, go_mods)
+}
+
+fn parse_one(df: &DiscoveredFile, existing: &HashMap<String, (String, u64, i64)>) -> Option<ParsedBundle> {
+    let bytes = fs::read(&df.abs_path).ok()?;
+    if bytes.iter().take(4096).any(|&b| b == 0) { return None; }
+    let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
+    if existing.get(&df.rel_path).is_some_and(|(h, _, _)| h == &hash) { return None; }
+    let source = String::from_utf8_lossy(&bytes);
+    let line_count = source.bytes().filter(|&b| b == b'\n').count() as u32 + u32::from(!source.is_empty() && !source.ends_with('\n'));
+    if bytes.len() > 8_192 && (bytes.len() / (line_count.max(1) as usize)) > 400 { return None; }
+
+    let (lang, subsystem, file_id) = (df.category.language_name().to_string(), subsystem_of(&df.rel_path, false), format!("file:{}", df.rel_path));
+    let fname = df.rel_path.rsplit('/').next().unwrap_or(&df.rel_path);
+    let mut fnode = NodeRecord::simple(&file_id, NodeKind::File, fname, &df.rel_path, &lang, &hash, 0.7, &subsystem);
+    fnode.end_line = line_count.max(1);
+    fnode.is_test = is_test_entity(&df.rel_path, "file", "");
+    let (mut nodes, mut edges, mut raw_imports, mut raw_calls, mut cargo_deps) = (vec![fnode], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+    match df.category {
+        FileCategory::Code(cl) => {
+            let p = parse_code_file(cl, &df.rel_path, &source, &hash, &subsystem);
+            nodes.extend(p.nodes); edges.extend(p.edges); raw_imports = p.raw_imports; raw_calls = p.raw_calls;
+        }
+        FileCategory::Config(cfg) => {
+            let p = parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
+            nodes.extend(p.nodes); edges.extend(p.edges); cargo_deps = p.cargo_deps;
+        }
+    }
+    Some(ParsedBundle {
+        file: FileRecord { path: df.rel_path.clone(), language: lang, content_hash: hash, size_bytes: df.size_bytes, line_count, mtime_secs: df.mtime_secs },
+        subsystem, nodes, edges, raw_imports, raw_calls, cargo_deps,
+    })
+}
+
+fn resolve_bundle(
+    b: ParsedBundle, resolver: &RepoResolutionContext, symbol_candidates: &HashMap<String, Vec<SymbolCandidate>>,
+) -> (FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>) {
+    let file_id = format!("file:{}", b.file.path);
+    let mut edges = b.edges;
+    edges.reserve(b.cargo_deps.len() + b.raw_imports.len() + b.raw_calls.len());
+    let (mut imp_files, mut imp_subs) = (HashSet::new(), HashSet::new());
+
+    for dep in &b.cargo_deps {
+        let meta = format!("cargo {} {}", dep.section, dep.dep_name);
+        if let Some(target) = resolver.resolve_cargo_dep(&b.file.path, dep) {
+            let ek = if dep.section == "dev-dependencies" { EdgeKind::Configures } else { EdgeKind::Imports };
+            edges.push(EdgeRecord::new(&file_id, format!("file:{target}"), ek, Confidence::ResolvedAst, meta));
+        } else {
+            edges.push(EdgeRecord::new(&file_id, format!("ext:crate:{}", dep.dep_name), EdgeKind::Imports, Confidence::ResolvedAst, meta));
+        }
+    }
+    let mut resolved_targets: Vec<String> = Vec::new();
+    for imp in &b.raw_imports {
+        let res = resolver.resolve_import(&b.file.path, &b.file.language, imp);
+        if res.is_empty() {
+            for ext in resolver.external_import_targets(&b.file.language, imp) {
+                edges.push(EdgeRecord::new(&file_id, format!("ext:import:{ext}"), EdgeKind::Imports, Confidence::ResolvedAst, ""));
+            }
+        } else {
+            let meta: String = imp.chars().take(80).collect();
+            for (t, conf) in res {
+                edges.push(EdgeRecord::new(&file_id, format!("file:{t}"), EdgeKind::Imports, conf, &meta));
+                resolved_targets.push(t);
+            }
+        }
+    }
+    for t in &resolved_targets {
+        if let Some(sub) = resolver.file_subsystem.get(t) { imp_subs.insert(sub.as_str()); }
+        imp_files.insert(t.as_str());
+    }
+    let caller_is_test = b.nodes.first().is_some_and(|n| n.is_test);
+    for (caller, callee) in &b.raw_calls {
+        if let Some(target) = symbol_candidates.get(callee)
+            .and_then(|c| resolver.resolve_call(caller, &b.file.path, &b.file.language, &b.subsystem, caller_is_test, &imp_files, &imp_subs, callee, c))
+        {
+            edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
+        }
+    }
+    (b.file, b.nodes, edges)
+}
+
+pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store: &mut SkellyStore) -> Result<IndexStats> {
+    let started = Instant::now();
+    let version_ok = store.get_meta("parser_version")?.as_deref() == Some(PARSER_VERSION);
+    if !version_ok { store.clear_indexed_graph()?; }
+
+    let (discovered, go_mods) = discover_files(&identity.worktree_root);
+    let existing = if version_ok { store.get_indexed_file_meta()? } else { HashMap::new() };
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+
+    let current: HashSet<&str> = discovered.iter().map(|d| d.rel_path.as_str()).collect();
+    let removed_paths: Vec<String> = existing.keys().filter(|p| !current.contains(p.as_str())).cloned().collect();
+
+    // Racy-git safe stat cache: skip reading & hashing unchanged files whose mtime is >= 2s in the past.
+    let candidates: Vec<&DiscoveredFile> = discovered.iter().filter(|df| {
+        match existing.get(&df.rel_path) {
+            Some((_, sz, mt)) if *sz == df.size_bytes && *mt == df.mtime_secs && df.mtime_secs <= now_secs - 2 => false,
+            _ => true,
+        }
+    }).collect();
+
+    // Fast path: 0 candidate changes, 0 removals, parser version already current -> ZERO disk reads, ZERO writes!
+    if candidates.is_empty() && removed_paths.is_empty() && version_ok {
+        let ann_sig = annotations_fingerprint(paths);
+        if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+            store.sync_annotations(&load_merged_annotations(paths))?;
+            store.set_meta("ann_sig", &ann_sig)?;
+        }
+        let total_files = existing.len();
+        return Ok(IndexStats { total_files, updated_files: 0, removed_files: 0, skipped_unchanged: total_files, elapsed_ms: started.elapsed().as_millis() });
+    }
+
+    let is_cold = existing.is_empty();
+    if is_cold && removed_paths.is_empty() {
+        // True streaming 2-pass cold bulk load: drops secondary indexes once, parses and writes
+        // files/nodes/FTS in 4,000-file chunks (freeing heavy NodeRecords after each chunk),
+        // then resolves cross-file imports/calls against compact interned symbol candidates.
+        let meta: Vec<(String, String, String)> = discovered.iter()
+            .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
+            .collect();
+        let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta, &go_mods);
+
+        struct PendingResolve {
+            file_idx: u32,
+            caller_is_test: bool,
+            raw_imports: Vec<String>,
+            raw_calls: Vec<(String, String)>,
+            cargo_deps: Vec<CargoDepRaw>,
+        }
+
+        let mut sym_candidates: HashMap<String, Vec<(String, u32, bool)>> = HashMap::with_capacity(discovered.len() * 3);
+        let mut pending: Vec<PendingResolve> = Vec::with_capacity(discovered.len());
+        let mut next_rid = 1i64;
+        let mut seen_chan_ids: HashSet<String> = HashSet::new();
+        let mut total_updated = 0usize;
+        let empty_existing = HashMap::new();
+
+        store.begin_cold_bulk_load()?;
+        for (chunk_idx, chunk_dfs) in discovered.chunks(STREAMING_CHUNK_SIZE).enumerate() {
+            let base_idx = chunk_idx * STREAMING_CHUNK_SIZE;
+            let parsed_chunk: Vec<(u32, ParsedBundle)> = if chunk_dfs.len() >= 8 {
+                parse_pool().install(|| {
+                    chunk_dfs.par_iter().enumerate()
+                        .filter_map(|(i, df)| parse_one(df, &empty_existing).map(|b| ((base_idx + i) as u32, b)))
+                        .collect()
+                })
+            } else {
+                chunk_dfs.iter().enumerate()
+                    .filter_map(|(i, df)| parse_one(df, &empty_existing).map(|b| ((base_idx + i) as u32, b)))
+                    .collect()
+            };
+            if parsed_chunk.is_empty() { continue; }
+            let (mut files_c, mut nodes_c, mut edges_c) = (Vec::with_capacity(parsed_chunk.len()), Vec::new(), Vec::new());
+            for (fidx, b) in parsed_chunk {
+                total_updated += 1;
+                let caller_is_test = b.nodes.first().is_some_and(|n| n.is_test);
+                for n in &b.nodes {
+                    if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
+                        let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
+                        sym_candidates.entry(short).or_default().push((n.id.clone(), fidx, n.is_test));
+                    }
+                }
+                if !b.cargo_deps.is_empty() || !b.raw_imports.is_empty() || !b.raw_calls.is_empty() {
+                    pending.push(PendingResolve {
+                        file_idx: fidx, caller_is_test,
+                        raw_imports: b.raw_imports, raw_calls: b.raw_calls, cargo_deps: b.cargo_deps,
+                    });
+                }
+                files_c.push(b.file);
+                nodes_c.extend(b.nodes);
+                edges_c.extend(b.edges);
+            }
+            store.insert_cold_nodes_chunk(&files_c, &nodes_c, &edges_c, &mut next_rid, &mut seen_chan_ids)?;
+        }
+
+        let resolve_pending = |p: &PendingResolve| -> Vec<EdgeRecord> {
+            let (rel_path, lang, sub) = &meta[p.file_idx as usize];
+            let file_id = format!("file:{rel_path}");
+            let mut edges = Vec::with_capacity(p.cargo_deps.len() + p.raw_imports.len() + p.raw_calls.len());
+            let (mut imp_files, mut imp_subs) = (HashSet::new(), HashSet::new());
+            for dep in &p.cargo_deps {
+                let m = format!("cargo {} {}", dep.section, dep.dep_name);
+                if let Some(target) = resolver.resolve_cargo_dep(rel_path, dep) {
+                    let ek = if dep.section == "dev-dependencies" { EdgeKind::Configures } else { EdgeKind::Imports };
+                    edges.push(EdgeRecord::new(&file_id, format!("file:{target}"), ek, Confidence::ResolvedAst, m));
+                } else {
+                    edges.push(EdgeRecord::new(&file_id, format!("ext:crate:{}", dep.dep_name), EdgeKind::Imports, Confidence::ResolvedAst, m));
+                }
+            }
+            let mut resolved_targets: Vec<String> = Vec::new();
+            for imp in &p.raw_imports {
+                let res = resolver.resolve_import(rel_path, lang, imp);
+                if res.is_empty() {
+                    for ext in resolver.external_import_targets(lang, imp) {
+                        edges.push(EdgeRecord::new(&file_id, format!("ext:import:{ext}"), EdgeKind::Imports, Confidence::ResolvedAst, ""));
+                    }
+                } else {
+                    let m: String = imp.chars().take(80).collect();
+                    for (t, conf) in res {
+                        edges.push(EdgeRecord::new(&file_id, format!("file:{t}"), EdgeKind::Imports, conf, &m));
+                        resolved_targets.push(t);
+                    }
+                }
+            }
+            for t in &resolved_targets {
+                if let Some(s) = resolver.file_subsystem.get(t) { imp_subs.insert(s.as_str()); }
+                imp_files.insert(t.as_str());
+            }
+            for (caller, callee) in &p.raw_calls {
+                if let Some(target) = sym_candidates.get(callee)
+                    .and_then(|c| resolver.resolve_call_compact(caller, p.file_idx, lang, sub, p.caller_is_test, &imp_files, &imp_subs, callee, c, &meta))
+                {
+                    edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
+                }
+            }
+            edges
+        };
+
+        for p_chunk in pending.chunks(STREAMING_CHUNK_SIZE) {
+            let chunk_edges: Vec<EdgeRecord> = if p_chunk.len() >= 16 {
+                parse_pool().install(|| p_chunk.par_iter().flat_map_iter(&resolve_pending).collect())
+            } else {
+                p_chunk.iter().flat_map(&resolve_pending).collect()
+            };
+            store.insert_cold_edges_chunk(&chunk_edges)?;
+        }
+        drop(pending);
+        drop(sym_candidates);
+        store.finish_cold_bulk_load(identity, PARSER_VERSION)?;
+        cache_root_commit(identity);
+
+        let ann_sig = annotations_fingerprint(paths);
+        let anns = load_merged_annotations(paths);
+        if !anns.is_empty() || store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+            store.sync_annotations(&anns)?;
+            store.set_meta("ann_sig", &ann_sig)?;
+        }
+        let total_files = store.file_count()?;
+        return Ok(IndexStats {
+            total_files, updated_files: total_updated, removed_files: 0,
+            skipped_unchanged: 0, elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    // Parse only candidate files (in parallel when >= 8 files, inline otherwise to avoid pool wake overhead).
+    let changed_all: Vec<ParsedBundle> = if candidates.len() >= 8 {
+        parse_pool().install(|| candidates.par_iter().filter_map(|df| parse_one(df, &existing)).collect())
+    } else {
+        candidates.iter().filter_map(|df| parse_one(df, &existing)).collect()
+    };
+
+    if changed_all.is_empty() && removed_paths.is_empty() && version_ok {
+        let ann_sig = annotations_fingerprint(paths);
+        if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+            store.sync_annotations(&load_merged_annotations(paths))?;
+            store.set_meta("ann_sig", &ann_sig)?;
+        }
+        let total_files = existing.len();
+        return Ok(IndexStats { total_files, updated_files: 0, removed_files: 0, skipped_unchanged: total_files, elapsed_ms: started.elapsed().as_millis() });
+    }
+
+    let total_updated = changed_all.len();
+    let mut changed_all = changed_all;
+
+    // Heal cross-file edges on incremental updates (removed targets, newly added modules, modified exports).
+    if !is_cold {
+        let already: HashSet<String> = changed_all.iter().map(|b| b.file.path.clone())
+            .chain(removed_paths.iter().cloned()).collect();
+        let mut heal_paths: HashSet<String> = HashSet::new();
+
+        if !removed_paths.is_empty() {
+            for p in store.files_referencing_paths(&removed_paths)?.into_iter().take(64) {
+                if !already.contains(&p) { heal_paths.insert(p); }
+            }
+        }
+        let added_paths: Vec<String> = changed_all.iter()
+            .filter(|b| !existing.contains_key(&b.file.path))
+            .map(|b| b.file.path.clone()).collect();
+        if !added_paths.is_empty() {
+            let mut hints: Vec<String> = Vec::new();
+            for ap in &added_paths {
+                if let Some(stem) = Path::new(ap).file_stem().and_then(|s| s.to_str()).filter(|s| s.len() >= 2) {
+                    hints.push(stem.to_ascii_lowercase());
+                }
+                let parent = ap.rfind('/').map(|i| &ap[..i]).unwrap_or("");
+                if let Some(pdir) = parent.rsplit('/').next().filter(|s| s.len() >= 2) {
+                    hints.push(pdir.to_ascii_lowercase());
+                }
+                for entry in ["lib.rs", "main.rs", "mod.rs", "index.ts", "index.js", "__init__.py"] {
+                    let sib = if parent.is_empty() { entry.to_string() } else { format!("{parent}/{entry}") };
+                    if existing.contains_key(&sib) && !already.contains(&sib) {
+                        heal_paths.insert(sib);
+                    }
+                }
+            }
+            if !hints.is_empty() {
+                let mut added_ext = 0usize;
+                for (fpath, ext_dst) in store.files_with_external_imports()? {
+                    if already.contains(&fpath) || heal_paths.contains(&fpath) { continue; }
+                    let low = ext_dst.to_ascii_lowercase();
+                    if hints.iter().any(|h| low.contains(h.as_str())) {
+                        heal_paths.insert(fpath);
+                        added_ext += 1;
+                        if added_ext >= 64 { break; }
+                    }
+                }
+            }
+        }
+        let modified_paths: Vec<String> = changed_all.iter()
+            .filter(|b| existing.contains_key(&b.file.path))
+            .map(|b| b.file.path.clone()).collect();
+        if !modified_paths.is_empty() {
+            let importers = store.direct_importers_of(&modified_paths)?;
+            if importers.len() <= 32 {
+                for p in importers {
+                    if !already.contains(&p) { heal_paths.insert(p); }
+                }
+            }
+        }
+        if !heal_paths.is_empty() {
+            let empty_existing = HashMap::new();
+            for df in discovered.iter().filter(|d| heal_paths.contains(&d.rel_path)) {
+                if let Some(b) = parse_one(df, &empty_existing) {
+                    changed_all.push(b);
+                }
+            }
+        }
+    }
+    let mut finalized = false;
+
+    if !changed_all.is_empty() {
+        let meta: Vec<(String, String, String)> = discovered.iter()
+            .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
+            .collect();
+        let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta, &go_mods);
+        let mut symbol_candidates: HashMap<String, Vec<SymbolCandidate>> = if is_cold {
+            HashMap::with_capacity(changed_all.len() * 4)
+        } else if changed_all.len() <= 32 {
+            // Fast indexed lookup ONLY for callee short names referenced by the small incremental edit.
+            let callees: Vec<&str> = changed_all.iter()
+                .flat_map(|b| b.raw_calls.iter().map(|(_, c)| c.as_str()))
+                .collect::<HashSet<_>>().into_iter().collect();
+            store.load_symbol_candidates_for(&callees)?
+        } else {
+            store.load_symbol_candidates()?
+        };
+
+        if !is_cold {
+            let dirty: HashSet<&str> = changed_all.iter().map(|b| b.file.path.as_str()).chain(removed_paths.iter().map(String::as_str)).collect();
+            for cands in symbol_candidates.values_mut() { cands.retain(|c| !dirty.contains(c.file_path.as_str())); }
+        }
+        for b in &changed_all {
+            for n in &b.nodes {
+                if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
+                    let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
+                    symbol_candidates.entry(short).or_default().push(SymbolCandidate {
+                        id: n.id.clone(), file_path: b.file.path.clone(), language: b.file.language.clone(), subsystem: b.subsystem.clone(), is_test: n.is_test,
+                    });
+                }
+            }
+        }
+
+        if is_cold && changed_all.len() <= STREAMING_CHUNK_SIZE && removed_paths.is_empty() {
+            let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if changed_all.len() >= 16 {
+                parse_pool().install(|| changed_all.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect())
+            } else {
+                changed_all.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect()
+            };
+            let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
+            for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
+            store.apply_cold_bulk_load(identity, PARSER_VERSION, &all_files, &all_nodes, &all_edges)?;
+            finalized = true;
+        } else {
+            let mut iter = changed_all.into_iter();
+            let mut removed_pending = removed_paths.clone();
+            loop {
+                let chunk: Vec<ParsedBundle> = iter.by_ref().take(STREAMING_CHUNK_SIZE).collect();
+                if chunk.is_empty() { break; }
+
+                let existing_dirty: Vec<String> = removed_pending.drain(..)
+                    .chain(chunk.iter().filter(|b| existing.contains_key(&b.file.path)).map(|b| b.file.path.clone()))
+                    .collect();
+                let dirty_refs: Vec<&str> = existing_dirty.iter().map(String::as_str).collect();
+
+                let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if chunk.len() >= 16 {
+                    parse_pool().install(|| chunk.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect())
+                } else {
+                    chunk.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect()
+                };
+
+                let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
+                for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
+                store.apply_indexed_batch(&dirty_refs, &all_files, &all_nodes, &all_edges)?;
+            }
+        }
+    } else if !removed_paths.is_empty() {
+        let dirty_refs: Vec<&str> = removed_paths.iter().map(String::as_str).collect();
+        store.apply_indexed_batch(&dirty_refs, &[], &[], &[])?;
+    }
+
+    if !finalized { store.finalize_index(identity, PARSER_VERSION)?; }
+    cache_root_commit(identity);
+
+    let ann_sig = annotations_fingerprint(paths);
+    let anns = load_merged_annotations(paths);
+    if !anns.is_empty() || store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
+        store.sync_annotations(&anns)?;
+        store.set_meta("ann_sig", &ann_sig)?;
+    }
+
+    let total_files = store.file_count()?;
+    Ok(IndexStats {
+        total_files, updated_files: total_updated, removed_files: removed_paths.len(),
+        skipped_unchanged: total_files.saturating_sub(total_updated), elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skellycode_core::{resolve_project_identity, resolve_project_paths};
+
+    fn open_test_repo(tmp: &Path, name: &str, files: &[(&str, &str)]) -> (ProjectIdentity, ProjectPaths, SkellyStore) {
+        let root = tmp.join(name);
+        for (rel, body) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let id = resolve_project_identity(&root).unwrap();
+        let mut paths = resolve_project_paths(&id).unwrap();
+        paths.db_path = tmp.join(format!("{name}.db"));
+        paths.solo_data_dir = tmp.join(format!("{name}_solo"));
+        let store = SkellyStore::open(&paths.db_path).unwrap();
+        (id, paths, store)
+    }
+
+    #[test]
+    fn indexes_polyglot_repo_incrementally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "demo", &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\n"),
+            ("src/foliage.rs", "/// Controls grass bending\npub struct FoliageSystem;\nimpl FoliageSystem { pub fn bend_grass(&self) { update_wind(); } }\nfn update_wind() {}\n"),
+            ("src/helper.py", "class VehicleTracker:\n    def compute_speed(self): return 42\n"),
+            ("src/engine.cpp", "#include \"foliage.h\"\nclass VehiclePhysics { public: void UpdateVelocity() { Emit(\"VehicleNearFoliage\"); } };\n"),
+            ("src/grass_bend.hlsl", "uniform float4 FoliageBendVector;\nvoid BendGrassMain() {}\n"),
+        ]);
+        let s1 = index_repository(&id, &paths, &mut store).unwrap();
+        assert_eq!((s1.total_files, s1.updated_files), (5, 5));
+        let s2 = index_repository(&id, &paths, &mut store).unwrap();
+        assert_eq!((s2.updated_files, s2.skipped_unchanged), (0, 5));
+        for q in ["VehiclePhysics", "VehicleNearFoliage", "FoliageBendVector"] {
+            assert!(!store.search(q, None, None, 5).unwrap().is_empty());
+        }
+        fs::write(id.worktree_root.join("src/vendor.bundle.js"), "function noise(){}").unwrap();
+        fs::write(id.worktree_root.join("src/packed.js"), format!("function minNoise(){{}} {}", "a=1;".repeat(3000))).unwrap();
+        assert_eq!(index_repository(&id, &paths, &mut store).unwrap().total_files, 5);
+        assert!(store.search("minNoise", None, None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolves_rust_workspace_multiline_js_and_blocks_bogus_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "ws_demo", &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/core-lib\", \"crates/cli-app\"]\n[workspace.dependencies]\ncore-lib = { path = \"crates/core-lib\" }\n"),
+            ("crates/core-lib/Cargo.toml", "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n"),
+            ("crates/core-lib/src/lib.rs", "pub mod store;\npub use store::Store;\npub fn boot() { run(); }\n"),
+            ("crates/core-lib/src/store.rs", "pub struct Store;\nimpl Store { pub fn open() -> Self { Self } pub fn render(&self) {} }\n"),
+            ("crates/cli-app/Cargo.toml", "[package]\nname = \"cli-app\"\nversion = \"0.1.0\"\n[dependencies]\ncore-lib = { workspace = true }\n"),
+            ("crates/cli-app/src/main.rs", "use core_lib::Store;\npub fn run() { let s = Store::open(); s.render(); }\n"),
+            ("web/src/util.js", "export function formatLabel(x) { return String(x); }\n"),
+            ("web/src/app.js", "import {\n  formatLabel\n} from './util';\nfunction init() { open(); render(); formatLabel('hi'); }\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, edges) = store.export_graph_snapshot().unwrap();
+        assert!(edges.iter().any(|e| e.src_id == "file:crates/cli-app/Cargo.toml" && e.dst_id == "file:crates/core-lib/src/lib.rs" && e.kind == "imports"));
+        assert!(edges.iter().any(|e| e.src_id == "file:crates/cli-app/src/main.rs" && e.dst_id.starts_with("file:crates/core-lib/src/") && e.kind == "imports"));
+        assert!(edges.iter().any(|e| e.src_id == "file:crates/core-lib/src/lib.rs" && e.dst_id == "file:crates/core-lib/src/store.rs" && e.kind == "imports"));
+        assert!(edges.iter().any(|e| e.src_id == "file:web/src/app.js" && e.dst_id == "file:web/src/util.js" && e.kind == "imports"));
+        assert!(!edges.iter().any(|e| e.src_id.contains("core-lib") && e.dst_id.contains("cli-app")));
+        assert!(!edges.iter().any(|e| e.src_id.contains("web/") && e.dst_id.contains("crates/")));
+    }
+
+    #[test]
+    fn extracts_tsx_arrow_components_and_calls_and_deprioritizes_rust_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "tsx_demo", &[
+            ("src/util.ts", "export const formatNote = (n: number): string => String(n);\n"),
+            ("src/App.tsx", "import { formatNote } from './util';\nexport const App: React.FC = () => { return formatNote(60); };\n"),
+            ("src/lib.rs", "pub fn prod_fn() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn prod_fn_unit_test() {}\n}\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        assert!(nodes.iter().any(|n| n.id == "sym:src/App.tsx#App" && n.kind == "callable"));
+        assert!(nodes.iter().any(|n| n.id == "sym:src/util.ts#formatNote" && n.kind == "callable"));
+        assert!(edges.iter().any(|e| e.src_id == "sym:src/App.tsx#App" && e.dst_id == "sym:src/util.ts#formatNote" && e.kind == "calls"));
+        let prod = nodes.iter().find(|n| n.id == "sym:src/lib.rs#prod_fn").unwrap();
+        let test = nodes.iter().find(|n| n.id == "sym:src/lib.rs#prod_fn_unit_test").unwrap();
+        assert!(prod.rank_score > test.rank_score);
+    }
+
+    #[test]
+    fn avoids_go_import_block_duplication_ts_export_false_imports_and_ranks_prod_above_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "poly_fixes", &[
+            ("go.mod", "module example.com/demo\n"),
+            ("main.go", "package main\nimport (\n\t\"fmt\"\n\t\"example.com/demo/sub\"\n)\nfunc EngineRoute() { fmt.Println(sub.Helper()) }\n"),
+            ("sub/sub.go", "package sub\nfunc Helper() int { return 1 }\n"),
+            ("main_test.go", "package main\nfunc TestEngineRouteMiddleware() {}\n"),
+            ("web/mount.ts", "export const createMount = (x: string) => { /* strips prefix from url */ return x; };\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, edges) = store.export_graph_snapshot().unwrap();
+        // Go: must NOT emit a duplicate `import ( ...` block edge
+        assert!(!edges.iter().any(|e| e.dst_id.starts_with("ext:import:import (")));
+        assert!(edges.iter().any(|e| e.src_id == "file:main.go" && e.dst_id == "file:sub/sub.go" && e.kind == "imports"));
+        // TS: must NOT treat `export const ... /* from */` as an import
+        assert!(!edges.iter().any(|e| e.src_id == "file:web/mount.ts" && e.kind == "imports"));
+        // Search: production `EngineRoute` must outrank `TestEngineRouteMiddleware`
+        let hits = store.search("EngineRoute", None, None, 5).unwrap();
+        assert_eq!(hits[0].name, "EngineRoute");
+    }
+
+    #[test]
+    fn resolves_rust_sibling_reexports_and_skips_internal_super_ext_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "rust_reexport", &[
+            ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", "pub mod store;\npub use store::Store;\nuse anyhow::Result;\n"),
+            ("src/store.rs", "pub struct Store;\npub fn open_store() -> Store { Store }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_store() { let _ = open_store(); }\n}\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        assert!(edges.iter().any(|e| e.src_id == "file:src/lib.rs" && e.dst_id == "file:src/store.rs" && e.kind == "imports"));
+        assert!(!edges.iter().any(|e| e.dst_id.contains("use super") || e.dst_id.contains("pub use store")), "bogus ext imports: {edges:?}");
+        assert!(edges.iter().any(|e| e.src_id == "file:src/lib.rs" && e.dst_id == "ext:import:anyhow"));
+        let test_fn = nodes.iter().find(|n| n.id == "sym:src/store.rs#checks_store").unwrap();
+        let prod_fn = nodes.iter().find(|n| n.id == "sym:src/store.rs#open_store").unwrap();
+        assert!(test_fn.is_test && !prod_fn.is_test);
+    }
+
+    #[test]
+    fn incremental_updates_heal_added_deleted_and_renamed_cross_file_edges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "inc_heal", &[
+            ("Cargo.toml", "[package]\nname = \"heal\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", "pub mod helper;\npub fn entry() { helper::run_v1(); helper::run_v2(); }\n"),
+        ]);
+        // Initial index BEFORE src/helper.rs exists
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e0) = store.export_graph_snapshot().unwrap();
+        assert!(!e0.iter().any(|e| e.dst_id == "file:src/helper.rs"));
+
+        // Add src/helper.rs -> src/lib.rs must heal import + call to run_v1
+        fs::write(id.worktree_root.join("src/helper.rs"), "pub fn run_v1() {}\n").unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e1) = store.export_graph_snapshot().unwrap();
+        assert!(e1.iter().any(|e| e.src_id == "file:src/lib.rs" && e.dst_id == "file:src/helper.rs" && e.kind == "imports"), "edges: {e1:?}");
+        assert!(e1.iter().any(|e| e.src_id == "sym:src/lib.rs#entry" && e.dst_id == "sym:src/helper.rs#run_v1" && e.kind == "calls"), "edges: {e1:?}");
+
+        // Rename run_v1 -> run_v2 in src/helper.rs -> stale edge removed, new call edge healed
+        fs::write(id.worktree_root.join("src/helper.rs"), "pub fn run_v2() {}\n").unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e2) = store.export_graph_snapshot().unwrap();
+        assert!(!e2.iter().any(|e| e.dst_id == "sym:src/helper.rs#run_v1"), "stale call remained: {e2:?}");
+        assert!(e2.iter().any(|e| e.src_id == "sym:src/lib.rs#entry" && e.dst_id == "sym:src/helper.rs#run_v2" && e.kind == "calls"), "edges: {e2:?}");
+
+        // Delete src/helper.rs -> zero dangling edges pointing to src/helper.rs
+        fs::remove_file(id.worktree_root.join("src/helper.rs")).unwrap();
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (_, e3) = store.export_graph_snapshot().unwrap();
+        assert!(!e3.iter().any(|e| e.dst_id.contains("src/helper.rs")), "dangling edges remained: {e3:?}");
+    }
+
+    #[test]
+    fn resolves_ts_esm_js_imports_jsonc_tsconfig_multi_gomod_skips_vendor_and_blocks_test_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "massive_poly", &[
+            // TS ESM .js -> .ts + JSONC tsconfig with comments & trailing commas
+            ("tsconfig.json", "{\n  // JSONC comment\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": { \"@base/*\": [\"src/base/*\"], },\n  },\n}\n"),
+            ("src/base/uri.ts", "export class URI {}\n"),
+            ("src/editor/app.ts", "import { URI } from '../base/uri.js';\nimport { URI as U2 } from '@base/uri.js';\nimport assert from 'assert';\nexport function runApp() { return Promise.resolve().then(() => new URI()); }\n"),
+            ("src/editor/lazy.ts", "export class Lazy { then() {} }\n"),
+            // Multi-go.mod (kubernetes staging style) + vendor noise
+            ("go.mod", "module k8s.io/kubernetes\n"),
+            ("staging/src/k8s.io/apimachinery/go.mod", "module k8s.io/apimachinery\n"),
+            ("staging/src/k8s.io/apimachinery/pkg/meta/meta.go", "package meta\ntype ObjectMeta struct{}\n"),
+            ("pkg/scheduler/sched.go", "package scheduler\nimport (\n\t\"fmt\"\n\tmetav1 \"k8s.io/apimachinery/pkg/meta\"\n)\nfunc Schedule() { var xs []int; xs = append(xs, 1); fmt.Println(xs, metav1.ObjectMeta{}) }\n"),
+            ("pkg/scheduler/sched_test.go", "package scheduler\nfunc Fatalf() {}\nfunc append() {}\n"),
+            ("vendor/github.com/ext/lib.go", "package ext\nfunc VendorNoise() {}\n"),
+            ("thirdparty/sdl/memcpy.c", "void memcpy() {}\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+        // vendor/ and thirdparty/ must be excluded
+        assert!(!nodes.iter().any(|n| n.path.starts_with("vendor/") || n.path.starts_with("thirdparty/")), "vendor/thirdparty leaked!");
+        // TS ESM .js -> .ts resolved
+        assert!(edges.iter().any(|e| e.src_id == "file:src/editor/app.ts" && e.dst_id == "file:src/base/uri.ts" && e.kind == "imports"), "TS .js->.ts not resolved: {edges:?}");
+        // External TS import normalized cleanly
+        assert!(edges.iter().any(|e| e.src_id == "file:src/editor/app.ts" && e.dst_id == "ext:import:assert"), "TS ext import not normalized: {edges:?}");
+        // Multi-go.mod resolved
+        assert!(edges.iter().any(|e| e.src_id == "file:pkg/scheduler/sched.go" && e.dst_id == "file:staging/src/k8s.io/apimachinery/pkg/meta/meta.go" && e.kind == "imports"), "multi-go.mod not resolved: {edges:?}");
+        // Generic calls (then, append) and test-file targets (Fatalf) must NOT produce bogus call edges from prod code
+        assert!(!edges.iter().any(|e| e.src_id == "sym:src/editor/app.ts#runApp" && e.dst_id.contains("Lazy::then")));
+        assert!(!edges.iter().any(|e| e.src_id == "sym:pkg/scheduler/sched.go#Schedule" && e.dst_id.contains("sched_test.go")));
+    }
+}
