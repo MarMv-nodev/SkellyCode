@@ -78,5 +78,6 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 ## 5. Estado actual (2026-12-01)
 
-- **Versión:** `0.1.0` (endurecimiento para repos masivos en rama `dogfooding_massive_repos_updates`, pendiente de confirmación del usuario para fusionar a `main` y reinstalar `~/.local/bin/codeatlas`).
-- **Verificación:** `cargo test --workspace` (**63/63 tests en verde**, 0 warnings), dogfooding verificado en 4 repositorios masivos reales (`microsoft/vscode`, `godotengine/godot`, `kubernetes/kubernetes`, `rust-lang/rust` — hasta 41,833 archivos / 303k nodos), `codeatlas doctor` en `[OK]` completo y notas de dominio activas en `~/.local/share/codeatlas/`.
+- **Versión:** `0.1.0` (binario release con endurecimiento para repos masivos instalado atómicamente en `~/.local/bin/codeatlas` y plugin Antigravity actualizado vía `codeatlas setup antigravity`).
+- **Ramas:** cambios de `dogfooding_massive_repos_updates` integrados en `main` mediante fast-forward (worktree conservado).
+- **Verificación:** `cargo test --workspace` (**63/63 tests en verde**, 0 warnings), dogfooding verificado en 4 repositorios masivos reales (`microsoft/vscode`, `godotengine/godot`, `kubernetes/kubernetes`, `rust-lang/rust` — hasta 41,833 archivos / 303k nodos), `codeatlas doctor` en `[OK]` completo y notas de dominio activas (6 activas / 0 stale) en `~/.local/share/codeatlas/`.

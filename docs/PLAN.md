@@ -24,7 +24,7 @@
 ## 2. Despliegue y cierre
 
 - [x] **Instalar binario `v0.1` inicial y dogfooding de anotaciones:** completado en `main` (`50f40dd`).
-- [ ] **Integrar `dogfooding_massive_repos_updates` en `main` y reinstalar `~/.local/bin/codeatlas`:** listo y verificado (**63/63 tests**, 0 warnings); pendiente confirmación del usuario.
+- [x] **Integrar `dogfooding_massive_repos_updates` en `main` y reinstalar `~/.local/bin/codeatlas`:** fusionado por fast-forward a `main`, binario instalado atómicamente en `~/.local/bin/codeatlas` y plugin Antigravity refrescado (`63/63 tests`, `codeatlas doctor` `[OK]`).
 
 ---
 
