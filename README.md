@@ -7,7 +7,7 @@
 - **Agent-first, zero boilerplate:** Fixed opinionated 4-level graph schema exposed through **6 orthogonal tools** (CLI = MCP `stdio` = MCP `Streamable HTTP`) so agents never waste tokens grepping blindly or inventing mapping scripts.
 - **Scales adaptively from 15 files to 200k+ files:**
   - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens), zero embeddings.
-  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + transient `petgraph` (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
+  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
   - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + lazy one-time download of a 29.5 MB pure-Rust static Model2Vec model (`minishlab/potion-base-8M`) fused with BM25 via Reciprocal Rank Fusion (RRF).
 - **Zero-touch agent automation:**
   - Persistent MCP servers keep a warm `RepoSessionCache` guarded by Linux `inotify` + SQLite WAL + `config.toml`/annotation fingerprinting (0 ms staleness on edits, instant warm queries).

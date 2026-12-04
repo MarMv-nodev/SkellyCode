@@ -32,6 +32,7 @@
 
 - [x] Corregir el flag inexistente `--quiet` en `.devcontainer/devcontainer.json` (`2cb6be4`).
 - [x] Re-medir benchmarks en hardware objetivo con repos masivos reales y actualizar la tabla de `README.md`.
+- [ ] **Evolución de embeddings Tier 2 (calidad código + español manteniendo velocidad Model2Vec cero-C++):** añadir decodificación `F16` + campo configurable `embeddings_model` en `config.toml` para habilitar `minishlab/potion-code-16M-v2` (31 MB, CoIR 43.36 híbrido); evaluar/construir un modelo Model2Vec destilado + *fine-tuned* (`model2vec` + `tokenlearn` a partir de `google/embeddinggemma-2` o base multilingüe ES+EN+Código en ~32–50 MB `F16`) y soporte opcional Unigram (`potion-multilingual-128M`), validado con benchmark bilingüe español ↔ código en hardware objetivo.
 - [ ] Evaluar wiring de hooks nativos en `Claude Code` (`~/.claude/settings.json`) y confirmar ruta estándar de reglas globales en `Pi`.
 - [ ] Preparar publicación de release `v0.1.0` con binarios precompilados vía `cargo-dist`.
 
