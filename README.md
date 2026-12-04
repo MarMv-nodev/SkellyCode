@@ -43,11 +43,11 @@ flowchart TD
 
 ## Project Structure & Living Docs
 
-- `crates/codeatlas-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v4), tokenizer, redaction, 3-tier annotations, Vault sync, and Model2Vec+RRF embeddings.
-- `crates/codeatlas-parse`: Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v6), workspace-aware import/call resolver, and self-healing incremental indexer.
-- `crates/codeatlas-graph`: Transient `petgraph` analytics (PageRank, $k$-core, subsystem anchoring) and hub-damped cross-subsystem `bridge`.
-- `crates/codeatlas-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction), vertical Mermaid renderer, and offline ELK.js + SVG viewer.
-- `crates/codeatlas-cli`: Unified CLI, stdio & Streamable HTTP MCP servers, `inotify` session cache, lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
+- `crates/codeatlas-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v5), tokenizer, redaction, 3-tier annotations, Vault sync, and cached Model2Vec+RRF embeddings.
+- `crates/codeatlas-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, and true 2-pass streaming incremental indexer.
+- `crates/codeatlas-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem `bridge` with production-first anchor resolution.
+- `crates/codeatlas-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and offline ELK.js + SVG viewer.
+- `crates/codeatlas-cli`: Unified CLI, stdio & Streamable HTTP MCP servers, dynamic `inotify` session cache, non-blocking `flock` lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
 - `skills/codeatlas/SKILL.md` & `devcontainer-feature/codeatlas/`: Canonical agent skill and Dev Container feature.
 - Living docs: [docs/CONTEXTO.md](docs/CONTEXTO.md) (architecture, invariants & technical decisions) and [docs/PLAN.md](docs/PLAN.md) (milestones, checklist & roadmap).
 
@@ -99,19 +99,22 @@ codeatlas models status
 codeatlas models prefetch
 ```
 
-## Real Hardware Benchmarks (Intel i5-8250U, 7.5 GiB RAM, Linux)
+## Real Hardware Benchmarks (Intel i5-8250U, 7.5 GiB RAM, Linux NVMe)
 
-| Workload | Measured Time | Peak RSS RAM |
+Measured on real massive open-source repositories (schema v5, parser v7, streaming 2-pass cold load, compact CSR analytics & bridge, dynamic `inotify` MCP session cache):
+
+| Workload | Measured Time | Peak RSS RAM* |
 | :--- | ---: | ---: |
-| Cold index — 5,053 polyglot files (16,961 nodes, Tier 2) | **16.7 s** | **50.8 MB** |
-| Incremental index — 1 file edited + full `petgraph` analytics | **224 ms** *(70 ms parse)* | **40.4 MB** |
-| Incremental no-op — 0 files changed (5,053 files) | **56 ms** | **18.2 MB** |
-| `bridge` query across 5,053 files (`sub_00` ↔ `sub_49`) | **107 ms** | **31.5 MB** |
-| Offline ELK.js + SVG HTML generation (741 KB output) | **40 ms** | **12.4 MB** |
-| Browser ELK.js Layered orthogonal layout (Blob Web Worker) | **15–370 ms** *(warm: 15–27 ms)* | Off-main-thread |
-| Pure-Rust Model2Vec (`potion-base-8M`, 29.5 MB) — 1,000 cards | **813 ms** *(debug)* | **84.9 MB** |
+| Cold index — `godotengine/godot` (4,623 files, 73k nodes, Tier 1) | **15.4 s** | **377 MB** |
+| Cold index — `kubernetes/kubernetes` (22,522 files, 201k nodes, Tier 2) | **26.1 s** | **646 MB** |
+| Cold index — `rust-lang/rust` (41,833 files, 303k nodes, Tier 2) | **28.4 s** | **754 MB** |
+| Warm no-op index — 0 files changed (`godot` / `rust`) | **62 ms / 449 ms** | **13.7 MB / 37.3 MB** |
+| Incremental 1-file edit + `PostToolUse` hook (`godot` / `k8s` / `rust`) | **0.73 s / 1.47 s / 1.62 s** | **193–334 MB** |
+| Persistent MCP warm `map_overview` / `map_traverse` (`vscode`, `k8s`, `rust`) | **0.5–0.8 ms** | **244–323 MB** |
+| Persistent MCP warm `map_bridge` (`vscode`, `k8s`, `rust`) | **183–322 ms** | **527–604 MB** |
+| Offline ELK.js + SVG HTML generation (`godot` / `rust`, bounded payload) | **0.52 s / 2.14 s** | **2.0–2.5 MB HTML** |
 
-> *Note:* Table reflects the measured v0.1 baseline prior to cold bulk-load + persistent `inotify` MCP session cache (`64aad39`) and schema v4 (`dcf1451`). Updated hardware re-benchmarks are tracked in [docs/PLAN.md](docs/PLAN.md).
+> *Note:* Linux `Max RSS` includes SQLite's read-only `PRAGMA mmap_size` page cache (up to 256 MB on large DBs); private heap during `rust-lang/rust` cold indexing is ~500 MB (~77 MB on 1-file edits). Browser ELK.js Layered orthogonal layout runs off-main-thread in a Blob Web Worker (15–370 ms).
 
 ## License
 

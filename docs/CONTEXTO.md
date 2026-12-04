@@ -12,24 +12,24 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 - **`crates/codeatlas-core`**: núcleo del motor.
   - Identidad portable de proyecto sin subprocesos `git` en estado estable (`identity.rs`).
-  - Almacén SQLite WAL + FTS5 **schema v4** (`store.rs`), modelo compartido (`model.rs`), tokenizador `camelCase`/`snake_case` (`tokenizer.rs`).
+  - Almacén SQLite WAL + FTS5 **schema v5** (`store.rs`, sin índices redundantes `idx_edges_src`/`idx_edges_kind`, con índice parcial `idx_edges_ext_imports`), modelo compartido (`model.rs`, `subsystem_of` para monorepos masivos), tokenizador `camelCase`/`snake_case` (`tokenizer.rs`).
   - Redacción automática de secretos y bloques `<private>...</private>` (`redact.rs`).
   - Persistencia de anotaciones en 3 capas (`notes.rs`) y sincronización privada multi-máquina **CodeAtlas Vault** con merge determinista por reloj de Lamport (`vault.rs`).
-  - Embeddings locales opcionales en Rust puro (`minishlab/potion-base-8M`) + Reciprocal Rank Fusion para repos Tier 2 (`embeddings.rs`).
-- **`crates/codeatlas-parse`**: indexación y resolución estática (**parser v6**).
-  - Descubrimiento respetando `.gitignore` (`indexer.rs`), clasificación de 13 lenguajes + configs/infra/shaders (`languages.rs`).
-  - Extracción AST con Tree-sitter (`treesitter.rs`) incluyendo visibilidad (`is_public`) y detección de tests (`is_test`), además de parsers nativos para `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile` y shaders HLSL/GLSL/WGSL (`config_parse.rs`).
-  - Resolución de imports por workspace/módulo y resolución de llamadas acotada por imports (`resolver.rs`).
-  - Indexado incremental con poda de aristas internas colgantes y sanación de referencias entre archivos al añadir, renombrar o borrar módulos (`indexer.rs`).
+  - Embeddings locales opcionales en Rust puro (`minishlab/potion-base-8M`) con caché en proceso (`load_or_download_cached`), similitud coseno zero-alloc sobre BLOBs LE (`cosine_similarity_le_bytes`) y Reciprocal Rank Fusion filtrada por `scope`/`kind`/`is_test` para repos Tier 2 (`embeddings.rs`).
+- **`crates/codeatlas-parse`**: indexación y resolución estática (**parser v7**).
+  - Descubrimiento respetando `.gitignore` y excluyendo `vendor/`, `thirdparty/`, `third_party/` (`indexer.rs`), clasificación de 13 lenguajes + configs/infra/shaders (`languages.rs`).
+  - Extracción AST iterativa sin riesgo de stack-overflow ni pánicos UTF-8 con Tree-sitter (`treesitter.rs`) incluyendo visibilidad (`is_public`) y detección de tests (`is_test`), además de parsers nativos para `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile` y shaders HLSL/GLSL/WGSL (`config_parse.rs`).
+  - Resolución de imports por workspace/módulo (incluyendo TS NodeNext/ESM `.js`→`.ts`, `tsconfig.json` JSONC y multi-`go.mod`) y resolución de llamadas acotada por imports con `GENERIC_CALLS` ampliado y bloqueo de llamadas producción→test (`resolver.rs`).
+  - Carga masiva en frío streaming en 2 pasos (bloques de 4,000 archivos con candidatos internados por `file_idx`) e indexado incremental con poda de aristas colgantes y sanación entre archivos (`indexer.rs`).
 - **`crates/codeatlas-graph`**: analítica y localización entre subsistemas.
-  - `TransientGraph` sobre `petgraph`: PageRank en CSR, $k$-core, anclaje estricto de subsistemas y penalización de nodos de test (`analytics.rs`).
-  - `bridge`: Dijkstra amortiguado por hubs para conectar conceptos distantes (código, eventos, env, shaders) o proponer el sustrato arquitectónico compartido más cercano (`bridge.rs`).
+  - Analítica CSR compacta en memoria sin `DiGraph`/`String` por arista (PageRank, $k$-core, persistencia por `rowid` SQLite y penalización `0.15x` en nodos de test) (`analytics.rs`).
+  - `bridge`: `TransientGraph` compacto (`BridgeNodeLite` + `CompactEdge` de 2 bytes), selección de anclas producción-primero y Dijkstra amortiguado por hubs (`bridge.rs`).
 - **`crates/codeatlas-view` + `viewer/`**: visualización bajo demanda.
-  - Proyección determinista en 4 etapas: filtrado de canales cross-subsystem, exclusión de `[dev-dependencies]` y archivos de test del backbone de producción, condensación SCC + reducción transitiva, y clasificación de roles/dock (`lib.rs`).
+  - Proyección determinista en 4 etapas: filtrado de canales cross-subsystem, exclusión de `[dev-dependencies]` y archivos de test del backbone de producción, priorización de archivos de producción y acotado de aristas serializadas en HTML, condensación SCC + reducción transitiva, y clasificación de roles/dock (`lib.rs`).
   - Renderizado Mermaid vertical (`flowchart TD`, ≤ 25 nodos) y HTML autocontenido offline con **ELK.js** (Blob Web Worker) + SVG puro (`viewer/src/app.js`).
 - **`crates/codeatlas-cli`**: punto de entrada y superficie operativa.
   - CLI `clap` (`main.rs`), servidor MCP `stdio` (`mcp.rs`) y `Streamable HTTP` seguro con guardrails `Origin` 403 y `Bearer` 401 (`http_mcp.rs`).
-  - Caché de sesión caliente `RepoSessionCache` con `DirWatcher` (`inotify` en Linux) y manejo de hooks de ciclo de vida (`ops.rs`).
+  - Caché de sesión caliente `RepoSessionCache` con `DirWatcher` dinámico (`inotify` hasta 8,192 dirs según `max_user_watches`, preservando cachés en no-ops), `IndexLock` (`flock`) no bloqueante para hooks y analítica incremental diferida en repos Tier 2 (`ops.rs`).
   - Instalación/desinstalación transaccional con respaldo y rollback automático (`setup.rs`) y diagnóstico solo-lectura (`doctor.rs`).
 - **`skills/codeatlas/SKILL.md`**: skill canónica embebida en el binario para todos los harnesses.
 - **`.devcontainer/` y `devcontainer-feature/codeatlas/`**: soporte para Dev Containers / Codespaces.
@@ -38,10 +38,10 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 ## 3. Modelo de datos, persistencia e invariantes clave
 
-- **Esquema SQLite v4 (`user_version = 4`, `PARSER_VERSION = "6"`):**
-  - `nodes` almacena `is_test` e `is_public` explícitos; `search_fts.rowid` está ligado 1:1 a `nodes.rowid` para borrados $O(\log N)$.
-  - `dir:*` calcula hashes recursivos por subárbol con límite de ruta exacto (`path = ?1 OR path LIKE '?1/%'`) para que editar archivos anidados marque `[STALE]` a sus directorios padre.
-  - `finalize_index` y `apply_incremental_update` podan aristas internas colgantes (`file:%`, `sym:%`) cuyos destinos ya no existan en `nodes`.
+- **Esquema SQLite v5 (`user_version = 5`, `PARSER_VERSION = "7"`):**
+  - `nodes` almacena `is_test` e `is_public` explícitos; `search_fts.rowid` está ligado 1:1 a `nodes.rowid` para borrados $O(\log N)$. `edges` omite `idx_edges_src` (redundante con PK `(src_id, dst_id, kind)`) y usa índice parcial `idx_edges_ext_imports`.
+  - `dir:*` calcula hashes recursivos por subárbol con límite de ruta exacto (`path = ?1 OR path LIKE '?1/%'`) para que editar archivos anidados marque `[STALE]` a sus directorios padre. En repos grandes (`total_dirs > max_dirs` sin outlines), `overview` agrega por módulo arquitectónico (`subsystem_of`) priorizando módulos de código y directorios anotados sobre dotdirs/tests.
+  - `finalize_index` y `apply_incremental_update` podan aristas internas colgantes (`file:%`, `sym:%`) cuyos destinos ya no existan en `nodes`. `traverse` acota lecturas por nodo y evita expandir mega-hubs (`in_degree > 250`) a profundidad 2+.
 - **Identidad y aislamiento estricto:**
   - Prioridad de `project_id`: `explicit_override` (`.codeatlas/project.toml` o `git config codeatlas.projectId`) → `remote_url` normalizada → `root_commit` (cacheado en `~/.cache/codeatlas/root-commits/` para 0 subprocesos `git` en estado estable) → `local_git_ulid` → `local_dir_hash`.
   - Caché derivada siempre fuera de Git: `~/.cache/codeatlas/projects/<project-id>/worktrees/<wt-hash>/graph.db`, con detección `statfs(2)` para relocalizar automáticamente fuera de NFS/SMB/FUSE/9P.
@@ -78,6 +78,5 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 ## 5. Estado actual (2026-12-01)
 
-- **Versión:** `0.1.0` (binario release instalado en `~/.local/bin/codeatlas` y plugin Antigravity actualizado vía `codeatlas setup antigravity`).
-- **Ramas:** cambios integrados en `main` mediante fast-forward desde el worktree `agent_map_automation_check` (worktree conservado a petición del usuario).
-- **Verificación:** `cargo test --workspace` (**48/48 tests en verde**, 0 warnings), `codeatlas doctor` en `[OK]` completo y dogfooding activo con **6 notas de dominio activas / 0 stale** en `~/.local/share/codeatlas/` (`codeatlas-core`, `codeatlas-parse`, `codeatlas-graph`, `codeatlas-view`, `codeatlas-cli`, `viewer`).
+- **Versión:** `0.1.0` (endurecimiento para repos masivos en rama `dogfooding_massive_repos_updates`, pendiente de confirmación del usuario para fusionar a `main` y reinstalar `~/.local/bin/codeatlas`).
+- **Verificación:** `cargo test --workspace` (**63/63 tests en verde**, 0 warnings), dogfooding verificado en 4 repositorios masivos reales (`microsoft/vscode`, `godotengine/godot`, `kubernetes/kubernetes`, `rust-lang/rust` — hasta 41,833 archivos / 303k nodos), `codeatlas doctor` en `[OK]` completo y notas de dominio activas en `~/.local/share/codeatlas/`.

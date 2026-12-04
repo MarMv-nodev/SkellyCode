@@ -14,21 +14,24 @@
   - Poda de aristas colgantes y sanación incremental entre archivos; corrección de carrera en `DirWatcher`, `annotate_cached` y `config.toml` en fingerprint.
   - Inyección compacta en `SessionStart`, soporte multi-workspace/subcarpetas Git, offload en frío (>600 archivos), matcher `PostToolUse` CLI+IDE, reglas siempre activas en Antigravity/Codex/Claude y auditoría completa en `doctor`.
 - [x] **Documentación viva al día:** actualización de `README.md` y creación de `docs/CONTEXTO.md` y `docs/PLAN.md`.
+- [x] **Dogfooding en repos masivos reales (`2cb6be4`–`c1b8521`, rama `dogfooding_massive_repos_updates`):**
+  - Validado sobre `microsoft/vscode` (19.5k f), `godotengine/godot` (4.6k f tras excluir `thirdparty/`), `kubernetes/kubernetes` (22.5k f tras excluir `vendor/`) y `rust-lang/rust` (41.8k f).
+  - Parser v7 (recorrido iterativo, truncado UTF-8 seguro, TS ESM `.js`→`.ts` 9.1%→93.9%, JSONC `tsconfig`, multi-`go.mod` 11.0%→61.5%, exclusión `vendor/`/`thirdparty/`, filtro llamadas producción→test, `subsystem_of` monorepo).
+  - Schema v5, carga masiva streaming 2-pasos, analítica CSR compacta + `rowid`, `bridge` compacto producción-primero, búsqueda Tier 2 con filtros estrictos (`0/10` fugas) + embedder cacheado, `overview` arquitectónico en repos masivos, `traverse` acotado, `view` HTML compacto, `IndexLock` (`flock`) para hooks (carrera 30s→18ms) y `RepoSessionCache` cálido (`0.5–0.8 ms` MCP).
 
 ---
 
-## 2. Despliegue y cierre completados
+## 2. Despliegue y cierre
 
-- [x] **Instalar binario y actualizar plugin global:** `./target/release/codeatlas` instalado atómicamente en `~/.local/bin/codeatlas` y `codeatlas setup antigravity` ejecutado (actualizados `hooks.json`, `rules/AGENTS.md` y `SKILL.md` con respaldo automático).
-- [x] **Dogfooding de anotaciones sobre CodeAtlas (`~/.local/share/codeatlas/`):** nota de `dir:crates/codeatlas-core/src` refrescada y añadidas notas de dominio para `crates/codeatlas-parse/src`, `crates/codeatlas-graph/src`, `crates/codeatlas-view/src`, `crates/codeatlas-cli/src` y `viewer/src` (**6 activas / 0 stale**).
-- [x] **Integrar en `main`:** rama `agent_map_automation_check` integrada en `main` por fast-forward (worktree conservado a petición del usuario).
+- [x] **Instalar binario `v0.1` inicial y dogfooding de anotaciones:** completado en `main` (`50f40dd`).
+- [ ] **Integrar `dogfooding_massive_repos_updates` en `main` y reinstalar `~/.local/bin/codeatlas`:** listo y verificado (**63/63 tests**, 0 warnings); pendiente confirmación del usuario.
 
 ---
 
 ## 3. Backlog técnico
 
-- [ ] Corregir el flag inexistente `--quiet` en `.devcontainer/devcontainer.json` (`./target/release/codeatlas index --quiet || true`).
-- [ ] Re-medir benchmarks en hardware objetivo tras `64aad39` + schema v4 + sanación incremental y actualizar la tabla de `README.md` con métricas medidas reales.
+- [x] Corregir el flag inexistente `--quiet` en `.devcontainer/devcontainer.json` (`2cb6be4`).
+- [x] Re-medir benchmarks en hardware objetivo con repos masivos reales y actualizar la tabla de `README.md`.
 - [ ] Evaluar wiring de hooks nativos en `Claude Code` (`~/.claude/settings.json`) y confirmar ruta estándar de reglas globales en `Pi`.
 - [ ] Preparar publicación de release `v0.1.0` con binarios precompilados vía `cargo-dist`.
 
@@ -36,6 +39,6 @@
 
 ## 4. Criterios de verificación y mantenimiento
 
-- **Tests:** ejecutar `cargo test --workspace` (48 tests) con 0 warnings; aplicar TDD estricto en bugs, parsers, resolución y persistencia.
+- **Tests:** ejecutar `cargo test --workspace` (63 tests) con 0 warnings; aplicar TDD estricto en bugs, parsers, resolución y persistencia.
 - **Verificación aislada:** probar el binario release con `CODEATLAS_CACHE_DIR` y `CODEATLAS_DATA_DIR` temporales antes de modificar rutas en `~`, limpiando temporales al terminar.
 - **Docs vivas:** mantener sincronizados `README.md`, `docs/CONTEXTO.md` y `docs/PLAN.md` tras cada hito o decisión arquitectónica relevante.
