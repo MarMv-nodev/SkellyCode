@@ -15,7 +15,58 @@ use codeatlas_graph::{
 use codeatlas_parse::{IndexStats, index_repository};
 use codeatlas_view::{build_viewer_payload, render_html, render_mermaid};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::HashMap, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+
+/// Advisory OS file lock (`flock` on Linux) preventing concurrent cold-index stampedes across hooks/CLI.
+#[cfg(target_os = "linux")]
+struct IndexLock {
+    _file: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl IndexLock {
+    fn open_lock_file(cache_dir: &Path) -> Option<std::fs::File> {
+        let _ = std::fs::create_dir_all(cache_dir);
+        std::fs::OpenOptions::new().create(true).read(true).write(true).open(cache_dir.join("index.lock")).ok()
+    }
+
+    fn try_acquire(cache_dir: &Path) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = Self::open_lock_file(cache_dir)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        (rc == 0).then_some(Self { _file: file })
+    }
+
+    fn acquire_blocking(cache_dir: &Path) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = Self::open_lock_file(cache_dir)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        (rc == 0).then_some(Self { _file: file })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct IndexLock;
+#[cfg(not(target_os = "linux"))]
+impl IndexLock {
+    fn try_acquire(_cache_dir: &Path) -> Option<Self> { Some(Self) }
+    fn acquire_blocking(_cache_dir: &Path) -> Option<Self> { Some(Self) }
+}
+
+const SKIP_DIRS: &[&str] = &[
+    ".git", "target", "node_modules", ".venv", "__pycache__", ".codeatlas",
+    "vendor", "thirdparty", "third_party",
+];
+
+fn default_watch_limit() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        && let Ok(max_w) = raw.trim().parse::<usize>()
+    {
+        return (max_w / 8).clamp(2048, 8192);
+    }
+    4096
+}
 
 fn fmt_or_json<T: Serialize>(val: &T, json: bool, compact: impl FnOnce() -> String) -> Result<String> {
     if json { Ok(serde_json::to_string_pretty(val)?) } else { Ok(compact()) }
@@ -28,10 +79,24 @@ pub fn resolve_root(root: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-fn refresh_opened(identity: &ProjectIdentity, paths: &ProjectPaths, store: &mut AtlasStore) -> Result<IndexStats> {
+fn refresh_opened_locked(identity: &ProjectIdentity, paths: &ProjectPaths, store: &mut AtlasStore) -> Result<IndexStats> {
     let stats = index_repository(identity, paths, store)?;
     if stats.updated_files > 0 || stats.removed_files > 0 {
-        run_transient_analytics(store).context("failed to refresh transient graph analytics")?;
+        let analytics_ready = store.get_meta("analytics_version")?.is_some();
+        let changed_n = stats.updated_files + stats.removed_files;
+        if !analytics_ready || stats.total_files <= 5_000 || changed_n >= 25 {
+            run_transient_analytics(store).context("failed to refresh transient graph analytics")?;
+        } else {
+            let dirty = store.get_meta("analytics_dirty_edits")?
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0)
+                + changed_n;
+            if dirty >= 25 {
+                run_transient_analytics(store).context("failed to refresh transient graph analytics")?;
+            } else {
+                store.set_meta("analytics_dirty_edits", &dirty.to_string())?;
+            }
+        }
         if load_effective_config(paths).visual.auto_update {
             let payload = build_viewer_payload(store, identity, detect_active_mode(paths).as_str(), 600)?;
             atomic_write(&paths.worktree_cache_dir.join("view.html"), render_html(&payload)?.as_bytes())?;
@@ -43,8 +108,9 @@ fn refresh_opened(identity: &ProjectIdentity, paths: &ProjectPaths, store: &mut 
 pub fn open_and_refresh(root: Option<&Path>) -> Result<(ProjectIdentity, ProjectPaths, AtlasStore, IndexStats)> {
     let identity = resolve_project_identity(&resolve_root(root)?)?;
     let paths = resolve_project_paths(&identity)?;
+    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
     let mut store = AtlasStore::open(&paths.db_path)?;
-    let stats = refresh_opened(&identity, &paths, &mut store)?;
+    let stats = refresh_opened_locked(&identity, &paths, &mut store)?;
     Ok((identity, paths, store, stats))
 }
 
@@ -76,7 +142,7 @@ impl DirWatcher {
             for e in rd.flatten() {
                 if !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
                 let name = e.file_name();
-                if matches!(name.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".codeatlas") { continue; }
+                if SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) { continue; }
                 stack.push(e.path());
             }
         }
@@ -114,6 +180,7 @@ struct CachedRepo {
     store: AtlasStore,
     watcher: Option<DirWatcher>,
     watcher_exceeded: bool,
+    last_fs_scan: Instant,
     last_data_ver: i64,
     last_ann_sig: String,
     transient_graph: Option<TransientGraph>,
@@ -134,34 +201,44 @@ impl RepoSessionCache {
     ) -> Result<&'a mut CachedRepo> {
         let key = resolve_root(root)?;
         let first_open = !map.contains_key(&key);
+        let watch_limit = default_watch_limit();
         if first_open {
             let identity = resolve_project_identity(&key)?;
             let paths = resolve_project_paths(&identity)?;
+            let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
             let mut store = AtlasStore::open(&paths.db_path)?;
             // Establish watcher BEFORE indexing so edits occurring during indexing are never missed.
-            let watcher = DirWatcher::watch_tree(&identity.worktree_root, 2048);
+            let watcher = DirWatcher::watch_tree(&identity.worktree_root, watch_limit);
             let watcher_exceeded = watcher.is_none();
-            refresh_opened(&identity, &paths, &mut store)?;
+            refresh_opened_locked(&identity, &paths, &mut store)?;
             let last_data_ver = store.data_version().unwrap_or(0);
             let last_ann_sig = annotations_fingerprint(&paths);
             map.insert(key.clone(), CachedRepo {
-                identity, paths, store, watcher, watcher_exceeded, last_data_ver, last_ann_sig,
-                transient_graph: None, cached_overview: None,
+                identity, paths, store, watcher, watcher_exceeded, last_fs_scan: Instant::now(),
+                last_data_ver, last_ann_sig, transient_graph: None, cached_overview: None,
             });
         }
         let repo = map.get_mut(&key).unwrap();
         if !first_open {
-            let fs_dirty = repo.watcher.as_ref().map_or(true, DirWatcher::poll_dirty);
+            let fs_dirty = match repo.watcher.as_ref() {
+                Some(w) => w.poll_dirty(),
+                None => repo.last_fs_scan.elapsed() >= Duration::from_secs(2),
+            };
             let cur_dv = repo.store.data_version().unwrap_or(0);
             let cur_ann = annotations_fingerprint(&repo.paths);
-            if fs_dirty || cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig {
+            let db_or_ann_changed = cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig;
+            if fs_dirty || db_or_ann_changed {
                 if fs_dirty && !repo.watcher_exceeded {
-                    repo.watcher = DirWatcher::watch_tree(&repo.identity.worktree_root, 2048);
+                    repo.watcher = DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit);
                     if repo.watcher.is_none() { repo.watcher_exceeded = true; }
                 }
-                refresh_opened(&repo.identity, &repo.paths, &mut repo.store)?;
-                repo.transient_graph = None;
-                repo.cached_overview = None;
+                let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
+                let stats = refresh_opened_locked(&repo.identity, &repo.paths, &mut repo.store)?;
+                repo.last_fs_scan = Instant::now();
+                if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
+                    repo.transient_graph = None;
+                    repo.cached_overview = None;
+                }
                 repo.last_data_ver = repo.store.data_version().unwrap_or(0);
                 repo.last_ann_sig = annotations_fingerprint(&repo.paths);
             }
@@ -407,7 +484,7 @@ fn exceeds_cold_file_limit(root: &Path, limit: usize) -> bool {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
                 let name = e.file_name();
-                if matches!(name.to_string_lossy().as_ref(), ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".codeatlas") { continue; }
+                if SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) { continue; }
                 stack.push(e.path());
             } else if ft.is_file() {
                 count += 1;
@@ -420,6 +497,7 @@ fn exceeds_cold_file_limit(root: &Path, limit: usize) -> bool {
 
 /// Lifecycle hook handler (`SessionStart` / `PostToolUse`).
 /// Refreshes all active code workspaces (offloading huge cold repos to background),
+/// uses non-blocking `IndexLock` so concurrent hooks never deadlock/timeout,
 /// and on `SessionStart` injects a concise status & stale-notes cue for the agent.
 pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
     let Ok(parsed) = serde_json::from_str::<AntigravityHookInput>(stdin_payload) else {
@@ -443,7 +521,23 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
         let Ok(paths) = resolve_project_paths(&identity) else { continue };
         let root_str = identity.worktree_root.to_string_lossy().into_owned();
 
-        if !paths.db_path.exists() && exceeds_cold_file_limit(&identity.worktree_root, 600) {
+        let Some(lock) = IndexLock::try_acquire(&paths.worktree_cache_dir) else {
+            if is_session_start {
+                notices.push(format!(
+                    "[CodeAtlas] Indexing `{root_str}` in background (in progress). Call `codeatlas_codeatlas` MCP (`project_root=\"{root_str}\"`) or `codeatlas` CLI when ready."
+                ));
+            }
+            continue;
+        };
+
+        let needs_cold = !paths.db_path.exists()
+            || AtlasStore::open(&paths.db_path)
+                .ok()
+                .and_then(|s| s.get_meta("parser_version").ok().flatten())
+                .is_none();
+
+        if needs_cold && exceeds_cold_file_limit(&identity.worktree_root, 600) {
+            drop(lock);
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe)
                     .args(["index", "--root", &root_str])
@@ -461,7 +555,7 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
         }
 
         if let Ok(mut store) = AtlasStore::open(&paths.db_path)
-            && refresh_opened(&identity, &paths, &mut store).is_ok()
+            && refresh_opened_locked(&identity, &paths, &mut store).is_ok()
             && is_session_start
             && let Ok(ov) = store.overview(&identity, detect_active_mode(&paths).as_str(), 0, false)
         {
@@ -638,6 +732,101 @@ mod tests {
         assert_eq!(run_hook_from_stdin(&post_in).unwrap(), "{}");
         let srch = run_search(Some(&repo_b), "beta_v2", None, None, 5, 1000, false).unwrap();
         assert!(srch.contains("beta_v2"));
+
+        unsafe {
+            std::env::remove_var("CODEATLAS_CACHE_DIR");
+            std::env::remove_var("CODEATLAS_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn hook_returns_immediately_when_index_lock_is_held() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (tmp.path().join("proj_lock"), tmp.path().join("cache"), tmp.path().join("data"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"lk\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn locked_fn() {}\n").unwrap();
+        unsafe {
+            std::env::set_var("CODEATLAS_CACHE_DIR", &cache);
+            std::env::set_var("CODEATLAS_DATA_DIR", &data);
+        }
+
+        let id = resolve_project_identity(&repo).unwrap();
+        let paths = resolve_project_paths(&id).unwrap();
+        let held = IndexLock::try_acquire(&paths.worktree_cache_dir).unwrap();
+        assert!(IndexLock::try_acquire(&paths.worktree_cache_dir).is_none());
+
+        let t0 = Instant::now();
+        let post_in = serde_json::json!({ "hookEventName": "PostToolUse", "workspacePaths": [repo.to_str().unwrap()] }).to_string();
+        assert_eq!(run_hook_from_stdin(&post_in).unwrap(), "{}");
+        let start_in = serde_json::json!({ "hookEventName": "SessionStart", "workspacePaths": [repo.to_str().unwrap()] }).to_string();
+        let out = run_hook_from_stdin(&start_in).unwrap();
+        assert!(out.contains("in progress"), "expected in-progress notice, got: {out}");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        drop(held);
+
+        unsafe {
+            std::env::remove_var("CODEATLAS_CACHE_DIR");
+            std::env::remove_var("CODEATLAS_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn session_cache_retains_warm_caches_when_watcher_exceeded_on_noop() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (tmp.path().join("proj_nowatch"), tmp.path().join("cache"), tmp.path().join("data"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn alpha() {}\n").unwrap();
+        unsafe {
+            std::env::set_var("CODEATLAS_CACHE_DIR", &cache);
+            std::env::set_var("CODEATLAS_DATA_DIR", &data);
+        }
+
+        let sess = RepoSessionCache::default();
+        let _ = sess.overview_cached(Some(&repo), 20, true, 1500, false).unwrap();
+        // Simulate >8192 dirs (watcher_exceeded) and expired scan window
+        {
+            let mut map = sess.repos.lock().unwrap();
+            let r = map.values_mut().next().unwrap();
+            r.watcher = None;
+            r.watcher_exceeded = true;
+            r.last_fs_scan = Instant::now() - Duration::from_secs(10);
+            assert!(r.cached_overview.is_some());
+        }
+        // Zero-change scan must NOT wipe cached_overview
+        let _ = sess.overview_cached(Some(&repo), 20, true, 1500, false).unwrap();
+        {
+            let map = sess.repos.lock().unwrap();
+            let r = map.values().next().unwrap();
+            assert!(r.cached_overview.is_some());
+        }
+
+        unsafe {
+            std::env::remove_var("CODEATLAS_CACHE_DIR");
+            std::env::remove_var("CODEATLAS_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn search_on_kind_callable_never_leaks_file_nodes() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (tmp.path().join("proj_kind"), tmp.path().join("cache"), tmp.path().join("data"));
+        fs::create_dir_all(repo.join("src/sub")).unwrap();
+        fs::write(repo.join("src/sub/render.rs"), "pub fn render_widget() {}\n").unwrap();
+        fs::write(repo.join("src/other.rs"), "pub fn other_fn() {}\n").unwrap();
+        unsafe {
+            std::env::set_var("CODEATLAS_CACHE_DIR", &cache);
+            std::env::set_var("CODEATLAS_DATA_DIR", &data);
+        }
+
+        let (_, paths, mut store, _) = open_and_refresh(Some(&repo)).unwrap();
+        let out = search_on(&paths, &mut store, "render", Some("src/sub"), Some("callable"), 10, 1500, true).unwrap();
+        let hits: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|h| h["kind"] == "callable" && h["path"].as_str().unwrap().starts_with("src/sub")));
 
         unsafe {
             std::env::remove_var("CODEATLAS_CACHE_DIR");
