@@ -16,6 +16,7 @@ repository = "https://github.com/MarMV/skellycode"
 authors = ["MarMV"]
 
 [workspace.dependencies]
+aho-corasick = "1.1"
 anyhow = "1.0"
 axum = "0.8"
 blake3 = "1.8"

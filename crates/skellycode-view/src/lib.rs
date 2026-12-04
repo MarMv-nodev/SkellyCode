@@ -1,7 +1,7 @@
 //! On-demand compact, vertical Mermaid, and self-contained offline ELK.js + SVG viewers.
 
 use anyhow::{Context, Result};
-use skellycode_core::{SkellyStore, ProjectIdentity, ScaleTier, is_test_entity};
+use skellycode_core::{SkellyStore, ProjectIdentity, ScaleTier, is_test_entity, redact_sensitive, sanitize_untrusted_text};
 use flate2::read::GzDecoder;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -380,6 +380,17 @@ pub fn build_viewer_payload(store: &SkellyStore, identity: &ProjectIdentity, per
     bb_ch_edges.extend(detail_edges);
 
     let root_name = identity.worktree_root.file_name().and_then(|n| n.to_str()).unwrap_or(&identity.project_id).to_string();
+    // Defense-in-depth output redaction + Unicode sanitization before HTML/Mermaid serialization
+    for n in &mut nodes_out {
+        n.label = sanitize_untrusted_text(&redact_sensitive(&n.label));
+        n.subtitle = sanitize_untrusted_text(&redact_sensitive(&n.subtitle));
+        if let Some(ref mut a) = n.annotation {
+            *a = sanitize_untrusted_text(&redact_sensitive(a));
+        }
+        for s in &mut n.symbols { *s = sanitize_untrusted_text(&redact_sensitive(s)); }
+        for t in &mut n.tags { *t = sanitize_untrusted_text(&redact_sensitive(t)); }
+        for inv in &mut n.invariants { *inv = sanitize_untrusted_text(&redact_sensitive(inv)); }
+    }
     Ok(ViewerPayload {
         project_id: identity.project_id.clone(), root_name, scale_tier: scale_tier.as_str().into(),
         persistence_mode: persistence_mode.into(), file_count, total_nodes: raw_nodes.len(), total_edges: raw_edges.len(),

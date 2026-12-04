@@ -179,7 +179,7 @@ pub struct AnnotateArgs {
 
 fn tool_ok(res: Result<String>) -> Result<CallToolResult, McpError> {
     let text = res.map_err(|e| McpError::internal_error(e.to_string(), None))?;
-    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    Ok(CallToolResult::success(vec![ContentBlock::text(skellycode_core::redact_sensitive(&text))]))
 }
 
 fn is_plugin_install_dir(dir: &Path) -> bool {

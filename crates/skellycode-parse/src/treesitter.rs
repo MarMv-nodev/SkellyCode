@@ -1,5 +1,5 @@
 use crate::languages::CodeLang;
-use skellycode_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, is_test_entity, sanitize_inline_untrusted, sanitize_untrusted_text};
+use skellycode_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, is_test_entity, redact_sensitive, sanitize_inline_untrusted, sanitize_untrusted_text};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use tree_sitter::{Language, Node, Parser};
@@ -135,7 +135,7 @@ fn is_symbol_public(lang: CodeLang, node: Node<'_>, name: &str, sig: &str) -> bo
 
 fn first_line_sig(n: Node<'_>, bytes: &[u8]) -> String {
     let raw: String = txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim().chars().take(120).collect();
-    sanitize_untrusted_text(&raw)
+    sanitize_untrusted_text(&redact_sensitive(&raw))
 }
 
 fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
@@ -150,7 +150,7 @@ fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
     }
     lines.reverse();
     let raw: String = lines.join(" ").chars().take(240).collect();
-    sanitize_untrusted_text(&raw)
+    sanitize_untrusted_text(&redact_sensitive(&raw))
 }
 
 fn extract_declarator_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {

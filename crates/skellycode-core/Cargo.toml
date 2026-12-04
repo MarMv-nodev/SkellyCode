@@ -9,8 +9,10 @@ authors.workspace = true
 [features]
 default = []
 encrypted-db = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+encrypted-db-system-openssl = ["rusqlite/bundled-sqlcipher"]
 
 [dependencies]
+aho-corasick.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true

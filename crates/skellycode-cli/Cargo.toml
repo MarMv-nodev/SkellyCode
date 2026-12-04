@@ -19,6 +19,11 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
+[features]
+default = []
+encrypted-db = ["skellycode-core/encrypted-db"]
+encrypted-db-system-openssl = ["skellycode-core/encrypted-db-system-openssl"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

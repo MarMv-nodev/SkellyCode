@@ -126,9 +126,9 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
             .map(|(fm, summary)| SemanticAnnotation {
                 target_id: sanitize_inline_untrusted(&fm.target_id),
                 source_layer: layer.into(),
-                summary: sanitize_untrusted_text(&summary),
-                tags: fm.tags.into_iter().map(|t| sanitize_inline_untrusted(&t)).filter(|t| !t.is_empty()).collect(),
-                invariants: fm.invariants.into_iter().map(|i| sanitize_inline_untrusted(&i)).filter(|i| !i.is_empty()).collect(),
+                summary: sanitize_untrusted_text(&redact_sensitive(&summary)),
+                tags: fm.tags.into_iter().map(|t| sanitize_inline_untrusted(&redact_sensitive(&t))).filter(|t| !t.is_empty()).collect(),
+                invariants: fm.invariants.into_iter().map(|i| sanitize_inline_untrusted(&redact_sensitive(&i))).filter(|i| !i.is_empty()).collect(),
                 content_hash: fm.content_hash, lamport: fm.lamport,
                 machine_id: fm.machine_id, updated_at: fm.updated_at, stale: false,
             })

@@ -3,11 +3,12 @@ use axum::{Router, http::{HeaderValue, header}, response::IntoResponse, routing:
 use skellycode_core::{
     SkellyStore, DEFAULT_LOCAL_MODEL, EdgeKind, LocalEmbedder, NodeKind, OverviewReport,
     PersistenceMode, ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection,
-    annotations_fingerprint, detect_active_mode, format_overview_compact, format_search_compact,
-    format_traverse_compact, frame_untrusted_output, is_code_workspace, load_effective_config,
-    load_merged_annotations, notes::atomic_write, resolve_project_identity, resolve_project_paths,
-    rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings, switch_persistence_mode,
-    write_annotation,
+    annotations_fingerprint, atomic_write_private, create_dir_all_private, detect_active_mode,
+    format_overview_compact, format_search_compact, format_traverse_compact,
+    frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_effective_config,
+    load_merged_annotations, notes::atomic_write, redact_sensitive, resolve_project_identity,
+    resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings,
+    switch_persistence_mode, write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
@@ -27,8 +28,11 @@ struct IndexLock {
 #[cfg(target_os = "linux")]
 impl IndexLock {
     fn open_lock_file(cache_dir: &Path) -> Option<std::fs::File> {
-        let _ = std::fs::create_dir_all(cache_dir);
-        std::fs::OpenOptions::new().create(true).read(true).write(true).open(cache_dir.join("index.lock")).ok()
+        let _ = create_dir_all_private(cache_dir);
+        let p = cache_dir.join("index.lock");
+        let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&p).ok()?;
+        harden_file_mode_private(&p);
+        Some(f)
     }
 
     fn try_acquire(cache_dir: &Path) -> Option<Self> {
@@ -70,7 +74,8 @@ fn default_watch_limit() -> usize {
 }
 
 fn fmt_or_json<T: Serialize>(val: &T, json: bool, compact: impl FnOnce() -> String) -> Result<String> {
-    if json { Ok(serde_json::to_string_pretty(val)?) } else { Ok(compact()) }
+    let raw = if json { serde_json::to_string_pretty(val)? } else { compact() };
+    Ok(redact_sensitive(&raw))
 }
 
 pub fn resolve_root(root: Option<&Path>) -> Result<PathBuf> {
@@ -100,7 +105,7 @@ fn refresh_opened_locked(identity: &ProjectIdentity, paths: &ProjectPaths, store
         }
         if load_effective_config(paths).visual.auto_update {
             let payload = build_viewer_payload(store, identity, detect_active_mode(paths).as_str(), 600)?;
-            atomic_write(&paths.worktree_cache_dir.join("view.html"), render_html(&payload)?.as_bytes())?;
+            atomic_write_private(&paths.worktree_cache_dir.join("view.html"), render_html(&payload)?.as_bytes())?;
         }
     }
     Ok(stats)
@@ -392,7 +397,7 @@ pub fn view_on(id: &ProjectIdentity, paths: &ProjectPaths, store: &SkellyStore, 
             let payload = build_viewer_payload(store, id, mode, max_files)?;
             let html = render_html(&payload)?;
             let dest = out_path.map(PathBuf::from).unwrap_or_else(|| paths.worktree_cache_dir.join("view.html"));
-            atomic_write(&dest, html.as_bytes())?;
+            atomic_write_private(&dest, html.as_bytes())?;
             Ok(format!(
                 "VIEW [html] generated offline viewer ({} KB, {} nodes, {} edges)\nfile: {}\nopen: file://{}",
                 html.len() / 1024, payload.nodes.len(), payload.edges.len(), dest.display(), dest.display()

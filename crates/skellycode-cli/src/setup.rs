@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use skellycode_core::{base_data_dir, notes::atomic_write};
+use skellycode_core::{atomic_write_private, base_data_dir, create_dir_all_private, harden_file_mode_private, notes::atomic_write};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
@@ -252,7 +252,7 @@ pub fn run_setup(paths: &HarnessPaths, binary_path: &str, dry_run: bool, backups
 
     let backup_id = format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%SZ"), paths.harness.as_str());
     let backup_dir = backups_root.join(&backup_id);
-    fs::create_dir_all(&backup_dir)?;
+    create_dir_all_private(&backup_dir)?;
 
     let mut entries = Vec::new();
     for (idx, w) in planned.iter().enumerate() {
@@ -260,7 +260,9 @@ pub fn run_setup(paths: &HarnessPaths, binary_path: &str, dry_run: bool, backups
         let existed = resolved.exists();
         let backup_filename = if existed {
             let name = format!("file_{idx}.bak");
-            fs::copy(&resolved, backup_dir.join(&name))?;
+            let dst = backup_dir.join(&name);
+            fs::copy(&resolved, &dst)?;
+            harden_file_mode_private(&dst);
             Some(name)
         } else {
             None
@@ -276,7 +278,7 @@ pub fn run_setup(paths: &HarnessPaths, binary_path: &str, dry_run: bool, backups
         id: backup_id.clone(), created_at: Utc::now().to_rfc3339(),
         harness: paths.harness.as_str().into(), action: "setup".into(), entries,
     };
-    atomic_write(&backup_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+    atomic_write_private(&backup_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?.as_bytes())?;
 
     let apply = || -> Result<()> {
         for w in &planned {

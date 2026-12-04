@@ -4,6 +4,7 @@
 //! `skellycode models prefetch`, which verifies immutable commit SHA + streaming SHA-256 against
 //! a pinned manifest and allows only `tokenizer.json` and `*.safetensors` (no pickle/RCE formats).
 
+use crate::fs_sec::{create_dir_all_private, harden_file_mode_private};
 use crate::identity::base_cache_dir;
 use crate::model::{ScaleTier, SearchHit};
 use anyhow::{Context, Result, bail};
@@ -200,7 +201,7 @@ fn validate_model_base_url(raw: &str) -> Result<String> {
 fn download_and_verify_atomic(
     url: &str, dest: &Path, expected_sha256: &str, expected_size: Option<u64>, ca_bundle: Option<&Path>,
 ) -> Result<()> {
-    if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
+    if let Some(p) = dest.parent() { create_dir_all_private(p)?; }
     let tmp = dest.with_extension("download.tmp");
     let _ = fs::remove_file(&tmp);
 
@@ -237,6 +238,7 @@ fn download_and_verify_atomic(
         let _ = fs::remove_file(&tmp);
         bail!("SHA-256 verification failed for {url}: expected {exp_sha}, got {got_sha}");
     }
+    harden_file_mode_private(&tmp);
     fs::rename(&tmp, dest)?;
     Ok(())
 }

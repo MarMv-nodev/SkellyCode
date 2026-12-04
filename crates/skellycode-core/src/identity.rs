@@ -1,3 +1,4 @@
+use crate::fs_sec::{atomic_write_private, create_dir_all_private, ensure_private_owned_dir};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -169,8 +170,7 @@ pub fn cache_root_commit(identity: &ProjectIdentity) {
     let gd = if git_dir.is_dir() { git_dir } else { common.clone() };
     let Some(head_oid) = read_head_oid(&gd, common) else { return; };
     let Some(p) = root_commit_cache_path(&identity.worktree_hash) else { return; };
-    if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
-    let _ = fs::write(p, format!("{head_oid} {rc}\n"));
+    let _ = atomic_write_private(&p, format!("{head_oid} {rc}\n").as_bytes());
 }
 
 /// Resolves portable cross-machine project identity with 0 `git` subprocesses on steady-state repos.
@@ -278,12 +278,39 @@ fn base_xdg_dir(env_key: &str, is_cache: bool) -> Result<PathBuf> {
 pub fn base_cache_dir() -> Result<PathBuf> { base_xdg_dir("SKELLYCODE_CACHE_DIR", true) }
 pub fn base_data_dir() -> Result<PathBuf> { base_xdg_dir("SKELLYCODE_DATA_DIR", false) }
 
+/// Resolves a private per-user local cache directory when `$HOME` resides on NFS/SMB/FUSE/9P.
+/// Prefers `$XDG_RUNTIME_DIR/skellycode`, falling back to `/tmp/skellycode-<uid>` with `0700`
+/// and strict owner + non-symlink verification (never a shared `/tmp/skellycode-cache`).
+pub fn resolve_safe_temp_cache_root() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg_rt.is_empty()
+        {
+            let cand = PathBuf::from(xdg_rt).join("skellycode");
+            if ensure_private_owned_dir(&cand).is_ok() {
+                return Ok(cand);
+            }
+        }
+        let uid = unsafe { libc::geteuid() };
+        let cand = std::env::temp_dir().join(format!("skellycode-{uid}"));
+        ensure_private_owned_dir(&cand)?;
+        Ok(cand)
+    }
+    #[cfg(not(unix))]
+    {
+        let cand = std::env::temp_dir().join("skellycode-private");
+        create_dir_all_private(&cand)?;
+        Ok(cand)
+    }
+}
+
 pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths> {
     let mut cache_root = base_cache_dir()?;
     let data_root = base_data_dir()?;
     let mut fs_relocated_warning = None;
     if let Some(fs_kind) = detect_unsafe_sqlite_fs(&cache_root) {
-        let fb = std::env::temp_dir().join("skellycode-cache");
+        let fb = resolve_safe_temp_cache_root()?;
         fs_relocated_warning = Some(format!(
             "Detected {fs_kind} filesystem at {}; relocating SQLite WAL cache to {}",
             cache_root.display(), fb.display()
@@ -306,14 +333,14 @@ pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths>
 
 pub fn get_or_create_machine_id() -> Result<String> {
     let data_root = base_data_dir()?;
-    fs::create_dir_all(&data_root)?;
+    create_dir_all_private(&data_root)?;
     let path = data_root.join("machine-id");
     if let Ok(s) = fs::read_to_string(&path) {
         if !s.trim().is_empty() { return Ok(s.trim().to_string()); }
     }
     let id = Ulid::generate().to_string().to_ascii_lowercase();
     let short = id[id.len().saturating_sub(12)..].to_string();
-    fs::write(&path, format!("{short}\n"))?;
+    atomic_write_private(&path, format!("{short}\n").as_bytes())?;
     Ok(short)
 }
 
@@ -365,5 +392,39 @@ mod tests {
         assert!(is_code_workspace(&repo));
         assert!(is_code_workspace(&sub));
         assert!(!is_code_workspace(&plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nfs_relocation_uses_private_uid_dir_and_rejects_symlink_hijack() {
+        use std::os::unix::fs::PermissionsExt;
+        static ID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = ID_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("runtime");
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let prev = std::env::var_os("XDG_RUNTIME_DIR");
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &rt_dir); }
+        let chosen = resolve_safe_temp_cache_root().unwrap();
+        assert_eq!(chosen, rt_dir.join("skellycode"));
+        assert_eq!(fs::metadata(&chosen).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // If XDG_RUNTIME_DIR/skellycode is a symlink, it must NOT use it and falls back to /tmp/skellycode-<uid>
+        fs::remove_dir_all(&chosen).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &chosen).unwrap();
+        let fallback = resolve_safe_temp_cache_root().unwrap();
+        assert!(fallback.file_name().unwrap().to_string_lossy().starts_with("skellycode-"));
+        assert_ne!(fallback, chosen);
+        assert_eq!(fs::metadata(&fallback).unwrap().permissions().mode() & 0o777, 0o700);
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+        }
     }
 }

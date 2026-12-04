@@ -757,4 +757,17 @@ mod tests {
             assert!(store.search(forbidden, None, None, 5).unwrap().is_empty(), "forbidden term '{forbidden}' leaked into index");
         }
     }
+
+    #[test]
+    fn redacts_secrets_in_docstrings_and_signatures_before_sqlite_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = "ghp_9876543210abcdefghijklmnopqrst";
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "redact_ingest", &[
+            ("src/auth.rs", &format!("/// Uses token {secret} for upstream sync\npub fn sync_client() {{}}\n")),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        assert!(store.search(secret, None, None, 5).unwrap().is_empty(), "raw secret leaked into search_fts");
+        let (nodes, _) = store.export_graph_snapshot().unwrap();
+        assert!(nodes.iter().all(|n| !n.signature.contains(secret)), "raw secret leaked into node signature");
+    }
 }

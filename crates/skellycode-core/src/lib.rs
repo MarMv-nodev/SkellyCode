@@ -1,4 +1,5 @@
 pub mod embeddings;
+pub mod fs_sec;
 pub mod identity;
 pub mod model;
 pub mod notes;
@@ -14,9 +15,14 @@ pub use embeddings::{
     encode_f32_blob, is_offline_mode, lookup_pinned_model, models_cache_dir, resolve_model_dir,
     rrf_fuse_hits, sha256_file_streaming, should_activate_embeddings, validate_artifact_filename,
 };
+pub use fs_sec::{
+    atomic_write_private, create_dir_all_private, ensure_private_owned_dir,
+    harden_file_mode_private, harden_sqlite_permissions,
+};
 pub use identity::{
     ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, cache_root_commit,
     detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_identity, resolve_project_paths,
+    resolve_safe_temp_cache_root,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
@@ -27,7 +33,7 @@ pub use notes::{
     PersistenceMode, ProjectConfig, annotations_fingerprint, detect_active_mode,
     load_effective_config, load_merged_annotations, switch_persistence_mode, write_annotation,
 };
-pub use redact::redact_sensitive;
+pub use redact::{redact_sensitive, redact_sensitive_cow};
 pub use sanitize::{
     UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, frame_untrusted_output, sanitize_inline_untrusted,
     sanitize_untrusted_text,
@@ -35,8 +41,9 @@ pub use sanitize::{
 pub use store::{
     AnalyticsNodeLite, SkellyStore, BridgeNodeLite, CompactEdge, GraphEdgeLite, GraphNodeLite,
     SymbolCandidate, format_overview_compact, format_search_compact, format_traverse_compact,
+    resolve_db_encryption_key,
 };
 pub use vault::{
     MergeOutcome, VaultStatus, default_vault_dir, is_vault_initialized, merge_domain_markdown,
-    vault_init, vault_status, vault_sync,
+    validate_vault_remote_url, vault_init, vault_status, vault_sync,
 };
