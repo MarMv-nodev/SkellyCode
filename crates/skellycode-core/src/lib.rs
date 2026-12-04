@@ -8,8 +8,10 @@ pub mod tokenizer;
 pub mod vault;
 
 pub use embeddings::{
-    DEFAULT_LOCAL_MODEL, LocalEmbedder, cosine_similarity, decode_f32_blob, dir_size_bytes,
-    encode_f32_blob, models_cache_dir, rrf_fuse_hits, should_activate_embeddings,
+    DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_MODEL_COMMIT, LocalEmbedder, ModelDownloadOptions,
+    PinnedArtifact, PinnedModelSpec, cosine_similarity, decode_f32_blob, dir_size_bytes,
+    encode_f32_blob, is_offline_mode, lookup_pinned_model, models_cache_dir, resolve_model_dir,
+    rrf_fuse_hits, sha256_file_streaming, should_activate_embeddings, validate_artifact_filename,
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, cache_root_commit,

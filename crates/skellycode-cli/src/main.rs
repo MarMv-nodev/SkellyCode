@@ -7,8 +7,9 @@ mod setup;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use skellycode_core::{
-    DEFAULT_LOCAL_MODEL, LocalEmbedder, PersistenceMode, base_data_dir, default_vault_dir,
-    dir_size_bytes, models_cache_dir, vault_init, vault_status, vault_sync,
+    DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_MODEL_COMMIT, LocalEmbedder, ModelDownloadOptions,
+    PersistenceMode, base_data_dir, default_vault_dir, dir_size_bytes, is_offline_mode,
+    models_cache_dir, vault_init, vault_status, vault_sync,
 };
 use std::{io::Read, path::PathBuf};
 
@@ -24,10 +25,22 @@ enum ModeArg { Solo, Team }
 
 #[derive(Debug, Subcommand)]
 enum ModelsAction {
-    /// Show cached local embedding models and active lazy Tier 2 policy.
+    /// Show cached local embedding models and zero-egress Tier 2 policy.
     Status,
-    /// Pre-download the local CPU embedding model into ~/.cache/skellycode/models/ for offline use.
-    Prefetch { #[arg(long, default_value = DEFAULT_LOCAL_MODEL)] model: String },
+    /// Explicitly download/verify a pinned local CPU embedding model into ~/.cache/skellycode/models/.
+    Prefetch {
+        #[arg(long, default_value = DEFAULT_LOCAL_MODEL)]
+        model: String,
+        /// Optional pre-downloaded local directory (air-gap import with SHA-256 verification).
+        #[arg(long)]
+        from_dir: Option<PathBuf>,
+        /// Optional private mirror base URL (or SKELLYCODE_MODEL_BASE_URL).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional corporate CA certificate bundle path (or SKELLYCODE_CA_BUNDLE / SSL_CERT_FILE).
+        #[arg(long)]
+        ca_bundle: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -190,14 +203,17 @@ async fn main() -> Result<()> {
         Commands::Models { action } => match action {
             ModelsAction::Status => {
                 let dir = models_cache_dir()?;
+                let cached = LocalEmbedder::load_cached_only(DEFAULT_LOCAL_MODEL).ok().flatten().is_some();
                 println!(
-                    "MODELS CACHE: {}\npolicy: auto (Tier 0/1 = 0 MB downloaded; Tier 2 > 5,000 files = lazy download)\ndefault_model: {}\ncached_size: {:.1} MB",
-                    dir.display(), DEFAULT_LOCAL_MODEL, dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0)
+                    "MODELS CACHE: {}\npolicy: zero-egress (search/index never download; run `skellycode models prefetch` to opt in)\noffline_mode: {}\ndefault_model: {} (commit {})\nverified_local_cache: {}\ncached_size: {:.1} MB",
+                    dir.display(), is_offline_mode(), DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_MODEL_COMMIT,
+                    cached, dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0)
                 );
             }
-            ModelsAction::Prefetch { model } => {
-                println!("Downloading/verifying local CPU model '{model}'...");
-                let emb = LocalEmbedder::load_or_download(&model)?;
+            ModelsAction::Prefetch { model, from_dir, base_url, ca_bundle } => {
+                println!("Prefetching and verifying pinned local CPU model '{model}' (SHA-256 streaming)...");
+                let opts = ModelDownloadOptions { base_url, ca_bundle, from_dir };
+                let emb = LocalEmbedder::prefetch(&model, &opts)?;
                 let dir = models_cache_dir()?;
                 println!("MODEL READY: {} (cache: {}, {:.1} MB)", emb.model_id, dir.display(), dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0));
             }

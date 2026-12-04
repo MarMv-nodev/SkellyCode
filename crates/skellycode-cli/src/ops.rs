@@ -311,21 +311,35 @@ pub fn search_on(paths: &ProjectPaths, store: &mut SkellyStore, query: &str, sco
     let cfg = load_effective_config(paths);
     let tier = ScaleTier::from_file_count(store.file_count()?);
     let allow_file_vectors = kind_parsed.is_none() || kind_parsed == Some(NodeKind::File);
+    let mut missing_model_notice = false;
     let hits = if allow_file_vectors && should_activate_embeddings(tier, &cfg.embeddings) {
-        let emb = LocalEmbedder::load_or_download_cached(DEFAULT_LOCAL_MODEL)?;
-        store.sync_semantic_card_embeddings(&emb)?;
-        let wants_tests = query.to_ascii_lowercase().contains("test");
-        match emb.embed_batch(&[query.to_string()]).first() {
-            Some(q_vec) => {
-                let vec_ranked = store.vector_search(q_vec, &emb.model_id, scope, wants_tests, limit * 2)?;
-                rrf_fuse_hits(bm25, &vec_ranked, |id| store.lookup_node_as_hit(id).ok().flatten(), limit)
+        match LocalEmbedder::load_cached_only_cached(DEFAULT_LOCAL_MODEL)? {
+            Some(emb) => {
+                store.sync_semantic_card_embeddings(&emb)?;
+                let wants_tests = query.to_ascii_lowercase().contains("test");
+                match emb.embed_batch(&[query.to_string()]).first() {
+                    Some(q_vec) => {
+                        let vec_ranked = store.vector_search(q_vec, &emb.model_id, scope, wants_tests, limit * 2)?;
+                        rrf_fuse_hits(bm25, &vec_ranked, |id| store.lookup_node_as_hit(id).ok().flatten(), limit)
+                    }
+                    None => bm25,
+                }
             }
-            None => bm25,
+            None => {
+                missing_model_notice = true;
+                bm25
+            }
         }
     } else {
         bm25
     };
-    fmt_or_json(&hits, json, || format_search_compact(query, &hits, token_budget))
+    fmt_or_json(&hits, json, || {
+        let mut out = format_search_compact(query, &hits, token_budget);
+        if missing_model_notice {
+            out.push_str("info: local semantic model not cached (BM25 only; run `skellycode models prefetch` for offline hybrid RRF)\n");
+        }
+        out
+    })
 }
 
 pub fn traverse_on(store: &SkellyStore, entity: &str, direction: &str, edge_kinds: Option<&[String]>, max_hops: u32, limit: usize, token_budget: usize, json: bool) -> Result<String> {
@@ -829,6 +843,34 @@ mod tests {
         assert!(hits.iter().all(|h| h["kind"] == "callable" && h["path"].as_str().unwrap().starts_with("src/sub")));
 
         unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn search_on_never_downloads_when_model_missing_even_with_embeddings_on() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (tmp.path().join("proj_zero_egress"), tmp.path().join("cache"), tmp.path().join("data"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn zero_egress_target() {}\n").unwrap();
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data);
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+        }
+
+        let (_, paths, mut store, _) = open_and_refresh(Some(&repo)).unwrap();
+        fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        fs::write(paths.solo_data_dir.join("config.toml"), "mode = \"solo\"\nembeddings = \"on\"\n").unwrap();
+
+        let out = search_on(&paths, &mut store, "zero_egress_target", None, None, 10, 1500, false).unwrap();
+        assert!(out.contains("zero_egress_target"), "expected BM25 hit, got:\n{out}");
+        assert!(out.contains("skellycode models prefetch"), "expected prefetch hint, got:\n{out}");
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_DATA_DIR");
         }
