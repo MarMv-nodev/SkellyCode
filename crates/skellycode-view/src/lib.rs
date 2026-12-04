@@ -1,11 +1,13 @@
 //! On-demand compact, vertical Mermaid, and self-contained offline ELK.js + SVG viewers.
 
 use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use skellycode_core::{SkellyStore, ProjectIdentity, ScaleTier, is_test_entity, redact_sensitive, sanitize_untrusted_text};
 use flate2::read::GzDecoder;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::OnceLock;
@@ -17,7 +19,7 @@ pub const MAX_MERMAID_BYTES: usize = 10_000;
 static VIEWER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.js.gz"));
 static VIEWER_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.css.gz"));
 static ELK_WORKER_B64: &str = include_str!(concat!(env!("OUT_DIR"), "/elk-worker.min.js.gz.b64"));
-static VIEWER_ASSETS: OnceLock<(String, String)> = OnceLock::new();
+static VIEWER_ASSETS: OnceLock<(String, String, String)> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewerNode {
@@ -461,14 +463,33 @@ fn escape_json_for_script_tag(json: &str) -> String {
     out
 }
 
+fn viewer_assets() -> Result<&'static (String, String, String)> {
+    if let Some(cached) = VIEWER_ASSETS.get() {
+        return Ok(cached);
+    }
+    let js = gunzip_to_string(VIEWER_JS_GZ)?;
+    let css = gunzip_to_string(VIEWER_CSS_GZ)?;
+    let digest = Sha256::digest(js.as_bytes());
+    let js_sha256_b64 = BASE64_STD.encode(digest);
+    Ok(VIEWER_ASSETS.get_or_init(|| (js, css, js_sha256_b64)))
+}
+
+/// Strict CSP policy for `<meta http-equiv="Content-Security-Policy">` in offline `view.html`.
+pub fn viewer_csp_meta_value() -> Result<String> {
+    let (_, _, js_hash) = viewer_assets()?;
+    Ok(format!(
+        "default-src 'none'; script-src 'sha256-{js_hash}'; worker-src blob:; child-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none';"
+    ))
+}
+
+/// Strict HTTP `Content-Security-Policy` header for `skellycode view --serve` (adds `frame-ancestors 'none'`).
+pub fn viewer_csp_http_header() -> Result<String> {
+    Ok(format!("{} frame-ancestors 'none';", viewer_csp_meta_value()?))
+}
+
 pub fn render_html(payload: &ViewerPayload) -> Result<String> {
-    let (js, css) = match VIEWER_ASSETS.get() {
-        Some(cached) => cached,
-        None => {
-            let built = (gunzip_to_string(VIEWER_JS_GZ)?, gunzip_to_string(VIEWER_CSS_GZ)?);
-            VIEWER_ASSETS.get_or_init(|| built)
-        }
-    };
+    let (js, css, _) = viewer_assets()?;
+    let csp_meta = viewer_csp_meta_value()?;
     let worker_b64 = ELK_WORKER_B64;
     let safe_json = escape_json_for_script_tag(&serde_json::to_string(payload)?);
     let title = payload.root_name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
@@ -478,6 +499,7 @@ pub fn render_html(payload: &ViewerPayload) -> Result<String> {
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="{csp_meta}">
 <link rel="icon" href="data:,"><title>SkellyCode — {title}</title><style>{css}</style>
 </head>
 <body>
@@ -613,6 +635,18 @@ mod tests {
         let html = render_html(&build_viewer_payload(&store, &id, "solo", 100).unwrap()).unwrap();
         assert!(html.contains("<!DOCTYPE html>") && html.contains("100dvh") && (html.contains("touch-action:none") || html.contains("touch-action: none")));
         assert!(!html.contains("</script><script>alert(1)</script>") && html.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn render_html_includes_strict_csp_and_zero_new_function() {
+        let (_t, store, id) = make_test_store(2, 1);
+        let html = render_html(&build_viewer_payload(&store, &id, "solo", 100).unwrap()).unwrap();
+        assert!(html.contains("http-equiv=\"Content-Security-Policy\""), "missing CSP meta tag");
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("script-src 'sha256-"));
+        assert!(html.contains("worker-src blob:"));
+        assert!(!html.contains("unsafe-eval"));
+        assert!(!html.contains("new Function"), "viewer JS bundle must not contain new Function()");
     }
 
     #[test]

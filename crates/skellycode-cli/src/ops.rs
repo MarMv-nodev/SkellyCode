@@ -1,5 +1,14 @@
+use crate::http_mcp::{build_allowed_hosts, extract_host_name, extract_origin_host, generate_csprng_token};
 use anyhow::{Context, Result, bail};
-use axum::{Router, http::{HeaderValue, header}, response::IntoResponse, routing::get};
+use axum::{
+    Router,
+    extract::{Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use constant_time_eq::constant_time_eq;
 use skellycode_core::{
     SkellyStore, DEFAULT_LOCAL_MODEL, EdgeKind, LocalEmbedder, NodeKind, OverviewReport,
     PersistenceMode, ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection,
@@ -15,7 +24,7 @@ use skellycode_graph::{
     run_transient_analytics,
 };
 use skellycode_parse::{IndexStats, index_repository};
-use skellycode_view::{build_viewer_payload, render_html, render_mermaid};
+use skellycode_view::{build_viewer_payload, render_html, render_mermaid, viewer_csp_http_header};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
@@ -454,28 +463,81 @@ pub fn run_view(root: Option<&Path>, format: &str, out_path: Option<&Path>, max_
     view_on(&id, &paths, &store, format, out_path, max_files, max_nodes)
 }
 
-pub async fn serve_view_http(root: Option<&Path>, port: u16, max_files: usize) -> Result<()> {
-    let (id, paths, store, _) = open_and_refresh(root)?;
-    let payload = build_viewer_payload(&store, &id, detect_active_mode(&paths).as_str(), max_files)?;
-    let html = Arc::new(render_html(&payload)?);
+#[derive(Clone)]
+struct ViewSecState {
+    allowed_hosts: Arc<std::collections::HashSet<String>>,
+    cap_token: Arc<String>,
+    csp_header: HeaderValue,
+}
+
+#[derive(Deserialize)]
+struct ViewTokenQuery {
+    token: Option<String>,
+}
+
+async fn view_security_middleware(State(st): State<ViewSecState>, req: Request, next: Next) -> Response {
+    if !extract_host_name(req.headers(), req.uri()).is_some_and(|h| st.allowed_hosts.contains(&h)) {
+        return (StatusCode::FORBIDDEN, "Forbidden: untrusted or missing Host header").into_response();
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let ok = origin.to_str().ok().and_then(extract_origin_host).is_some_and(|h| st.allowed_hosts.contains(&h));
+        if !ok {
+            return (StatusCode::FORBIDDEN, "Forbidden: untrusted Origin header").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+pub fn build_view_http_router(
+    html: Arc<String>, allowed_hosts: std::collections::HashSet<String>, cap_token: Arc<String>,
+) -> Result<Router> {
+    let csp_header = HeaderValue::from_str(&viewer_csp_http_header()?)
+        .context("invalid viewer CSP header")?;
+    let sec = ViewSecState { allowed_hosts: Arc::new(allowed_hosts), cap_token, csp_header };
+    let sec_route = sec.clone();
     let h = Arc::clone(&html);
-    let app = Router::new()
-        .route("/", get(move || {
+    Ok(Router::new()
+        .route("/", get(move |Query(q): Query<ViewTokenQuery>, headers: axum::http::HeaderMap| {
             let body = (*h).clone();
+            let st = sec_route.clone();
             async move {
+                let supplied = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+                    headers.get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+                        .map(str::trim)
+                });
+                let ok = supplied.is_some_and(|tok| constant_time_eq(tok.as_bytes(), st.cap_token.as_bytes()));
+                if !ok {
+                    return (StatusCode::UNAUTHORIZED, "Unauthorized: valid viewer capability token required").into_response();
+                }
                 ([
                     (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
                     (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (header::CONTENT_SECURITY_POLICY, st.csp_header),
+                    (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+                    (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+                    (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
                 ], body).into_response()
             }
         }))
-        .route("/health", get(|| async { "ok" }));
+        .route("/health", get(|| async { "ok" }))
+        .layer(middleware::from_fn_with_state(sec, view_security_middleware)))
+}
+
+pub async fn serve_view_http(root: Option<&Path>, port: u16, max_files: usize, allow_hosts: Vec<String>, token: Option<String>) -> Result<()> {
+    let (id, paths, store, _) = open_and_refresh(root)?;
+    let payload = build_viewer_payload(&store, &id, detect_active_mode(&paths).as_str(), max_files)?;
+    let html = Arc::new(render_html(&payload)?);
+    let cap_token = token.filter(|s| !s.trim().is_empty()).unwrap_or_else(generate_csprng_token);
+    let allowed = build_allowed_hosts("127.0.0.1", &allow_hosts);
+    let app = build_view_http_router(html, allowed, Arc::new(cap_token.clone()))?;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await.with_context(|| format!("failed to bind viewer server on http://{addr}"))?;
     let actual = listener.local_addr()?;
-    eprintln!("SkellyCode viewer serving {} ({} nodes, {} edges) at http://{actual}/", payload.root_name, payload.nodes.len(), payload.edges.len());
+    eprintln!("SkellyCode viewer serving {} ({} nodes, {} edges) at http://{actual}/?token={cap_token}", payload.root_name, payload.nodes.len(), payload.edges.len());
     eprintln!("For phone access over Tailscale: tailscale serve --bg {}", actual.port());
     eprintln!("Press Ctrl+C to stop.");
     axum::serve(listener, app)
@@ -885,5 +947,46 @@ mod tests {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_DATA_DIR");
         }
+    }
+
+    #[tokio::test]
+    async fn view_serve_enforces_host_origin_capability_token_and_csp_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let allowed = build_allowed_hosts("127.0.0.1", &[]);
+        let cap = "cap-token-xyz-987654321".to_string();
+        let app = build_view_http_router(Arc::new("<html>ok</html>".into()), allowed, Arc::new(cap.clone())).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let send = |req: String| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_millis(400), s.read_to_end(&mut buf)).await;
+            String::from_utf8_lossy(&buf).to_string()
+        };
+
+        // Bad Host -> 403
+        let r_host = send(format!("GET /?token={cap} HTTP/1.1\r\nHost: evil.attacker.com\r\nConnection: close\r\n\r\n")).await;
+        assert!(r_host.starts_with("HTTP/1.1 403"), "got:\n{r_host}");
+
+        // Bad Origin -> 403
+        let r_orig = send(format!("GET /?token={cap} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n", addr.port())).await;
+        assert!(r_orig.starts_with("HTTP/1.1 403"), "got:\n{r_orig}");
+
+        // Missing token -> 401
+        let r_no_tok = send(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port())).await;
+        assert!(r_no_tok.starts_with("HTTP/1.1 401"), "got:\n{r_no_tok}");
+
+        // Valid capability token -> 200 with strict CSP + Referrer-Policy + X-Frame-Options
+        let r_ok = send(format!("GET /?token={cap} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port())).await;
+        let low = r_ok.to_ascii_lowercase();
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "got:\n{r_ok}");
+        assert!(low.contains("content-security-policy:") && low.contains("frame-ancestors 'none'"));
+        assert!(low.contains("referrer-policy: no-referrer") && low.contains("x-content-type-options: nosniff"));
+        handle.abort();
     }
 }

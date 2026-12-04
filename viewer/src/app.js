@@ -26,13 +26,12 @@ async function createOfflineElk() {
   const bin = atob(b64);
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
   const workerText = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+  const workerUrl = URL.createObjectURL(new Blob([workerText], { type: "application/javascript" }));
   try {
-    const worker = new Worker(URL.createObjectURL(new Blob([workerText], { type: "application/javascript" })));
+    const worker = new Worker(workerUrl);
     return new ELK({ algorithms: ["layered"], workerFactory: () => worker });
-  } catch {
-    const mod = { exports: {} };
-    new Function("module", "exports", workerText)(mod, mod.exports);
-    return new ELK({ algorithms: ["layered"], workerFactory: () => new mod.exports.Worker() });
+  } finally {
+    URL.revokeObjectURL(workerUrl);
   }
 }
 

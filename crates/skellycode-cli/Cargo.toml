@@ -27,13 +27,18 @@ encrypted-db-system-openssl = ["skellycode-core/encrypted-db-system-openssl"]
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
+constant_time_eq.workspace = true
 skellycode-core = { path = "../skellycode-core" }
 skellycode-graph = { path = "../skellycode-graph" }
 skellycode-parse = { path = "../skellycode-parse" }
 skellycode-view = { path = "../skellycode-view" }
 directories.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
