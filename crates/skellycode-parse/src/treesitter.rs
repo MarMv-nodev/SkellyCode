@@ -1,5 +1,5 @@
 use crate::languages::CodeLang;
-use skellycode_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, is_test_entity};
+use skellycode_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, is_test_entity, sanitize_inline_untrusted, sanitize_untrusted_text};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use tree_sitter::{Language, Node, Parser};
@@ -134,7 +134,8 @@ fn is_symbol_public(lang: CodeLang, node: Node<'_>, name: &str, sig: &str) -> bo
 }
 
 fn first_line_sig(n: Node<'_>, bytes: &[u8]) -> String {
-    txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim().chars().take(120).collect()
+    let raw: String = txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim().chars().take(120).collect();
+    sanitize_untrusted_text(&raw)
 }
 
 fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
@@ -148,7 +149,8 @@ fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
         cur = s.prev_sibling();
     }
     lines.reverse();
-    lines.join(" ").chars().take(240).collect()
+    let raw: String = lines.join(" ").chars().take(240).collect();
+    sanitize_untrusted_text(&raw)
 }
 
 fn extract_declarator_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
@@ -348,7 +350,7 @@ fn walk_node<'a>(root: Node<'a>, init_scope: Option<&'a str>, init_test: bool, c
                 let is_public = !is_test && is_symbol_public(ctx.lang, node, name, &sig);
                 let rank = if is_test { 0.25 } else { 0.65 };
                 ctx.result.nodes.push(NodeRecord {
-                    id: sym_id.clone(), kind: NodeKind::Callable, name: name.to_string(), path: ctx.rel_path.into(),
+                    id: sym_id.clone(), kind: NodeKind::Callable, name: sanitize_inline_untrusted(name), path: ctx.rel_path.into(),
                     language: ctx.lang.as_str().into(), start_line, end_line,
                     signature: sig, doc: preceding_doc(doc_anchor, ctx.bytes),
                     content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
@@ -381,7 +383,7 @@ fn walk_node<'a>(root: Node<'a>, init_scope: Option<&'a str>, init_test: bool, c
                 let is_public = !is_test && is_symbol_public(ctx.lang, node, &scoped, &sig);
                 let rank = if is_test { 0.25 } else if nk == NodeKind::Type { 0.8 } else { 0.6 };
                 ctx.result.nodes.push(NodeRecord {
-                    id: sym_id.clone(), kind: nk, name: scoped, path: ctx.rel_path.into(), language: ctx.lang.as_str().into(),
+                    id: sym_id.clone(), kind: nk, name: sanitize_inline_untrusted(&scoped), path: ctx.rel_path.into(), language: ctx.lang.as_str().into(),
                     start_line, end_line, signature: sig, doc: preceding_doc(node, ctx.bytes),
                     content_hash: if sym_hash.is_empty() { ctx.file_hash.into() } else { sym_hash },
                     rank_score: rank, subsystem: ctx.subsystem.into(), is_test, is_public,

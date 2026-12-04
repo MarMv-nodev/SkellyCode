@@ -1,6 +1,7 @@
 use crate::identity::{ProjectIdentity, ProjectPaths, get_or_create_machine_id};
 use crate::model::SemanticAnnotation;
 use crate::redact::redact_sensitive;
+use crate::sanitize::{sanitize_inline_untrusted, sanitize_untrusted_text};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -123,8 +124,12 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
         (p.extension().and_then(|x| x.to_str()) == Some("md")).then(|| fs::read_to_string(&p).ok()).flatten()
             .and_then(|raw| parse_frontmatter_md(&raw))
             .map(|(fm, summary)| SemanticAnnotation {
-                target_id: fm.target_id, source_layer: layer.into(), summary, tags: fm.tags,
-                invariants: fm.invariants, content_hash: fm.content_hash, lamport: fm.lamport,
+                target_id: sanitize_inline_untrusted(&fm.target_id),
+                source_layer: layer.into(),
+                summary: sanitize_untrusted_text(&summary),
+                tags: fm.tags.into_iter().map(|t| sanitize_inline_untrusted(&t)).filter(|t| !t.is_empty()).collect(),
+                invariants: fm.invariants.into_iter().map(|i| sanitize_inline_untrusted(&i)).filter(|i| !i.is_empty()).collect(),
+                content_hash: fm.content_hash, lamport: fm.lamport,
                 machine_id: fm.machine_id, updated_at: fm.updated_at, stale: false,
             })
     }).collect()
@@ -185,9 +190,9 @@ pub fn write_annotation(
     let lamport = fs::read_to_string(&md_path).ok().and_then(|r| parse_frontmatter_md(&r)).map(|(f, _)| f.lamport).unwrap_or(0) + 1;
     let machine_id = get_or_create_machine_id()?;
     let updated_at = Utc::now().to_rfc3339();
-    let clean_summary = redact_sensitive(summary);
+    let clean_summary = sanitize_untrusted_text(&redact_sensitive(summary));
     let clean_vec = |xs: &[String]| -> Vec<String> {
-        xs.iter().map(|s| redact_sensitive(s).trim().to_string()).filter(|s| !s.is_empty()).collect()
+        xs.iter().map(|s| sanitize_inline_untrusted(&redact_sensitive(s))).filter(|s| !s.is_empty()).collect()
     };
     let (clean_tags, clean_invariants) = (clean_vec(tags), clean_vec(invariants));
 

@@ -3,6 +3,7 @@ pub mod identity;
 pub mod model;
 pub mod notes;
 pub mod redact;
+pub mod sanitize;
 pub mod store;
 pub mod tokenizer;
 pub mod vault;
@@ -27,6 +28,10 @@ pub use notes::{
     load_effective_config, load_merged_annotations, switch_persistence_mode, write_annotation,
 };
 pub use redact::redact_sensitive;
+pub use sanitize::{
+    UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, frame_untrusted_output, sanitize_inline_untrusted,
+    sanitize_untrusted_text,
+};
 pub use store::{
     AnalyticsNodeLite, SkellyStore, BridgeNodeLite, CompactEdge, GraphEdgeLite, GraphNodeLite,
     SymbolCandidate, format_overview_compact, format_search_compact, format_traverse_compact,

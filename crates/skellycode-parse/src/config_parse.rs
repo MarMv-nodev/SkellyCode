@@ -1,6 +1,6 @@
 use crate::languages::ConfigLang;
 use crate::resolver::CargoDepRaw;
-use skellycode_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord};
+use skellycode_core::{Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, sanitize_untrusted_text};
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -16,9 +16,11 @@ pub fn parse_config_file(lang: ConfigLang, rel_path: &str, source: &str, file_ha
     let mut out = ParsedConfig::default();
     let file_id = format!("file:{rel_path}");
     let push_chan = |out: &mut ParsedConfig, lang_s: &str, name: &str, sig: &str, kind: EdgeKind| {
-        let id = format!("chan:{rel_path}#{name}");
-        let mut n = NodeRecord::simple(&id, NodeKind::DataChannel, name, rel_path, lang_s, file_hash, 0.7, subsystem);
-        n.signature = sig.chars().take(120).collect();
+        let clean_name = sanitize_untrusted_text(name);
+        let id = format!("chan:{rel_path}#{clean_name}");
+        let mut n = NodeRecord::simple(&id, NodeKind::DataChannel, &clean_name, rel_path, lang_s, file_hash, 0.7, subsystem);
+        let raw_sig: String = sig.chars().take(120).collect();
+        n.signature = sanitize_untrusted_text(&raw_sig);
         out.nodes.push(n);
         out.edges.push(EdgeRecord::new(&file_id, id, kind, Confidence::ResolvedAst, ""));
     };

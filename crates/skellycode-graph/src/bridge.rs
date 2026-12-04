@@ -1,6 +1,8 @@
 use crate::analytics::TransientGraph;
 use anyhow::Result;
-use skellycode_core::{SkellyStore, Confidence, EdgeKind, NodeKind};
+use skellycode_core::{
+    SkellyStore, Confidence, EdgeKind, NodeKind, frame_untrusted_output, sanitize_inline_untrusted,
+};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::EdgeRef;
@@ -216,38 +218,50 @@ pub fn find_bridge(store: &SkellyStore, from_q: &[String], to_q: &[String], max_
 
 pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(500);
-    let mut out = format!("BRIDGE [{}] <-> [{}]\n", r.from_queries.join(", "), r.to_queries.join(", "));
-    if r.has_uncertain_edges { out.push_str("! note: includes heuristic/event edges (verify dynamically)\n"); }
-    out.push_str("anchors:\n");
+    let fq: Vec<String> = r.from_queries.iter().map(|q| sanitize_inline_untrusted(q)).collect();
+    let tq: Vec<String> = r.to_queries.iter().map(|q| sanitize_inline_untrusted(q)).collect();
+    let mut header = format!("BRIDGE [{}] <-> [{}]\n", fq.join(", "), tq.join(", "));
+    if r.has_uncertain_edges { header.push_str("! note: includes heuristic/event edges (verify dynamically)\n"); }
+    let mut body = String::from("anchors:\n");
     for (lbl, seeds) in [("A", &r.from_seeds), ("B", &r.to_seeds)] {
-        for s in seeds.iter().take(3) { out.push_str(&format!("  {lbl}: {} ({}:{})\n", s.name, s.path, s.start_line)); }
+        for s in seeds.iter().take(3) {
+            body.push_str(&format!("  {lbl}: {} ({}:{})\n", sanitize_inline_untrusted(&s.name), sanitize_inline_untrusted(&s.path), s.start_line));
+        }
     }
     if r.direct_paths.is_empty() {
-        out.push_str("paths: none (disconnected subsystems — see shared substrates)\n");
+        body.push_str("paths: none (disconnected subsystems — see shared substrates)\n");
     } else {
-        out.push_str(&format!("paths ({}):\n", r.direct_paths.len()));
+        body.push_str(&format!("paths ({}):\n", r.direct_paths.len()));
         for (idx, p) in r.direct_paths.iter().enumerate() {
             let mut blk = format!("  #{idx} (cost {:.2}):\n", p.total_cost);
             for h in &p.hops {
-                let loc = if h.start_line > 0 { format!("{}:{}", h.path, h.start_line) } else { h.path.clone() };
+                let hp = sanitize_inline_untrusted(&h.path);
+                let hn = sanitize_inline_untrusted(&h.name);
+                let loc = if h.start_line > 0 { format!("{hp}:{}", h.start_line) } else { hp };
                 match (&h.via_edge, &h.direction, &h.confidence) {
-                    (Some(ek), Some(d), Some(c)) => blk.push_str(&format!("    {d} [{ek}|{c}] {} ({loc})\n", h.name)),
-                    _ => blk.push_str(&format!("    * {} ({loc})\n", h.name)),
+                    (Some(ek), Some(d), Some(c)) => blk.push_str(&format!("    {d} [{ek}|{c}] {hn} ({loc})\n")),
+                    _ => blk.push_str(&format!("    * {hn} ({loc})\n")),
                 }
             }
-            if out.len() + blk.len() > cap { out.push_str("  ... (remaining paths omitted by token budget)\n"); break; }
-            out.push_str(&blk);
+            if header.len() + body.len() + blk.len() + 180 > cap { body.push_str("  ... (remaining paths omitted by token budget)\n"); break; }
+            body.push_str(&blk);
         }
     }
-    if !r.shared_substrates.is_empty() && out.len() + 80 < cap {
-        out.push_str("shared_substrates:\n");
+    if !r.shared_substrates.is_empty() && header.len() + body.len() + 260 < cap {
+        body.push_str("shared_substrates:\n");
         for sub in r.shared_substrates.iter().take(4) {
-            let line = format!("  ~ [{}] {} ({}) — {}\n", sub.kind, sub.name, sub.path, sub.reason);
-            if out.len() + line.len() > cap { break; }
-            out.push_str(&line);
+            let line = format!(
+                "  ~ [{}] {} ({}) — {}\n",
+                sub.kind,
+                sanitize_inline_untrusted(&sub.name),
+                sanitize_inline_untrusted(&sub.path),
+                sanitize_inline_untrusted(&sub.reason)
+            );
+            if header.len() + body.len() + line.len() + 180 > cap { break; }
+            body.push_str(&line);
         }
     }
-    out
+    frame_untrusted_output(&header, &body)
 }
 
 #[cfg(test)]

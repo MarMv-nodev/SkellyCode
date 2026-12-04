@@ -4,9 +4,10 @@ use skellycode_core::{
     SkellyStore, DEFAULT_LOCAL_MODEL, EdgeKind, LocalEmbedder, NodeKind, OverviewReport,
     PersistenceMode, ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection,
     annotations_fingerprint, detect_active_mode, format_overview_compact, format_search_compact,
-    format_traverse_compact, is_code_workspace, load_effective_config, load_merged_annotations,
-    notes::atomic_write, resolve_project_identity, resolve_project_paths, rrf_fuse_hits,
-    should_activate_embeddings, switch_persistence_mode, write_annotation,
+    format_traverse_compact, frame_untrusted_output, is_code_workspace, load_effective_config,
+    load_merged_annotations, notes::atomic_write, resolve_project_identity, resolve_project_paths,
+    rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings, switch_persistence_mode,
+    write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
@@ -534,11 +535,12 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
         if !seen_roots.insert(identity.worktree_root.clone()) { continue; }
         let Ok(paths) = resolve_project_paths(&identity) else { continue };
         let root_str = identity.worktree_root.to_string_lossy().into_owned();
+        let safe_root = sanitize_inline_untrusted(&root_str);
 
         let Some(lock) = IndexLock::try_acquire(&paths.worktree_cache_dir) else {
             if is_session_start {
                 notices.push(format!(
-                    "[SkellyCode] Indexing `{root_str}` in background (in progress). Call `skellycode_skellycode` MCP (`project_root=\"{root_str}\"`) or `skellycode` CLI when ready."
+                    "workspace={safe_root} status=indexing in progress (project_root=\"{safe_root}\")"
                 ));
             }
             continue;
@@ -562,7 +564,7 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
             }
             if is_session_start {
                 notices.push(format!(
-                    "[SkellyCode] Indexing `{root_str}` in background (large repo). Call `skellycode_skellycode` MCP (`project_root=\"{root_str}\"`) or `skellycode` CLI when exploring."
+                    "workspace={safe_root} status=indexing_background_large_repo (project_root=\"{safe_root}\")"
                 ));
             }
             continue;
@@ -576,7 +578,7 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
             let stale_cnt = ov.stale_annotations.len();
             let active_cnt = ov.annotated_count.saturating_sub(stale_cnt);
             let notes_part = if stale_cnt > 0 {
-                let shown: Vec<&str> = ov.stale_annotations.iter().take(3).map(String::as_str).collect();
+                let shown: Vec<String> = ov.stale_annotations.iter().take(3).map(|s| sanitize_inline_untrusted(s)).collect();
                 let extra = if stale_cnt > shown.len() { format!(", +{} more", stale_cnt - shown.len()) } else { String::new() };
                 format!("; {active_cnt} active, {stale_cnt} stale notes ({}{extra})", shown.join(", "))
             } else if active_cnt > 0 {
@@ -585,17 +587,21 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
                 String::new()
             };
             notices.push(format!(
-                "[SkellyCode] Ready for `{root_str}` ({} files, {}{notes_part}). Use `skellycode_skellycode` MCP (`skelly_overview`/`skelly_search`/`skelly_traverse`/`skelly_bridge`/`skelly_annotate` with `project_root=\"{root_str}\"`) or `skellycode` CLI before broad grepping.",
+                "workspace={safe_root} ({} files, {}{notes_part}; project_root=\"{safe_root}\")",
                 ov.file_count, ov.scale_tier.as_str()
             ));
         }
     }
 
     if is_session_start && !notices.is_empty() {
+        let framed = frame_untrusted_output(
+            "[SkellyCode] Workspaces ready. Use `skellycode_skellycode` MCP (`skelly_overview`/`skelly_search`/`skelly_traverse`/`skelly_bridge`/`skelly_annotate` with `project_root`) or `skellycode` CLI before broad grepping.",
+            &notices.join("\n"),
+        );
         let out = serde_json::json!({
             "injectSteps": [{
                 "systemMessage": {
-                    "systemMessage": notices.join("\n")
+                    "systemMessage": framed
                 }
             }]
         });
