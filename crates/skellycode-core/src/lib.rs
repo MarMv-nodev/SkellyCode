@@ -39,9 +39,9 @@ pub use sanitize::{
     sanitize_untrusted_text,
 };
 pub use store::{
-    AnalyticsNodeLite, SkellyStore, BridgeNodeLite, CompactEdge, GraphEdgeLite, GraphNodeLite,
-    SymbolCandidate, format_overview_compact, format_search_compact, format_traverse_compact,
-    resolve_db_encryption_key,
+    AnalyticsNodeLite, BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, GraphEdgeLite,
+    GraphNodeLite, SkellyStore, SnapshotInfo, SymbolCandidate, format_overview_compact,
+    format_search_compact, format_traverse_compact, resolve_db_encryption_key,
 };
 pub use vault::{
     MergeOutcome, VaultStatus, default_vault_dir, is_vault_initialized, merge_domain_markdown,

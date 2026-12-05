@@ -506,6 +506,47 @@ pub fn view_on(id: &ProjectIdentity, paths: &ProjectPaths, store: &SkellyStore, 
     }
 }
 
+pub fn run_snapshot_export(root: Option<&Path>, out: &Path) -> Result<String> {
+    let (id, _, store, _) = open_and_refresh(root)?;
+    let info = store.export_snapshot(out)?;
+    Ok(format!(
+        "SNAPSHOT EXPORTED {} -> {}\nfiles={} | nodes={} | size={:.2} MB\nsha256={}",
+        id.project_id, info.path.display(), info.file_count, info.node_count,
+        info.size_bytes as f64 / (1024.0 * 1024.0), info.sha256
+    ))
+}
+
+pub fn run_snapshot_import(root: Option<&Path>, file: &Path, sha256: Option<&str>) -> Result<String> {
+    let id = resolve_project_identity(&resolve_root(root)?)?;
+    let paths = resolve_project_paths(&id)?;
+    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+    let info = SkellyStore::import_snapshot(file, &paths.worktree_cache_dir, sha256)?;
+    Ok(format!(
+        "SNAPSHOT IMPORTED {} (overlay attached)\nbase={} | files={} | nodes={} | size={:.2} MB\nsha256={}",
+        id.project_id, info.path.display(), info.file_count, info.node_count,
+        info.size_bytes as f64 / (1024.0 * 1024.0), info.sha256
+    ))
+}
+
+pub fn run_snapshot_status(root: Option<&Path>) -> Result<String> {
+    let id = resolve_project_identity(&resolve_root(root)?)?;
+    let paths = resolve_project_paths(&id)?;
+    if !paths.db_path.exists() {
+        return Ok(format!("SNAPSHOT STATUS {} | no local graph.db yet", id.project_id));
+    }
+    let store = SkellyStore::open(&paths.db_path)?;
+    match store.base_snapshot_path() {
+        Some(base) => Ok(format!(
+            "SNAPSHOT OVERLAY ACTIVE | project={} | base={} | total_files={}",
+            id.project_id, base.display(), store.file_count()?
+        )),
+        None => Ok(format!(
+            "SNAPSHOT OVERLAY INACTIVE | project={} | local_files={}",
+            id.project_id, store.file_count()?
+        )),
+    }
+}
+
 pub fn run_ingest_scip(root: Option<&Path>, scip_file: &Path) -> Result<String> {
     let (id, paths, mut store, _) = open_and_refresh(root)?;
     let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);

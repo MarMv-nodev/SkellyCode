@@ -44,6 +44,25 @@ enum ModelsAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum SnapshotAction {
+    /// Export a compacted, immutable WAL-free SQLite snapshot (`VACUUM INTO`) with SHA-256 digest.
+    Export {
+        #[arg(long)] out: PathBuf,
+        #[arg(long)] root: Option<PathBuf>,
+    },
+    /// Import a CI prebuilt snapshot as read-only base (`ATTACH DATABASE`) beneath the local delta overlay.
+    Import {
+        file: PathBuf,
+        #[arg(long)] sha256: Option<String>,
+        #[arg(long)] root: Option<PathBuf>,
+    },
+    /// Show whether a CI base snapshot overlay is attached to the current workspace.
+    Status {
+        #[arg(long)] root: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum VaultAction {
     /// Initialize or connect the personal private Git vault (reads SKELLYCODE_VAULT_REPO if omitted).
     Init { remote_url: Option<String> },
@@ -124,6 +143,8 @@ enum Commands {
     },
     /// Switch project persistence between Solo Local (default) and Team Shared (.skellycode/).
     Mode { #[arg(value_enum)] target: ModeArg, #[arg(long)] root: Option<PathBuf> },
+    /// Manage CI prebuilt snapshots and stacked SQLite local delta overlays.
+    Snapshot { #[command(subcommand)] action: SnapshotAction },
     /// Manage personal multi-machine/remote sync via a private companion Git repo (SkellyCode Vault).
     Vault { #[command(subcommand)] action: VaultAction },
     /// Inspect or pre-download optional Tier 2 local CPU embedding models.
@@ -217,6 +238,11 @@ async fn main() -> Result<()> {
             let mode = match target { ModeArg::Solo => PersistenceMode::Solo, ModeArg::Team => PersistenceMode::Team };
             println!("{}", ops::run_mode(root.as_deref(), mode)?);
         }
+        Commands::Snapshot { action } => match action {
+            SnapshotAction::Export { out, root } => println!("{}", ops::run_snapshot_export(root.as_deref(), &out)?),
+            SnapshotAction::Import { file, sha256, root } => println!("{}", ops::run_snapshot_import(root.as_deref(), &file, sha256.as_deref())?),
+            SnapshotAction::Status { root } => println!("{}", ops::run_snapshot_status(root.as_deref())?),
+        },
         Commands::Vault { action } => {
             let vdir = default_vault_dir()?;
             match action {
