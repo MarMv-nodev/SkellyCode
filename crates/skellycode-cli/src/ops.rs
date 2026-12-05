@@ -25,16 +25,25 @@ use skellycode_graph::{
 };
 use skellycode_parse::{IndexStats, index_repository};
 use skellycode_view::{build_viewer_payload, render_html, render_mermaid, viewer_csp_http_header};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
+    notify::{RecommendedWatcher, RecursiveMode},
+};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
+};
 
-/// Advisory OS file lock (`flock` on Linux) preventing concurrent cold-index stampedes across hooks/CLI.
-#[cfg(target_os = "linux")]
+/// Cross-platform advisory OS file lock (`std::fs::File::lock`/`try_lock`, Rust 1.89+)
+/// on the sentinel `index.lock` file (NEVER `graph.db`), preventing cold-index stampedes.
 struct IndexLock {
     _file: std::fs::File,
 }
 
-#[cfg(target_os = "linux")]
 impl IndexLock {
     fn open_lock_file(cache_dir: &Path) -> Option<std::fs::File> {
         let _ = create_dir_all_private(cache_dir);
@@ -45,26 +54,16 @@ impl IndexLock {
     }
 
     fn try_acquire(cache_dir: &Path) -> Option<Self> {
-        use std::os::unix::io::AsRawFd;
         let file = Self::open_lock_file(cache_dir)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        (rc == 0).then_some(Self { _file: file })
+        file.try_lock().ok()?;
+        Some(Self { _file: file })
     }
 
     fn acquire_blocking(cache_dir: &Path) -> Option<Self> {
-        use std::os::unix::io::AsRawFd;
         let file = Self::open_lock_file(cache_dir)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        (rc == 0).then_some(Self { _file: file })
+        file.lock().ok()?;
+        Some(Self { _file: file })
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct IndexLock;
-#[cfg(not(target_os = "linux"))]
-impl IndexLock {
-    fn try_acquire(_cache_dir: &Path) -> Option<Self> { Some(Self) }
-    fn acquire_blocking(_cache_dir: &Path) -> Option<Self> { Some(Self) }
 }
 
 const SKIP_DIRS: &[&str] = &[
@@ -129,30 +128,137 @@ pub fn open_and_refresh(root: Option<&Path>) -> Result<(ProjectIdentity, Project
     Ok((identity, paths, store, stats))
 }
 
-/// Zero-polling kernel `inotify` dirty detector on Linux (graceful fallback if >2048 dirs or non-Linux).
-#[cfg(target_os = "linux")]
-struct DirWatcher {
-    fd: i32,
+pub fn watcher_backend_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    { "inotify" }
+    #[cfg(target_os = "macos")]
+    { "FSEvents" }
+    #[cfg(windows)]
+    { "ReadDirectoryChangesW" }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    { "notify" }
 }
 
-#[cfg(target_os = "linux")]
+fn path_in_skip_dirs(root: &Path, event_path: &Path) -> bool {
+    let rel = event_path.strip_prefix(root).unwrap_or(event_path);
+    rel.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        SKIP_DIRS.contains(&name.as_ref())
+    })
+}
+
+/// Cross-platform debounced OS filesystem watcher (`notify-debouncer-mini`:
+/// Linux `inotify`, macOS `FSEvents`, Windows `ReadDirectoryChangesW`).
+/// Filters ignored directories BEFORE registering watches on Linux and in callbacks everywhere.
+struct DirWatcher {
+    _debouncer: Debouncer<RecommendedWatcher>,
+    dirty: Arc<AtomicBool>,
+    needs_rewatch: Arc<AtomicBool>,
+}
+
 impl DirWatcher {
-    fn watch_tree(root: &Path, max_dirs: usize) -> Option<Self> {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 { return None; }
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MODIFY | libc::IN_CREATE | libc::IN_DELETE
-            | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    fn watch_tree(root: &Path, max_dirs: usize) -> std::result::Result<Self, String> {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let needs_rewatch = Arc::new(AtomicBool::new(false));
+        let dirty_cb = Arc::clone(&dirty);
+        let rewatch_cb = Arc::clone(&needs_rewatch);
+        let root_cb = root.to_path_buf();
+
+        let mut debouncer = new_debouncer(
+            Duration::from_millis(50),
+            move |res: DebounceEventResult| match res {
+                Ok(DebouncedEventBatch::Events(events)) => {
+                    let mut saw_relevant = false;
+                    let mut saw_dir_change = false;
+                    for ev in events {
+                        if path_in_skip_dirs(&root_cb, &ev.path) {
+                            continue;
+                        }
+                        saw_relevant = true;
+                        if ev.path.is_dir() || !ev.path.exists() {
+                            saw_dir_change = true;
+                        }
+                    }
+                    if saw_relevant {
+                        dirty_cb.store(true, Ordering::Release);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if saw_dir_change {
+                        rewatch_cb.store(true, Ordering::Release);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = saw_dir_change;
+                }
+                Ok(DebouncedEventBatch::Rescan) | Err(_) => {
+                    dirty_cb.store(true, Ordering::Release);
+                    rewatch_cb.store(true, Ordering::Release);
+                }
+                Ok(_) => {}
+            },
+        )
+        .map_err(|e| format!("failed to initialize {} watcher: {e}", watcher_backend_name()))?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut stack = vec![root.to_path_buf()];
+            let mut count = 0usize;
+            while let Some(dir) = stack.pop() {
+                if count >= max_dirs {
+                    return Err(format!("non-ignored directory count exceeds inotify budget ({max_dirs})"));
+                }
+                debouncer
+                    .watcher()
+                    .watch(&dir, RecursiveMode::NonRecursive)
+                    .map_err(|e| format!("inotify watch failed at {}: {e}", dir.display()))?;
+                count += 1;
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for e in rd.flatten() {
+                    if !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+                    let name = e.file_name();
+                    if SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) { continue; }
+                    stack.push(e.path());
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = max_dirs;
+            debouncer
+                .watcher()
+                .watch(root, RecursiveMode::Recursive)
+                .map_err(|e| format!("{} recursive watch failed: {e}", watcher_backend_name()))?;
+        }
+
+        Ok(Self { _debouncer: debouncer, dirty, needs_rewatch })
+    }
+
+    /// Returns `(is_dirty, needs_rewatch)` and clears both flags atomically.
+    fn poll_dirty(&self) -> (bool, bool) {
+        (
+            self.dirty.swap(false, Ordering::AcqRel),
+            self.needs_rewatch.swap(false, Ordering::AcqRel),
+        )
+    }
+}
+
+/// Read-only watcher health diagnostic used by `skellycode doctor`.
+pub fn check_watcher_health(root: &Path) -> (bool, String) {
+    let backend = watcher_backend_name();
+    let limit = default_watch_limit();
+    #[cfg(target_os = "linux")]
+    {
         let mut stack = vec![root.to_path_buf()];
         let mut count = 0usize;
         while let Some(dir) = stack.pop() {
-            if count >= max_dirs { unsafe { libc::close(fd); } return None; }
-            let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else { continue };
-            if unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) } < 0 {
-                unsafe { libc::close(fd); }
-                return None;
-            }
             count += 1;
+            if count > limit {
+                return (
+                    false,
+                    format!(
+                        "degraded ({backend}: >{limit} non-ignored dirs; falls back to 2s scan — increase fs.inotify.max_user_watches)"
+                    ),
+                );
+            }
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
                 if !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
@@ -161,32 +267,16 @@ impl DirWatcher {
                 stack.push(e.path());
             }
         }
-        Some(Self { fd })
+        (true, format!("native {backend} ({count} dirs, budget={limit})"))
     }
-
-    /// Returns `true` if any kernel filesystem event occurred since the last check (drains all events).
-    fn poll_dirty(&self) -> bool {
-        let mut buf = [0u8; 4096];
-        let mut dirty = false;
-        loop {
-            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 { dirty = true; } else { break; }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = limit;
+        match DirWatcher::watch_tree(root, limit) {
+            Ok(_) => (true, format!("native {backend} (recursive)")),
+            Err(reason) => (false, format!("degraded ({reason}; falls back to 2s scan)")),
         }
-        dirty
     }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for DirWatcher {
-    fn drop(&mut self) { unsafe { libc::close(self.fd); } }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct DirWatcher;
-#[cfg(not(target_os = "linux"))]
-impl DirWatcher {
-    fn watch_tree(_root: &Path, _max_dirs: usize) -> Option<Self> { None }
-    fn poll_dirty(&self) -> bool { true }
 }
 
 struct CachedRepo {
@@ -223,7 +313,7 @@ impl RepoSessionCache {
             let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
             let mut store = SkellyStore::open(&paths.db_path)?;
             // Establish watcher BEFORE indexing so edits occurring during indexing are never missed.
-            let watcher = DirWatcher::watch_tree(&identity.worktree_root, watch_limit);
+            let watcher = DirWatcher::watch_tree(&identity.worktree_root, watch_limit).ok();
             let watcher_exceeded = watcher.is_none();
             refresh_opened_locked(&identity, &paths, &mut store)?;
             let last_data_ver = store.data_version().unwrap_or(0);
@@ -235,16 +325,16 @@ impl RepoSessionCache {
         }
         let repo = map.get_mut(&key).unwrap();
         if !first_open {
-            let fs_dirty = match repo.watcher.as_ref() {
+            let (fs_dirty, needs_rewatch) = match repo.watcher.as_ref() {
                 Some(w) => w.poll_dirty(),
-                None => repo.last_fs_scan.elapsed() >= Duration::from_secs(2),
+                None => (repo.last_fs_scan.elapsed() >= Duration::from_secs(2), false),
             };
             let cur_dv = repo.store.data_version().unwrap_or(0);
             let cur_ann = annotations_fingerprint(&repo.paths);
             let db_or_ann_changed = cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig;
             if fs_dirty || db_or_ann_changed {
-                if fs_dirty && !repo.watcher_exceeded {
-                    repo.watcher = DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit);
+                if needs_rewatch && !repo.watcher_exceeded {
+                    repo.watcher = DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit).ok();
                     if repo.watcher.is_none() { repo.watcher_exceeded = true; }
                 }
                 let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
@@ -727,26 +817,75 @@ mod tests {
         let r1 = sess.with_repo(Some(&repo), |_, p, s| search_on(p, s, "alpha_orig", None, None, 5, 1000, false)).unwrap();
         assert!(r1.contains("alpha_orig"));
 
-        // Edit file in-place -> must be immediately visible on next cached call
+        // Helper: wait up to 450ms (well below the 2000ms fallback scan) for the 50ms debounced OS watcher.
+        let wait_until = |needle: &str, query: &str| {
+            let start = Instant::now();
+            loop {
+                let out = sess.with_repo(Some(&repo), |_, p, s| search_on(p, s, query, None, None, 5, 1000, false)).unwrap();
+                if out.contains(needle) { return out; }
+                assert!(start.elapsed() < Duration::from_millis(600), "debounced watcher did not observe '{needle}' in time; last:\n{out}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+
+        // Edit file in-place -> visible via native debounced watcher well before 2s fallback
         fs::write(repo.join("src/lib.rs"), "pub fn beta_updated() {}\n").unwrap();
-        let r2 = sess.with_repo(Some(&repo), |_, p, s| search_on(p, s, "beta_updated", None, None, 5, 1000, false)).unwrap();
+        let r2 = wait_until("beta_updated", "beta_updated");
         assert!(r2.contains("beta_updated"));
 
-        // Create file in new subdir -> must be immediately visible
+        // Create file in new subdir -> visible via native debounced watcher
         fs::create_dir_all(repo.join("src/sub")).unwrap();
         fs::write(repo.join("src/sub/extra.rs"), "pub fn gamma_new() {}\n").unwrap();
-        let r3 = sess.with_repo(Some(&repo), |_, p, s| search_on(p, s, "gamma_new", None, None, 5, 1000, false)).unwrap();
+        let r3 = wait_until("gamma_new", "gamma_new");
         assert!(r3.contains("gamma_new"));
 
-        // Delete file -> must disappear immediately
+        // Delete file -> disappears via native debounced watcher
         fs::remove_file(repo.join("src/sub/extra.rs")).unwrap();
-        let r4 = sess.with_repo(Some(&repo), |_, p, s| search_on(p, s, "gamma_new", None, None, 5, 1000, false)).unwrap();
+        let r4 = wait_until("(0 hits)", "gamma_new");
         assert!(r4.contains("(0 hits)"));
 
         unsafe {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_DATA_DIR");
         }
+    }
+
+    #[test]
+    fn index_lock_try_acquire_and_release_works_cross_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_dir = tmp.path().join("cache_lock");
+        let first = IndexLock::try_acquire(&lock_dir).expect("first lock must succeed");
+        assert!(lock_dir.join("index.lock").exists());
+        assert!(!lock_dir.join("graph.db").exists());
+        assert!(IndexLock::try_acquire(&lock_dir).is_none(), "concurrent try_acquire must fail while held");
+        drop(first);
+        let second = IndexLock::try_acquire(&lock_dir).expect("lock must succeed after drop");
+        drop(second);
+    }
+
+    #[test]
+    fn dir_watcher_ignores_skipped_dirs_and_detects_source_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo_watch_filter");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+
+        let watcher = DirWatcher::watch_tree(&repo, 256).expect("watcher must initialize");
+        // Write inside ignored `target/` must NOT mark watcher dirty
+        fs::write(repo.join("target/generated.rs"), "pub fn ignored() {}\n").unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!watcher.poll_dirty().0, "writes in skipped dir `target/` should not mark watcher dirty");
+
+        // Write inside `src/` MUST mark watcher dirty well below 500ms
+        fs::write(repo.join("src/lib.rs"), "pub fn v2() {}\n").unwrap();
+        let start = Instant::now();
+        let mut saw_dirty = false;
+        while start.elapsed() < Duration::from_millis(500) {
+            if watcher.poll_dirty().0 { saw_dirty = true; break; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_dirty, "native debounced watcher failed to report edit in src/lib.rs");
     }
 
     #[test]

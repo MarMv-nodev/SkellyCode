@@ -11,6 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/MarMV/skellycode"
 authors = ["MarMV"]
@@ -25,10 +26,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4.6", features = ["derive"] }
 constant_time_eq = "0.6"
 directories = "6.0"
+dunce = "1.0"
 flate2 = "1.1"
 ignore = "0.4"
 jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 libc = "0.2"
+notify-debouncer-mini = "0.8"
 petgraph = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"

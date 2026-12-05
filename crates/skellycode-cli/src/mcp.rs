@@ -22,7 +22,7 @@ pub struct SkellyCodeMcp {
 pub fn canonicalize_allowed_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::with_capacity(roots.len());
     for r in roots {
-        let c = fs::canonicalize(r)
+        let c = dunce::canonicalize(r)
             .with_context(|| format!("failed to canonicalize --allowed-root '{}'", r.display()))?;
         if !c.is_dir() {
             bail!("--allowed-root '{}' is not a directory", r.display());
@@ -50,8 +50,8 @@ pub fn validate_mcp_view_output_path(
     }
 
     fs::create_dir_all(&paths.worktree_cache_dir)?;
-    let canon_cache = fs::canonicalize(&paths.worktree_cache_dir)?;
-    let canon_ws = fs::canonicalize(&identity.worktree_root)?;
+    let canon_cache = dunce::canonicalize(&paths.worktree_cache_dir)?;
+    let canon_ws = dunce::canonicalize(&identity.worktree_root)?;
     let candidate = if raw.is_absolute() { raw.to_path_buf() } else { canon_cache.join(raw) };
 
     if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -76,7 +76,7 @@ pub fn validate_mcp_view_output_path(
         };
         probe = parent.to_path_buf();
     }
-    let canon_ancestor = fs::canonicalize(&probe)?;
+    let canon_ancestor = dunce::canonicalize(&probe)?;
     if !canon_ancestor.starts_with(&canon_cache) && !canon_ancestor.starts_with(&canon_ws) {
         bail!("output_path is outside the allowed project workspace and cache directory");
     }
@@ -229,7 +229,7 @@ impl SkellyCodeMcp {
             Some(p) => p,
             None => return Err(McpError::invalid_params("project_root is required when --allowed-root is active", None)),
         };
-        let canon = fs::canonicalize(&candidate).map_err(|_| {
+        let canon = dunce::canonicalize(&candidate).map_err(|_| {
             McpError::invalid_params("project_root does not exist or cannot be resolved within allowed roots", None)
         })?;
         if !self.allowed_roots.iter().any(|allowed| canon.starts_with(allowed)) {
@@ -387,9 +387,9 @@ mod tests {
 
         // Safe relative path in cache and safe path inside workspace succeed
         let ok_rel = validate_mcp_view_output_path(Some(Path::new("arch.html")), &paths, &id, false).unwrap().unwrap();
-        assert!(ok_rel.starts_with(fs::canonicalize(&cache_dir).unwrap()));
+        assert!(ok_rel.starts_with(dunce::canonicalize(&cache_dir).unwrap()));
         let ok_ws = validate_mcp_view_output_path(Some(&repo.join("docs/map.mmd")), &paths, &id, false).unwrap().unwrap();
-        assert!(ok_ws.starts_with(fs::canonicalize(&repo).unwrap()));
+        assert!(ok_ws.starts_with(dunce::canonicalize(&repo).unwrap()));
     }
 
     #[test]

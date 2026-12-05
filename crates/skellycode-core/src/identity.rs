@@ -25,6 +25,20 @@ pub struct ProjectPaths {
 #[derive(Debug, Deserialize)]
 struct ExplicitProjectToml { project_id: Option<String> }
 
+/// Normalizes a filesystem path into a deterministic `/` internal key, stripping Windows
+/// extended-length (`\\?\` / `\\?\UNC\`) prefixes while keeping POSIX paths byte-for-byte identical.
+pub fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('\\', "/")
+}
+
 pub fn is_code_workspace(path: &Path) -> bool {
     const MARKERS: &[&str] = &[
         ".git", ".skellycode", "Cargo.toml", "package.json", "pyproject.toml", "requirements.txt",
@@ -91,13 +105,13 @@ fn discover_git_dirs(start: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
             {
                 let p = Path::new(gd);
                 let git_dir = if p.is_absolute() { p.to_path_buf() } else { cur.join(p) };
-                let git_dir = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+                let git_dir = dunce::canonicalize(&git_dir).unwrap_or(git_dir);
                 let common = fs::read_to_string(git_dir.join("commondir")).ok()
                     .map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
                     .map(|c| {
                         let cp = Path::new(&c);
                         let joined = if cp.is_absolute() { cp.to_path_buf() } else { git_dir.join(cp) };
-                        fs::canonicalize(&joined).unwrap_or(joined)
+                        dunce::canonicalize(&joined).unwrap_or(joined)
                     })
                     .unwrap_or_else(|| git_dir.clone());
                 return Some((cur.to_path_buf(), git_dir, common));
@@ -175,7 +189,7 @@ pub fn cache_root_commit(identity: &ProjectIdentity) {
 
 /// Resolves portable cross-machine project identity with 0 `git` subprocesses on steady-state repos.
 pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
-    let canon = fs::canonicalize(input_path)
+    let canon = dunce::canonicalize(input_path)
         .with_context(|| format!("failed to canonicalize path {}", input_path.display()))?;
     let start = if canon.is_file() { canon.parent().unwrap_or(&canon).to_path_buf() } else { canon };
 
@@ -199,7 +213,7 @@ pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
         .filter(|s| !s.trim().is_empty())
         .or(git_proj_id);
 
-    let wt_hash_full = blake3::hash(worktree_root.to_string_lossy().as_bytes()).to_hex();
+    let wt_hash_full = blake3::hash(normalize_path_key(&worktree_root).as_bytes()).to_hex();
     let wt_hash = wt_hash_full[..16].to_string();
 
     // Only compute root_commit when neither explicit_id nor remote_url exists (and repo isn't shallow).
@@ -246,12 +260,63 @@ pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
     })
 }
 
+#[allow(dead_code)]
+pub(crate) fn is_wsl2_windows_mount_path(path: &Path, proc_version: Option<&str>, has_wsl_env: bool) -> bool {
+    let is_wsl = has_wsl_env
+        || proc_version.is_some_and(|v| {
+            let low = v.to_ascii_lowercase();
+            low.contains("microsoft") || low.contains("wsl")
+        });
+    if !is_wsl {
+        return false;
+    }
+    let norm = normalize_path_key(path);
+    let Some(rest) = norm.strip_prefix("/mnt/") else { return false };
+    let mut chars = rest.chars();
+    let Some(drive) = chars.next() else { return false };
+    drive.is_ascii_alphabetic() && matches!(chars.next(), None | Some('/'))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_windows_unc_network_path(raw: &str) -> bool {
+    raw.starts_with(r"\\?\UNC\") || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_macos_fs(f_flags: u32, mnt_local_flag: u32, fstype: &str) -> Option<&'static str> {
+    let low = fstype.trim().to_ascii_lowercase();
+    if low == "nfs" || low.starts_with("nfs") {
+        return Some("NFS");
+    }
+    if low == "smbfs" || low == "cifs" {
+        return Some("SMB/CIFS");
+    }
+    if low == "afpfs" || low == "webdav" {
+        return Some("network FS");
+    }
+    if low.contains("fuse") {
+        return Some("FUSE");
+    }
+    if (f_flags & mnt_local_flag) == 0 {
+        return Some("non-local FS");
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    let proc_ver = fs::read_to_string("/proc/version").ok();
+    let has_wsl_env = std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
+    if is_wsl2_windows_mount_path(path, proc_ver.as_deref(), has_wsl_env) {
+        return Some("WSL2/DrvFS (9P)");
+    }
     let mut probe = path;
     while !probe.exists() { probe = probe.parent()?; }
+    if is_wsl2_windows_mount_path(probe, proc_ver.as_deref(), has_wsl_env) {
+        return Some("WSL2/DrvFS (9P)");
+    }
     let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 { return None; }
@@ -264,7 +329,46 @@ pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path;
+    while !probe.exists() { probe = probe.parent()?; }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 { return None; }
+    let fstype = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_string_lossy();
+    classify_macos_fs(stat.f_flags, libc::MNT_LOCAL as u32, &fstype)
+}
+
+#[cfg(windows)]
+pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{DRIVE_REMOTE, GetDriveTypeW};
+    let raw = path.to_string_lossy();
+    if is_windows_unc_network_path(&raw) {
+        return Some("SMB/UNC");
+    }
+    let mut probe = path;
+    while !probe.exists() { probe = probe.parent()?; }
+    let canon = dunce::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    let canon_str = canon.to_string_lossy();
+    if is_windows_unc_network_path(&canon_str) {
+        return Some("SMB/UNC");
+    }
+    let bytes = canon_str.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let root_drive = format!("{}:\\", bytes[0] as char);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root_drive).encode_wide().chain(std::iter::once(0)).collect();
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE {
+            return Some("SMB/Network Drive");
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn detect_unsafe_sqlite_fs(_path: &Path) -> Option<&'static str> { None }
 
 fn base_xdg_dir(env_key: &str, is_cache: bool) -> Result<PathBuf> {
@@ -426,5 +530,36 @@ mod tests {
                 None => std::env::remove_var("XDG_RUNTIME_DIR"),
             }
         }
+    }
+
+    #[test]
+    fn normalize_path_key_strips_unc_and_normalizes_slashes_preserving_posix() {
+        assert_eq!(normalize_path_key(Path::new("/home/marmv/Dev/SkellyCode")), "/home/marmv/Dev/SkellyCode");
+        assert_eq!(normalize_path_key(Path::new(r"\\?\C:\Users\dev\repo")), "C:/Users/dev/repo");
+        assert_eq!(normalize_path_key(Path::new(r"\\?\UNC\fileserver\share\repo")), "//fileserver/share/repo");
+        assert_eq!(normalize_path_key(Path::new(r"C:\Work\My Repo")), "C:/Work/My Repo");
+    }
+
+    #[test]
+    fn detects_wsl2_mounts_windows_unc_and_macos_non_local_filesystems() {
+        let wsl_ver = Some("Linux version 6.6.36.3-microsoft-standard-WSL2");
+        let native_ver = Some("Linux version 6.12.0-fedora");
+        assert!(is_wsl2_windows_mount_path(Path::new("/mnt/c/Users/dev/repo"), wsl_ver, false));
+        assert!(is_wsl2_windows_mount_path(Path::new("/mnt/d"), None, true));
+        assert!(!is_wsl2_windows_mount_path(Path::new("/home/dev/repo"), wsl_ver, true));
+        assert!(!is_wsl2_windows_mount_path(Path::new("/mnt/data/repo"), wsl_ver, true));
+        assert!(!is_wsl2_windows_mount_path(Path::new("/mnt/c/repo"), native_ver, false));
+
+        assert!(is_windows_unc_network_path(r"\\server\share\repo"));
+        assert!(is_windows_unc_network_path(r"\\?\UNC\server\share"));
+        assert!(!is_windows_unc_network_path(r"\\?\C:\Users\dev"));
+        assert!(!is_windows_unc_network_path(r"C:\Users\dev"));
+
+        const MNT_LOCAL: u32 = 0x1000;
+        assert_eq!(classify_macos_fs(MNT_LOCAL, MNT_LOCAL, "apfs"), None);
+        assert_eq!(classify_macos_fs(0, MNT_LOCAL, "nfs"), Some("NFS"));
+        assert_eq!(classify_macos_fs(0, MNT_LOCAL, "smbfs"), Some("SMB/CIFS"));
+        assert_eq!(classify_macos_fs(MNT_LOCAL, MNT_LOCAL, "macfuse"), Some("FUSE"));
+        assert_eq!(classify_macos_fs(0, MNT_LOCAL, "customnet"), Some("non-local FS"));
     }
 }

@@ -2,6 +2,7 @@
 name = "skellycode-parse"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -37,6 +38,7 @@ lang-php = ["dep:tree-sitter-php"]
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+dunce.workspace = true
 skellycode-core = { path = "../skellycode-core" }
 ignore.workspace = true
 pulldown-cmark.workspace = true

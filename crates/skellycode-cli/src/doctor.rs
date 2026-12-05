@@ -80,7 +80,7 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
 
     match base_cache_dir() {
         Ok(c) => out.push(match detect_unsafe_sqlite_fs(&c) {
-            Some(fs_kind) => format!("[WARN] cache fs: {} is on {fs_kind} (auto-relocates SQLite WAL to local /tmp)", c.display()),
+            Some(fs_kind) => format!("[WARN] cache fs: {} is on {fs_kind} (auto-relocates SQLite WAL to private local temp cache)", c.display()),
             None => format!("[OK]   cache fs: {} (local-safe)", c.display()),
         }),
         Err(e) => out.push(format!("[FAIL] cache dir: {e}")),
@@ -91,6 +91,8 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
             out.push(format!("[INFO] workspace: {} is not a code project (SkellyCode stays silent)", target.display()));
         } else if let Ok(id) = resolve_project_identity(&target) {
             out.push(format!("[OK]   project_id: {} (source={}, shallow={})", id.project_id, id.identity_source, id.is_shallow));
+            let (w_ok, w_msg) = ops::check_watcher_health(&id.worktree_root);
+            out.push(format!("{} watcher: {w_msg}", if w_ok { "[OK]  " } else { "[WARN]" }));
             if let Ok(paths) = resolve_project_paths(&id) {
                 out.push(format!("[OK]   mode: {}", detect_active_mode(&paths).as_str()));
                 if paths.db_path.exists() {

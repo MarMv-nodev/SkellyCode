@@ -81,7 +81,7 @@ pub fn is_sensitive_file(rel_path: &str) -> bool {
 fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
     let mut files = Vec::new();
     let mut go_mods = Vec::new();
-    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for e in WalkBuilder::new(root)
         .hidden(false)
         .follow_links(false)
@@ -101,7 +101,7 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
         if !e.file_type().is_some_and(|ft| ft.is_file()) { continue; }
         let abs = e.path().to_path_buf();
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) { continue; }
-        let Ok(canon_abs) = fs::canonicalize(&abs) else { continue };
+        let Ok(canon_abs) = dunce::canonicalize(&abs) else { continue };
         if !canon_abs.starts_with(&canon_root) { continue; }
         let Ok(rel) = abs.strip_prefix(root) else { continue };
         let rel_path = rel.to_string_lossy().replace('\\', "/");

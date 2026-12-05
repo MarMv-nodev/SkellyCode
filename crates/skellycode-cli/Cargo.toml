@@ -2,6 +2,7 @@
 name = "skellycode-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -37,7 +38,9 @@ skellycode-graph = { path = "../skellycode-graph" }
 skellycode-parse = { path = "../skellycode-parse" }
 skellycode-view = { path = "../skellycode-view" }
 directories.workspace = true
+dunce.workspace = true
 jsonwebtoken.workspace = true
+notify-debouncer-mini.workspace = true
 rand.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
@@ -45,9 +48,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 toml_edit.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -87,7 +87,7 @@ pub fn resolve_harness_paths(harness: Harness) -> Result<HarnessPaths> {
 /// Resolves symlinks before reading/writing so symlinked harness configs are never replaced as regular files.
 pub fn resolve_write_target(path: &Path) -> PathBuf {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        && let Ok(canon) = fs::canonicalize(path)
+        && let Ok(canon) = dunce::canonicalize(path)
     {
         return canon;
     }
