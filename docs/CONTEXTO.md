@@ -85,7 +85,7 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 | Harness | Config MCP | Reglas siempre activas | Skill | Hooks |
 | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity** | `~/.gemini/config/plugins/skellycode/mcp_config.json` | `plugins/skellycode/rules/AGENTS.md` | `plugins/skellycode/skills/skellycode/SKILL.md` | `plugins/skellycode/hooks.json` (`SessionStart` 15s + `PostToolUse` 10s) |
+| **Antigravity** | `~/.gemini/config/plugins/skellycode/mcp_config.json` (`skelly_overview` y `skelly_search` en `"eager": true`) | `plugins/skellycode/rules/AGENTS.md` | `plugins/skellycode/skills/skellycode/SKILL.md` | `plugins/skellycode/hooks.json` (`SessionStart` 15s + `PostToolUse` 10s) |
 | **Codex CLI** | `~/.codex/config.toml` | `~/.codex/AGENTS.md` (bloque marcado) | `~/.codex/skills/skellycode/SKILL.md` | — |
 | **Claude Code** | `~/.claude.json` | `~/.claude/CLAUDE.md` (bloque marcado) | `~/.claude/skills/skellycode/SKILL.md` | — |
 | **Pi** | `~/.pi/agent/mcp.json` | — | `~/.pi/agent/skills/skellycode/SKILL.md` | — |

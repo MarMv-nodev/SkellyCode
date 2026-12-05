@@ -8,7 +8,7 @@ use std::{fs, path::{Path, PathBuf}};
 const CANONICAL_SKILL_MD: &str = include_str!("../../../skills/skellycode/SKILL.md");
 const MARKER_START: &str = "<!-- skellycode:start -->";
 const MARKER_END: &str = "<!-- skellycode:end -->";
-const MICRO_RULE_BODY: &str = "# SkellyCode Navigation\n\nFor any code repository (exploration, architecture questions, or multi-file changes), use SkellyCode BEFORE broad grepping or reading many files. On MCP calls (server `skellycode` / `skellycode_skellycode`), always pass `project_root` set to the active workspace path (or run the equivalent `skellycode` CLI):\n- **Orient first:** `skelly_overview` (`skellycode overview`) for scale tier, module tree, outlines, and active/`[STALE]` domain notes.\n- **Locate & trace:** `skelly_search` for concepts/symbols, `skelly_traverse` for callers/callees/imports, and `skelly_bridge` for cross-subsystem paths or shared substrates.\n- **Keep domain notes current:** Whenever you inspect/modify a module with a `[STALE]` note, or uncover/change a subsystem's architectural role or invariants, save/refresh a concise note with `skelly_annotate` (never include secrets).\n- **Visual maps only on request:** Only call `skelly_view` when the user explicitly asks to visualize the map.";
+const MICRO_RULE_BODY: &str = "# SkellyCode Navigation\n\nIn code repositories only (exploration, architecture, or multi-file changes), use SkellyCode BEFORE broad grepping or reading many files. Always pass `project_root` = active workspace path on MCP calls (`skellycode_skellycode`):\n- **Orient:** `skelly_overview` (scale tier, module tree, outlines, `[STALE]` notes).\n- **Locate & trace:** `skelly_search` (concepts/symbols), `skelly_traverse` (callers/deps), `skelly_bridge` (cross-subsystem paths).\n- **Domain notes:** refresh concise notes via `skelly_annotate` on `[STALE]` or changed invariants (no secrets).\n- **Visuals:** call `skelly_view` only when explicitly asked.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
@@ -318,6 +318,22 @@ pub fn upsert_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<Stri
     )
 }
 
+pub fn upsert_antigravity_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
+    upsert_mcp_json_with_entry(
+        existing,
+        "mcpServers",
+        serde_json::json!({
+            "command": binary_path,
+            "args": ["mcp"],
+            "tools": {
+                "skelly_overview": { "eager": true },
+                "skelly_search": { "eager": true }
+            }
+        }),
+        false,
+    )
+}
+
 pub fn upsert_vscode_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
     upsert_mcp_json_with_entry(
         existing,
@@ -424,7 +440,7 @@ fn plan_setup_writes(paths: &HarnessPaths, bin: &str) -> Result<Vec<PlannedWrite
                 }))? + "\n";
                 w.push(PlannedWrite { path: m.clone(), content: s, kind: Kind::Json });
             }
-            w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
+            w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_antigravity_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
             if let Some(ref h) = paths.hooks_file {
                 let start_hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 15 });
                 let edit_hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 10 });
@@ -836,6 +852,12 @@ mod tests {
                 assert!(raw.contains("write_to_file") && raw.contains("replace_file_content") && raw.contains("\"timeout\": 15"));
             }
         }
+
+        // Verify Antigravity enables eager loading for skelly_overview and skelly_search
+        let agy_p = resolve_harness_paths_with_home(Harness::Antigravity, &home);
+        let agy_mcp: serde_json::Value = serde_json::from_str(&fs::read_to_string(&agy_p.config_file).unwrap()).unwrap();
+        assert_eq!(agy_mcp["mcpServers"]["skellycode"]["tools"]["skelly_overview"]["eager"], true);
+        assert_eq!(agy_mcp["mcpServers"]["skellycode"]["tools"]["skelly_search"]["eager"], true);
 
         // Verify Zed kept existing theme and wired context_servers
         let zed_raw = fs::read_to_string(&zed_p.config_file).unwrap();
