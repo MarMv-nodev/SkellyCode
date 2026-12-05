@@ -20,22 +20,35 @@
 - [x] **Rebranding integral a `SkellyCode` (familia `Skelly`):**
   - Renombrado completo de los 5 crates (`skellycode-*`), binario `skellycode`, herramientas MCP (`skelly_*`), env vars (`SKELLYCODE_*`), rutas (`~/.cache/skellycode/`, `~/.local/share/skellycode/`, `.skellycode/`), visor ELK.js/SVG, skill, devcontainer feature y docs vivas.
   - Migración limpia del plugin Antigravity (`skellycode setup antigravity`), binario `~/.local/bin/skellycode` y 6 notas de dominio locales.
+- [x] **Fase 1 institucional (P0 — Security-by-Design & Privacy-by-Design):**
+  - **Hito 1.1 (`ee95e2f`):** Zero-egress por defecto en `search`/`index`, `SKELLYCODE_OFFLINE`/`HF_HUB_OFFLINE`, pinneado de modelos por commit SHA inmutable + SHA-256 en streaming solo `.safetensors`, espejos/CA/rutas locales en `models prefetch` y verificación `SHA256SUMS` + cosign opcional en `devcontainer-feature/skellycode/install.sh`.
+  - **Hito 1.2 (`3c1d652`):** `--allowed-root` / `SKELLYCODE_ALLOWED_ROOTS` con contención canónica en MCP, restricción de `output_path` en `skelly_view`, `.skellyignore`, contención de symlinks y denylist previa a lectura para archivos sensibles (`.env`, `.env.*`, claves/certificados, `.netrc`, `.npmrc`, credenciales).
+  - **Hito 1.3 (`1b779de`):** sanitizador Unicode anti-IDPI (`sanitize.rs`), *Spotlighting* (`<untrusted_repo_data>`) en salidas/hooks y test de regresión OWASP MCP03 para definiciones estáticas de las 6 herramientas MCP.
+  - **Hito 1.4 (`268ae9a`):** redacción dual de secretos en 2 etapas (prefiltro SIMD `aho-corasick` + reglas de alta confianza + entropía de Shannon), permisos `0700`/`0600` (`fs_sec.rs`), fallback NFS/SMB seguro (`$XDG_RUNTIME_DIR/skellycode` o `/tmp/skellycode-<uid>`), soporte opt-in SQLCipher (`encrypted-db` / `encrypted-db-system-openssl`) y hardening de `vault.rs` (cero secretos en `argv`, bloqueo de inyección de opciones).
+  - **Hito 1.5 (`3b7f853`):** hardening de Streamable HTTP MCP (`Host`+`Origin` 403 en todas las rutas, token Bearer CSPRNG efímero en loopback, `MCP-Protocol-Version`, vinculación `Mcp-Session-Id`↔principal, límite de body 413, rate-limiting 429, audit log JSONL `0600`, OAuth 2.1 Resource Server RFC 9728 / RFC 8707) y visor offline con CSP SHA-256 estricto, eliminación de `new Function` y token de capacidad en `view --serve`.
 
 ---
 
-## 2. Backlog técnico
+## 2. Backlog técnico (Plan institucional Fases 2–4 y `SkellyEmbed`)
 
+- [ ] **Fase 2 (P1) — Paridad Multiplataforma Real (Linux / macOS / Windows) y Adopción Universal:**
+  1. Subir MSRV a Rust `>= 1.89` (`rust-toolchain.toml`), reemplazar `libc::flock` por `std::fs::File::lock()`/`try_lock()`, `libc::inotify` por `notify` (+ debouncer), `fs::canonicalize` por `dunce::canonicalize` y `detect_unsafe_sqlite_fs` cross-platform (Linux/macOS/Windows/WSL2).
+  2. Extender `setup.rs` a VS Code/Copilot, Cursor, Windsurf, Zed y Continue + `setup --auto` + `skellycode init` (`.mcp.json`, `AGENTS.md`, `CODEOWNERS`), distribución universal (`binstall`, `aarch64-pc-windows-msvc`, npm `optionalDependencies` sin `postinstall`, `server.json` MCP Registry).
+- [ ] **Fase 3 (P1) — Escala Institucional (200k–10M+ archivos), SCIP, VFS/Sparse, IDL y Multi-Repo:**
+  1. Ingesta SCIP (`skellycode ingest-scip`, `Confidence::ExactScip`).
+  2. Snapshots preconstruidos de CI + overlay delta local (`ATTACH DATABASE` + tombstones).
+  3. Detección VFS/Sparse (`.eden`, `.citc`, `core.sparseCheckout=true`) impulsada por VCS.
+  4. Lenguajes/builds empresariales (Kotlin, Swift, Scala, SQL, Bazel, CMake, Maven, Gradle, Terraform/HCL), nodos puente IDL (`.proto`, `.thrift`, OpenAPI, `.graphql`), federación multi-repo y trait `Embedder` extensible.
+- [ ] **Fase 4 (P2) — Supply Chain, Gobernanza de Equipos y Benchmarks A/B:**
+  1. CI reproducible (SBOM CycloneDX/SPDX, SLSA/Cosign, `cargo-deny`/`cargo-audit`), `skellycode check` en CI (drift de notas/fronteras) y harness A/B de reducción de tokens.
 - [ ] **Evolución de embeddings Tier 2 y desarrollo de `SkellyEmbed` (calidad código + español manteniendo velocidad Model2Vec cero-C++):**
   1. Añadir decodificación `F16` + campo configurable `embeddings_model` en `config.toml` para habilitar `minishlab/potion-code-16M-v2` (31 MB, CoIR 43.36 híbrido).
   2. Diseñar, destilar y entrenar **`SkellyEmbed`** (`model2vec` + `tokenlearn` a partir de `google/embeddinggemma-2` o base multilingüe ES+EN+Código en ~32–50 MB `F16`) con soporte opcional Unigram, validado con benchmark bilingüe español ↔ código en hardware objetivo.
-- [ ] Evaluar wiring de hooks nativos en `Claude Code` (`~/.claude/settings.json`) y confirmar ruta estándar de reglas globales en `Pi`.
-- [ ] Limpieza opcional de worktrees históricos (`agent_map_automation_check`, `dogfooding_massive_repos_updates`) y renombrado de carpeta local `~/Dev/Codebase Map` → `~/Dev/SkellyCode`.
-- [ ] Preparar publicación de release `v0.1.0` con binarios precompilados vía `cargo-dist`.
 
 ---
 
 ## 3. Criterios de verificación y mantenimiento
 
-- **Tests:** ejecutar `cargo test --workspace` (63 tests) con 0 warnings; aplicar TDD estricto en bugs, parsers, resolución y persistencia.
+- **Tests:** ejecutar `cargo test --workspace` (88 tests) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
 - **Verificación aislada:** probar el binario release con `SKELLYCODE_CACHE_DIR` y `SKELLYCODE_DATA_DIR` temporales antes de modificar rutas en `~`, limpiando temporales al terminar.
 - **Docs vivas:** mantener sincronizados `README.md`, `docs/CONTEXTO.md` y `docs/PLAN.md` tras cada hito o decisión arquitectónica relevante.

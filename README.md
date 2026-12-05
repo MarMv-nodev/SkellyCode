@@ -8,7 +8,12 @@
 - **Scales adaptively from 15 files to 200k+ files:**
   - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens), zero embeddings.
   - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
-  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + lazy one-time download of a 29.5 MB pure-Rust static Model2Vec model (`minishlab/potion-base-8M`, paving the way for **SkellyEmbed**) fused with BM25 via Reciprocal Rank Fusion (RRF).
+  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + **zero-egress by default** (degrades cleanly to BM25 until you explicitly run `skellycode models prefetch` to download & SHA-256-verify the 29.5 MB pure-Rust static Model2Vec model `minishlab/potion-base-8M` pinned by immutable commit SHA, paving the way for **SkellyEmbed**), fused with BM25 via Reciprocal Rank Fusion (RRF).
+- **Security-by-Design & Privacy-by-Design (OWASP MCP03/MCP06 & air-gap ready):**
+  - **Zero-egress default & cryptographic model pinning:** No silent downloads in `search`/`index`; strict `SKELLYCODE_OFFLINE=1` / `HF_HUB_OFFLINE=1`; `.safetensors`-only with streaming SHA-256 verification and private mirror/CA/local-dir support.
+  - **Path sandboxing & pre-read sensitive denylist:** Repeatable `--allowed-root` (`SKELLYCODE_ALLOWED_ROOTS`) canonical containment for MCP, safe `skelly_view` output paths (disabled in remote HTTP), `.skellyignore`, symlink containment, and pre-read exclusion of `.env`/`.env.*`, keys/certs (`*.pem`, `*.key`, `*.p12`, `id_rsa*`), `.netrc`, `.npmrc`, and credentials files.
+  - **Anti-IDPI & dual-point secret redaction:** Static compile-time MCP tool definitions, Unicode Tags/BiDi/zero-width sanitizer + `<untrusted_repo_data>` Spotlighting framing, and 2-stage SIMD (`aho-corasick`) + Shannon entropy redaction at both ingestion and output.
+  - **Least-privilege storage & hardened transports:** Owner-only `0700`/`0600` permissions on caches/DB/WAL/SHM/HTML/vault, safe NFS/SMB cache relocation (`$XDG_RUNTIME_DIR/skellycode` or `/tmp/skellycode-<uid>`), opt-in SQLCipher encryption at rest (`--features encrypted-db`), zero-argv-secret Vault Git sync, strict SHA-256 CSP offline viewer (zero `new Function`, capability token on `--serve`), and hardened Streamable HTTP MCP (Host+Origin 403, auto CSPRNG loopback Bearer token, `MCP-Protocol-Version`, `Mcp-Session-Id` principal binding, body/rate limits, `0600` JSONL audit log, and OAuth 2.1 Resource Server RFC 9728/8707).
 - **Zero-touch agent automation:**
   - Persistent MCP servers keep a warm `RepoSessionCache` guarded by Linux `inotify` + SQLite WAL + `config.toml`/annotation fingerprinting (0 ms staleness on edits, instant warm queries).
   - Incremental indexing automatically prunes dangling internal edges and heals cross-file imports/calls when files are added, renamed, or deleted.
@@ -43,11 +48,11 @@ flowchart TD
 
 ## Project Structure & Living Docs
 
-- `crates/skellycode-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v5), tokenizer, redaction, 3-tier annotations, Vault sync, and cached Model2Vec+RRF embeddings.
-- `crates/skellycode-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, and true 2-pass streaming incremental indexer.
+- `crates/skellycode-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v5, opt-in SQLCipher), tokenizer, 2-stage secret redaction, Unicode IDPI sanitizer + Spotlighting, owner-only `0700`/`0600` FS security helpers, 3-tier annotations, hardened Vault sync, and zero-egress cryptographically pinned Model2Vec+RRF embeddings.
+- `crates/skellycode-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, `.skellyignore` + symlink containment + pre-read sensitive denylist, and true 2-pass streaming incremental indexer.
 - `crates/skellycode-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem `bridge` with production-first anchor resolution.
-- `crates/skellycode-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and offline ELK.js + SVG viewer.
-- `crates/skellycode-cli`: Unified CLI, stdio & Streamable HTTP MCP servers, dynamic `inotify` session cache, non-blocking `flock` lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
+- `crates/skellycode-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and strict SHA-256 CSP offline ELK.js + SVG viewer (zero `new Function`).
+- `crates/skellycode-cli`: Unified CLI, sandboxed stdio & hardened Streamable HTTP MCP servers (Host/Origin 403, ephemeral loopback Bearer / OAuth 2.1 RS, session binding, body/rate limits, audit log), dynamic `inotify` session cache, non-blocking `flock` lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
 - `skills/skellycode/SKILL.md` & `devcontainer-feature/skellycode/`: Canonical agent skill and Dev Container feature.
 - Living docs: [docs/CONTEXTO.md](docs/CONTEXTO.md) (architecture, invariants & technical decisions) and [docs/PLAN.md](docs/PLAN.md) (milestones, checklist & roadmap including **SkellyEmbed**).
 
@@ -91,12 +96,12 @@ skellycode vault sync
 skellycode mode team
 skellycode mode solo
 
-# Secure MCP Streamable HTTP (127.0.0.1 default, Origin 403 check, Bearer 401 auth)
-skellycode serve --http --port 7879 --allow-host mybox.tailnet.ts.net
+# Secure MCP Streamable HTTP (127.0.0.1 default, Host/Origin 403, auto ephemeral Bearer or OAuth 2.1 RS)
+skellycode serve --http --port 7879 --allowed-root /path/to/repo --allow-host mybox.tailnet.ts.net
 
-# Optional Tier 2 local CPU model prefetch (29.5 MB pure Rust; 0 MB on Tier 0/1)
+# Explicit Tier 2 local CPU model prefetch (zero-egress by default; SHA-256 + commit SHA verified)
 skellycode models status
-skellycode models prefetch
+skellycode models prefetch                 # or: --from-dir /offline/mirror/potion-base-8M
 ```
 
 ## Real Hardware Benchmarks (Intel i5-8250U, 7.5 GiB RAM, Linux NVMe)
