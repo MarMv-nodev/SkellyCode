@@ -23,7 +23,7 @@ use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
     run_transient_analytics,
 };
-use skellycode_parse::{IndexStats, index_repository};
+use skellycode_parse::{IndexStats, index_repository, ingest_scip_file};
 use skellycode_view::{build_viewer_payload, render_html, render_mermaid, viewer_csp_http_header};
 use notify_debouncer_mini::{
     DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
@@ -504,6 +504,18 @@ pub fn view_on(id: &ProjectIdentity, paths: &ProjectPaths, store: &SkellyStore, 
         }
         other => bail!("unsupported view format '{other}'; expected: html, mermaid, compact"),
     }
+}
+
+pub fn run_ingest_scip(root: Option<&Path>, scip_file: &Path) -> Result<String> {
+    let (id, paths, mut store, _) = open_and_refresh(root)?;
+    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+    let stats = ingest_scip_file(scip_file, &mut store)?;
+    let _ = run_transient_analytics(&mut store);
+    Ok(format!(
+        "INGESTED SCIP {} -> {} | docs={} | symbols={} | external={} | nodes_added={} | exact_scip_edges={} in {}ms",
+        scip_file.display(), id.project_id, stats.documents, stats.symbols_mapped,
+        stats.external_symbols, stats.nodes_added, stats.edges_upserted, stats.elapsed_ms
+    ))
 }
 
 pub fn run_index(root: Option<&Path>) -> Result<String> {

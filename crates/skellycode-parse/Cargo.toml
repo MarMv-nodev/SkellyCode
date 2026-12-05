@@ -41,6 +41,7 @@ blake3.workspace = true
 dunce.workspace = true
 skellycode-core = { path = "../skellycode-core" }
 ignore.workspace = true
+prost.workspace = true
 pulldown-cmark.workspace = true
 rayon.workspace = true
 regex.workspace = true

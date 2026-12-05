@@ -1054,6 +1054,77 @@ impl SkellyStore {
         Ok(())
     }
 
+    pub fn load_file_symbol_index(&self) -> Result<HashMap<String, Vec<(String, String, u32, u32)>>> {
+        let mut map: HashMap<String, Vec<(String, String, u32, u32)>> = HashMap::new();
+        let mut st = self.conn.prepare_cached(
+            "SELECT path, id, name, start_line, end_line FROM nodes WHERE kind IN ('callable','type','file')"
+        )?;
+        for r in st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? as u32,
+                r.get::<_, i64>(4)? as u32,
+            ))
+        })? {
+            let (path, id, name, sl, el) = r?;
+            map.entry(path).or_default().push((id, name, sl, el));
+        }
+        Ok(map)
+    }
+
+    /// Overlays compiler-exact SCIP nodes (including `external_symbols`) and `Confidence::ExactScip` edges
+    /// on top of the existing Tree-sitter graph without discarding Tree-sitter structure.
+    pub fn apply_scip_overlay(&mut self, nodes: &[NodeRecord], edges: &[EdgeRecord]) -> Result<(usize, usize)> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut nodes_added = 0usize;
+        if !nodes.is_empty() {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO nodes (id, kind, name, short_name, path, language, start_line, end_line, signature, doc, content_hash, rank_score, subsystem, is_test, is_public)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                   signature = CASE WHEN nodes.signature = '' THEN excluded.signature ELSE nodes.signature END,
+                   doc = CASE WHEN nodes.doc = '' THEN excluded.doc ELSE nodes.doc END
+                 RETURNING rowid"
+            )?;
+            let mut exists_st = tx.prepare_cached("SELECT 1 FROM nodes WHERE id=?1")?;
+            let mut fts = tx.prepare_cached(
+                "INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
+            )?;
+            let mut name_buf = String::with_capacity(128);
+            for n in nodes {
+                let existed = exists_st.query_row(params![&n.id], |_| Ok(())).optional()?.is_some();
+                let sn = short_sym_name(&n.name);
+                let rowid: i64 = ins.query_row(
+                    params![n.id, n.kind.as_str(), n.name, sn, n.path, n.language, n.start_line as i64, n.end_line as i64, n.signature, n.doc, n.content_hash, n.rank_score, n.subsystem, i32::from(n.is_test), i32::from(n.is_public)],
+                    |r| r.get(0),
+                )?;
+                if !existed {
+                    nodes_added += 1;
+                    name_buf.clear();
+                    name_buf.push_str(&n.name);
+                    if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
+                    let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
+                    fts.execute(params![rowid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
+                }
+            }
+        }
+        let mut edges_upserted = 0usize;
+        if !edges.is_empty() {
+            let mut es = tx.prepare_cached("INSERT OR REPLACE INTO edges (src_id, dst_id, kind, confidence, metadata) VALUES (?1,?2,?3,?4,?5)")?;
+            for e in edges {
+                if e.src_id != e.dst_id {
+                    es.execute(params![e.src_id, e.dst_id, e.kind.as_str(), e.confidence.as_str(), e.metadata])?;
+                    edges_upserted += 1;
+                }
+            }
+        }
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('scip_overlay_at', ?1)", params![Utc::now().to_rfc3339()])?;
+        tx.commit()?;
+        Ok((nodes_added, edges_upserted))
+    }
+
     pub fn load_symbol_candidates(&self) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::new();
         for r in self.conn.prepare_cached("SELECT short_name, id, path, language, subsystem, is_test FROM nodes WHERE kind IN ('callable','type')")?

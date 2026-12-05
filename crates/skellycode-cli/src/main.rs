@@ -57,6 +57,11 @@ enum VaultAction {
 enum Commands {
     /// Incrementally index a repository into the local project-isolated SQLite graph.
     Index { #[arg(long)] root: Option<PathBuf> },
+    /// Overlay compiler-exact SCIP protobuf intelligence (Confidence::ExactScip) onto the graph.
+    IngestScip {
+        file: PathBuf,
+        #[arg(long)] root: Option<PathBuf>,
+    },
     /// Show an adaptive-scale compact architectural atlas of the project.
     Overview {
         #[arg(long)] root: Option<PathBuf>,
@@ -184,6 +189,7 @@ enum Commands {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Commands::Index { root } => println!("{}", ops::run_index(root.as_deref())?),
+        Commands::IngestScip { file, root } => println!("{}", ops::run_ingest_scip(root.as_deref(), &file)?),
         Commands::Overview { root, max_dirs, outlines, token_budget, json } => {
             print!("{}", ops::run_overview(root.as_deref(), max_dirs, outlines, token_budget, json)?);
         }

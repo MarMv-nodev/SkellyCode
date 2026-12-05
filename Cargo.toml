@@ -33,6 +33,7 @@ jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_c
 libc = "0.2"
 notify-debouncer-mini = "0.8"
 petgraph = "0.8"
+prost = "0.14"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"
 rayon = "1.10"
