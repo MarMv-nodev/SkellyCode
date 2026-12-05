@@ -1,5 +1,5 @@
 use crate::ops;
-use crate::setup::{Harness, HarnessPaths, resolve_harness_paths, resolve_write_target};
+use crate::setup::{Harness, HarnessPaths, resolve_harness_paths, resolve_write_target, strip_jsonc};
 use anyhow::Result;
 use skellycode_core::{
     SkellyStore, base_cache_dir, default_vault_dir, detect_active_mode, detect_unsafe_sqlite_fs,
@@ -25,10 +25,11 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
         return format!("[INFO] harness/{name}: not installed (run `skellycode setup {name}`)");
     }
     let check = fs::read_to_string(&cfg).ok().map(|raw| {
-        let ok = if hp.harness == Harness::Codex {
-            raw.parse::<toml_edit::DocumentMut>().is_ok()
-        } else {
-            serde_json::from_str::<serde_json::Value>(&raw).is_ok()
+        let ok = match hp.harness {
+            Harness::Codex => raw.parse::<toml_edit::DocumentMut>().is_ok(),
+            Harness::Continue => serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw).is_ok(),
+            Harness::Zed => serde_json::from_str::<serde_json::Value>(&strip_jsonc(&raw)).is_ok(),
+            _ => serde_json::from_str::<serde_json::Value>(&raw).is_ok(),
         };
         (raw.contains("skellycode"), ok)
     });
@@ -39,7 +40,9 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
     }
 
     let mut warnings = Vec::new();
-    if !resolve_write_target(&hp.skill_file).exists() {
+    if let Some(ref sf) = hp.skill_file
+        && !resolve_write_target(sf).exists()
+    {
         warnings.push("missing SKILL.md".to_string());
     }
     if let Some(ref rf) = hp.rules_file {
@@ -164,5 +167,20 @@ mod tests {
         fs::remove_file(&fake_bin).unwrap();
         let w2 = check_harness(&hp);
         assert!(w2.starts_with("[WARN]") && w2.contains("binary not found"), "got: {w2}");
+    }
+
+    #[test]
+    fn doctor_validates_zed_jsonc_and_continue_yaml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, backups) = (tmp.path().join("home"), tmp.path().join("backups"));
+
+        let zed = resolve_harness_paths_with_home(Harness::Zed, &home);
+        fs::create_dir_all(&zed.root_dir).unwrap();
+        fs::write(&zed.config_file, "{\n  // comment\n  \"context_servers\": { \"skellycode\": { \"command\": \"skellycode\" } },\n}\n").unwrap();
+        assert!(check_harness(&zed).starts_with("[OK]"), "got: {}", check_harness(&zed));
+
+        let cont = resolve_harness_paths_with_home(Harness::Continue, &home);
+        run_setup(&cont, "/usr/local/bin/skellycode", false, &backups).unwrap();
+        assert!(check_harness(&cont).starts_with("[OK]"), "got: {}", check_harness(&cont));
     }
 }

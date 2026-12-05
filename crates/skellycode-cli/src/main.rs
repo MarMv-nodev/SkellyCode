@@ -158,7 +158,20 @@ enum Commands {
     /// Silent lifecycle hook handler (reads Antigravity hook JSON on stdin).
     Hook,
     /// Transactionally install/wire SkellyCode for a coding harness (with backup & auto-rollback).
-    Setup { harness: String, #[arg(long)] dry_run: bool, #[arg(long)] binary: Option<String> },
+    Setup {
+        harness: Option<String>,
+        /// Auto-detect installed coding harnesses and wire all of them transactionally.
+        #[arg(long)] auto: bool,
+        #[arg(long)] dry_run: bool,
+        #[arg(long)] binary: Option<String>,
+    },
+    /// Initialize a repository for SkellyCode (.mcp.json, AGENTS.md, optional .cursor/mcp.json & CODEOWNERS).
+    Init {
+        #[arg(long)] root: Option<PathBuf>,
+        #[arg(long)] dry_run: bool,
+        #[arg(long)] with_cursor: bool,
+        #[arg(long)] with_codeowners: bool,
+    },
     /// List or restore a previous transactional setup backup.
     Restore { backup_id: Option<String>, #[arg(long)] list: bool },
     /// Remove SkellyCode entries from a coding harness cleanly.
@@ -277,15 +290,31 @@ async fn main() -> Result<()> {
             let _ = std::io::stdin().read_to_string(&mut buf);
             println!("{}", ops::run_hook_from_stdin(&buf)?);
         }
-        Commands::Setup { harness, dry_run, binary } => {
+        Commands::Setup { harness, auto, dry_run, binary } => {
             let bin = match binary {
                 Some(b) => b,
                 None => std::env::current_exe()?.to_string_lossy().into(),
             };
             let backups = base_data_dir()?.join("backups");
-            for h in setup::Harness::parse_many(&harness)? {
+            let targets = if auto && harness.is_none() {
+                let detected = setup::detect_installed_harnesses()?;
+                if detected.is_empty() {
+                    println!("No installed coding harnesses detected in home directory. Specify a harness (`skellycode setup <antigravity|codex|claude|pi|vscode|cursor|windsurf|zed|continue|all>`) or run `skellycode init` inside a repository.");
+                    return Ok(());
+                }
+                detected
+            } else if let Some(h) = harness {
+                setup::Harness::parse_many(&h)?
+            } else {
+                anyhow::bail!("provide a <harness>, 'all', or --auto");
+            };
+            for h in targets {
                 println!("{}", setup::run_setup(&setup::resolve_harness_paths(h)?, &bin, dry_run, &backups)?);
             }
+        }
+        Commands::Init { root, dry_run, with_cursor, with_codeowners } => {
+            let target = ops::resolve_root(root.as_deref())?;
+            print!("{}", setup::run_init(&target, dry_run, with_cursor, with_codeowners)?);
         }
         Commands::Restore { backup_id, list } => println!("{}", setup::run_restore(backup_id.as_deref(), list)?),
         Commands::Uninstall { harness, dry_run } => {

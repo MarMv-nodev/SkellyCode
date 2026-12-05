@@ -2033,6 +2033,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "skellycode-core",
  "skellycode-graph",
  "skellycode-parse",

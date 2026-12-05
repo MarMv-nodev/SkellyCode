@@ -16,11 +16,26 @@ pub enum Harness {
     Codex,
     Claude,
     Pi,
+    VsCode,
+    Cursor,
+    Windsurf,
+    Zed,
+    Continue,
 }
 
 impl Harness {
-    pub fn all() -> [Self; 4] {
-        [Self::Antigravity, Self::Codex, Self::Claude, Self::Pi]
+    pub fn all() -> [Self; 9] {
+        [
+            Self::Antigravity,
+            Self::Codex,
+            Self::Claude,
+            Self::Pi,
+            Self::VsCode,
+            Self::Cursor,
+            Self::Windsurf,
+            Self::Zed,
+            Self::Continue,
+        ]
     }
     pub fn parse_many(s: &str) -> Result<Vec<Self>> {
         if s.eq_ignore_ascii_case("all") { Ok(Self::all().to_vec()) } else { Ok(vec![Self::parse(s)?]) }
@@ -31,7 +46,14 @@ impl Harness {
             "codex" => Ok(Self::Codex),
             "claude" | "claude-code" => Ok(Self::Claude),
             "pi" => Ok(Self::Pi),
-            other => bail!("unsupported harness '{other}'; expected: antigravity, codex, claude, pi"),
+            "vscode" | "vs-code" | "copilot" | "github-copilot" => Ok(Self::VsCode),
+            "cursor" => Ok(Self::Cursor),
+            "windsurf" => Ok(Self::Windsurf),
+            "zed" => Ok(Self::Zed),
+            "continue" | "continue-dev" => Ok(Self::Continue),
+            other => bail!(
+                "unsupported harness '{other}'; expected: antigravity, codex, claude, pi, vscode (copilot), cursor, windsurf, zed, continue, or all"
+            ),
         }
     }
     pub fn as_str(&self) -> &'static str {
@@ -40,6 +62,11 @@ impl Harness {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Pi => "pi",
+            Self::VsCode => "vscode",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::Zed => "zed",
+            Self::Continue => "continue",
         }
     }
 }
@@ -49,39 +76,119 @@ pub struct HarnessPaths {
     pub harness: Harness,
     pub root_dir: PathBuf,
     pub config_file: PathBuf,
-    pub skill_file: PathBuf,
+    pub skill_file: Option<PathBuf>,
     pub rules_file: Option<PathBuf>,
     pub hooks_file: Option<PathBuf>,
     pub plugin_manifest: Option<PathBuf>,
 }
 
+fn zed_config_dir(home: &Path) -> PathBuf {
+    #[cfg(windows)]
+    { home.join("AppData/Roaming/Zed") }
+    #[cfg(not(windows))]
+    { home.join(".config/zed") }
+}
+
 pub fn resolve_harness_paths_with_home(harness: Harness, home: &Path) -> HarnessPaths {
-    let (root_dir, config_file, rules_file, hooks_file, plugin_manifest) = match harness {
+    let (root_dir, config_file, skill_file, rules_file, hooks_file, plugin_manifest) = match harness {
         Harness::Antigravity => {
             let d = home.join(".gemini/config/plugins/skellycode");
-            (d.clone(), d.join("mcp_config.json"), Some(d.join("rules/AGENTS.md")), Some(d.join("hooks.json")), Some(d.join("plugin.json")))
+            (d.clone(), d.join("mcp_config.json"), Some(d.join("skills/skellycode/SKILL.md")), Some(d.join("rules/AGENTS.md")), Some(d.join("hooks.json")), Some(d.join("plugin.json")))
         }
         Harness::Codex => {
             let d = home.join(".codex");
-            (d.clone(), d.join("config.toml"), Some(d.join("AGENTS.md")), None, None)
+            (d.clone(), d.join("config.toml"), Some(d.join("skills/skellycode/SKILL.md")), Some(d.join("AGENTS.md")), None, None)
         }
         Harness::Claude => {
             let d = home.join(".claude");
-            (d.clone(), home.join(".claude.json"), Some(d.join("CLAUDE.md")), None, None)
+            (d.clone(), home.join(".claude.json"), Some(d.join("skills/skellycode/SKILL.md")), Some(d.join("CLAUDE.md")), None, None)
         }
         Harness::Pi => {
             let d = home.join(".pi/agent");
-            (d.clone(), d.join("mcp.json"), None, None, None)
+            (d.clone(), d.join("mcp.json"), Some(d.join("skills/skellycode/SKILL.md")), None, None, None)
+        }
+        Harness::VsCode => {
+            let d = home.join(".copilot");
+            (d.clone(), d.join("mcp-config.json"), Some(d.join("skills/skellycode/SKILL.md")), None, None, None)
+        }
+        Harness::Cursor => {
+            let d = home.join(".cursor");
+            (d.clone(), d.join("mcp.json"), Some(d.join("skills/skellycode/SKILL.md")), None, None, None)
+        }
+        Harness::Windsurf => {
+            let d = home.join(".codeium/windsurf");
+            (d.clone(), d.join("mcp_config.json"), Some(d.join("skills/skellycode/SKILL.md")), None, None, None)
+        }
+        Harness::Zed => {
+            let d = zed_config_dir(home);
+            (d.clone(), d.join("settings.json"), None, None, None, None)
+        }
+        Harness::Continue => {
+            let d = home.join(".continue");
+            (d.clone(), d.join("mcpServers/skellycode.yaml"), None, Some(d.join("rules/skellycode.md")), None, None)
         }
     };
-    HarnessPaths {
-        harness, skill_file: root_dir.join("skills/skellycode/SKILL.md"),
-        root_dir, config_file, rules_file, hooks_file, plugin_manifest,
-    }
+    HarnessPaths { harness, root_dir, config_file, skill_file, rules_file, hooks_file, plugin_manifest }
 }
 
 pub fn resolve_harness_paths(harness: Harness) -> Result<HarnessPaths> {
-    Ok(resolve_harness_paths_with_home(harness, BaseDirs::new().context("failed to determine user home directory")?.home_dir()))
+    let base = BaseDirs::new().context("failed to determine user home directory")?;
+    let mut hp = resolve_harness_paths_with_home(harness, base.home_dir());
+    if harness == Harness::VsCode
+        && let Some(ch) = std::env::var_os("COPILOT_HOME").filter(|v| !v.is_empty())
+    {
+        let d = PathBuf::from(ch);
+        hp.config_file = d.join("mcp-config.json");
+        hp.skill_file = Some(d.join("skills/skellycode/SKILL.md"));
+        hp.root_dir = d;
+    } else if harness == Harness::Zed {
+        #[cfg(target_os = "linux")]
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            let d = PathBuf::from(xdg).join("zed");
+            hp.config_file = d.join("settings.json");
+            hp.root_dir = d;
+        }
+        #[cfg(windows)]
+        {
+            let d = base.config_dir().join("Zed");
+            hp.config_file = d.join("settings.json");
+            hp.root_dir = d;
+        }
+    }
+    Ok(hp)
+}
+
+/// Auto-detects installed coding harnesses by probing standard user-level config roots (read-only).
+pub fn detect_installed_harnesses_with_home(home: &Path) -> Vec<Harness> {
+    let mut found = Vec::new();
+    for h in Harness::all() {
+        let detected = match h {
+            Harness::Antigravity => home.join(".gemini").is_dir(),
+            Harness::Codex => home.join(".codex").is_dir(),
+            Harness::Claude => home.join(".claude").is_dir() || home.join(".claude.json").is_file(),
+            Harness::Pi => home.join(".pi").is_dir(),
+            Harness::VsCode => home.join(".copilot").is_dir() || home.join(".vscode").is_dir(),
+            Harness::Cursor => home.join(".cursor").is_dir(),
+            Harness::Windsurf => home.join(".codeium/windsurf").is_dir() || home.join(".codeium").is_dir(),
+            Harness::Zed => zed_config_dir(home).is_dir(),
+            Harness::Continue => home.join(".continue").is_dir(),
+        };
+        if detected {
+            found.push(h);
+        }
+    }
+    found
+}
+
+pub fn detect_installed_harnesses() -> Result<Vec<Harness>> {
+    let base = BaseDirs::new().context("failed to determine user home directory")?;
+    let mut found = detect_installed_harnesses_with_home(base.home_dir());
+    if !found.contains(&Harness::VsCode)
+        && std::env::var_os("COPILOT_HOME").is_some_and(|v| !v.is_empty() && Path::new(&v).is_dir())
+    {
+        found.push(Harness::VsCode);
+    }
+    Ok(found)
 }
 
 /// Resolves symlinks before reading/writing so symlinked harness configs are never replaced as regular files.
@@ -119,22 +226,139 @@ pub fn remove_marked_markdown(existing: &str) -> String {
     existing.to_string()
 }
 
-pub fn upsert_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
+/// Strips `//` line comments, `/* */` block comments (outside string literals), and trailing commas
+/// so JSONC files such as Zed's `settings.json` parse reliably with `serde_json`.
+pub(crate) fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_str {
+            no_comments.push(ch as char);
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(bytes.len());
+        } else {
+            // Preserve UTF-8 scalar cleanly
+            let s = &raw[i..];
+            let c = s.chars().next().unwrap();
+            no_comments.push(c);
+            i += c.len_utf8();
+        }
+    }
+    // Strip trailing commas before `}` or `]` outside strings.
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let (mut in_s, mut e) = (false, false);
+    for (idx, &c) in chars.iter().enumerate() {
+        if in_s {
+            out.push(c);
+            if e { e = false; } else if c == '\\' { e = true; } else if c == '"' { in_s = false; }
+            continue;
+        }
+        if c == '"' {
+            in_s = true;
+            out.push(c);
+        } else if c == ',' {
+            let mut j = idx + 1;
+            while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                continue;
+            }
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn upsert_mcp_json_with_entry(existing: Option<&str>, root_key: &str, entry: serde_json::Value, jsonc: bool) -> Result<String> {
     let mut root: serde_json::Value = match existing {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(s).context("existing MCP JSON config is invalid; refusing to overwrite")?,
+        Some(s) if !s.trim().is_empty() => {
+            let clean = if jsonc { strip_jsonc(s) } else { s.to_string() };
+            serde_json::from_str(&clean).context("existing MCP JSON config is invalid; refusing to overwrite")?
+        }
         _ => serde_json::json!({}),
     };
     let servers = root.as_object_mut().context("MCP JSON root must be a JSON object")?
-        .entry("mcpServers").or_insert_with(|| serde_json::json!({}))
-        .as_object_mut().context("mcpServers must be a JSON object")?;
-    servers.insert("skellycode".into(), serde_json::json!({ "command": binary_path, "args": ["mcp"] }));
+        .entry(root_key).or_insert_with(|| serde_json::json!({}))
+        .as_object_mut().with_context(|| format!("{root_key} must be a JSON object"))?;
+    servers.insert("skellycode".into(), entry);
     Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
 }
 
-pub fn remove_mcp_json(existing: &str) -> Result<Option<String>> {
-    let mut root: serde_json::Value = serde_json::from_str(existing)?;
-    let removed = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()).and_then(|m| m.remove("skellycode"));
+pub fn upsert_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
+    upsert_mcp_json_with_entry(
+        existing,
+        "mcpServers",
+        serde_json::json!({ "command": binary_path, "args": ["mcp"] }),
+        false,
+    )
+}
+
+pub fn upsert_vscode_mcp_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
+    upsert_mcp_json_with_entry(
+        existing,
+        "mcpServers",
+        serde_json::json!({ "type": "local", "command": binary_path, "args": ["mcp"] }),
+        false,
+    )
+}
+
+pub fn upsert_zed_json(existing: Option<&str>, binary_path: &str) -> Result<String> {
+    upsert_mcp_json_with_entry(
+        existing,
+        "context_servers",
+        serde_json::json!({ "command": binary_path, "args": ["mcp"], "env": {} }),
+        true,
+    )
+}
+
+pub fn remove_mcp_json_key(existing: &str, root_key: &str, jsonc: bool) -> Result<Option<String>> {
+    let clean = if jsonc { strip_jsonc(existing) } else { existing.to_string() };
+    let mut root: serde_json::Value = serde_json::from_str(&clean)?;
+    let removed = root.get_mut(root_key).and_then(|v| v.as_object_mut()).and_then(|m| m.remove("skellycode"));
     Ok(removed.map(|_| format!("{}\n", serde_json::to_string_pretty(&root).unwrap_or_default())))
+}
+
+pub fn remove_mcp_json(existing: &str) -> Result<Option<String>> {
+    remove_mcp_json_key(existing, "mcpServers", false)
+}
+
+pub fn render_continue_yaml(binary_path: &str) -> Result<String> {
+    let doc = serde_json::json!({
+        "name": "SkellyCode MCP",
+        "version": "0.0.1",
+        "schema": "v1",
+        "mcpServers": [{
+            "name": "skellycode",
+            "command": binary_path,
+            "args": ["mcp"]
+        }]
+    });
+    Ok(serde_yaml_ng::to_string(&doc)?)
 }
 
 pub fn upsert_codex_toml(existing: Option<&str>, binary_path: &str) -> Result<String> {
@@ -181,7 +405,7 @@ struct BackupManifest {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Kind { Json, Toml, Md }
+enum Kind { Json, Toml, Yaml, Md }
 
 struct PlannedWrite {
     path: PathBuf,
@@ -217,13 +441,26 @@ fn plan_setup_writes(paths: &HarnessPaths, bin: &str) -> Result<Vec<PlannedWrite
             }
         }
         Harness::Codex => w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_codex_toml(existing_cfg.as_deref(), bin)?, kind: Kind::Toml }),
-        Harness::Claude | Harness::Pi => w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json }),
+        Harness::Claude | Harness::Pi | Harness::Cursor | Harness::Windsurf => {
+            w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
+        }
+        Harness::VsCode => {
+            w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_vscode_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
+        }
+        Harness::Zed => {
+            w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_zed_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
+        }
+        Harness::Continue => {
+            w.push(PlannedWrite { path: paths.config_file.clone(), content: render_continue_yaml(bin)?, kind: Kind::Yaml });
+        }
     }
     if let Some(ref r) = paths.rules_file {
         let cur = fs::read_to_string(resolve_write_target(r)).unwrap_or_default();
         w.push(PlannedWrite { path: r.clone(), content: upsert_marked_markdown(&cur, MICRO_RULE_BODY), kind: Kind::Md });
     }
-    w.push(PlannedWrite { path: paths.skill_file.clone(), content: CANONICAL_SKILL_MD.to_string(), kind: Kind::Md });
+    if let Some(ref sf) = paths.skill_file {
+        w.push(PlannedWrite { path: sf.clone(), content: CANONICAL_SKILL_MD.to_string(), kind: Kind::Md });
+    }
     Ok(w)
 }
 
@@ -232,6 +469,7 @@ fn validate_written(path: &Path, kind: Kind) -> Result<()> {
     match kind {
         Kind::Json => { serde_json::from_str::<serde_json::Value>(&raw).with_context(|| format!("verify failed: invalid JSON in {}", path.display()))?; }
         Kind::Toml => { raw.parse::<toml_edit::DocumentMut>().with_context(|| format!("verify failed: invalid TOML in {}", path.display()))?; }
+        Kind::Yaml => { serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw).with_context(|| format!("verify failed: invalid YAML in {}", path.display()))?; }
         Kind::Md if raw.trim().is_empty() => bail!("verify failed: empty markdown at {}", path.display()),
         Kind::Md => {}
     }
@@ -365,13 +603,33 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                 if !dry_run { fs::remove_dir_all(&paths.root_dir)?; }
             }
         }
-        Harness::Codex | Harness::Claude | Harness::Pi => {
+        Harness::Continue => {
+            let t = resolve_write_target(&paths.config_file);
+            if t.exists() {
+                actions.push(format!("remove {}", t.display()));
+                if !dry_run { let _ = fs::remove_file(&t); }
+            }
+            if let Some(ref rules) = paths.rules_file {
+                let rt = resolve_write_target(rules);
+                if let Ok(raw) = fs::read_to_string(&rt) {
+                    let cleaned = remove_marked_markdown(&raw);
+                    if cleaned != raw {
+                        actions.push(format!("remove SkellyCode rule block from {}", rt.display()));
+                        if !dry_run {
+                            if cleaned.trim().is_empty() { let _ = fs::remove_file(&rt); }
+                            else { atomic_write(&rt, cleaned.as_bytes())?; }
+                        }
+                    }
+                }
+            }
+        }
+        Harness::Codex | Harness::Claude | Harness::Pi | Harness::VsCode | Harness::Cursor | Harness::Windsurf | Harness::Zed => {
             let t = resolve_write_target(&paths.config_file);
             if let Ok(raw) = fs::read_to_string(&t) {
-                let (label, updated) = if paths.harness == Harness::Codex {
-                    ("[mcp_servers.skellycode]", remove_codex_toml(&raw)?)
-                } else {
-                    ("mcpServers.skellycode", remove_mcp_json(&raw)?)
+                let (label, updated) = match paths.harness {
+                    Harness::Codex => ("[mcp_servers.skellycode]", remove_codex_toml(&raw)?),
+                    Harness::Zed => ("context_servers.skellycode", remove_mcp_json_key(&raw, "context_servers", true)?),
+                    _ => ("mcpServers.skellycode", remove_mcp_json(&raw)?),
                 };
                 if let Some(updated) = updated {
                     actions.push(format!("remove {label} from {}", t.display()));
@@ -391,7 +649,9 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                     }
                 }
             }
-            if let Some(skill_dir) = paths.skill_file.parent().filter(|p| p.exists()) {
+            if let Some(ref sf) = paths.skill_file
+                && let Some(skill_dir) = sf.parent().filter(|p| p.exists())
+            {
                 actions.push(format!("remove skill dir {}", skill_dir.display()));
                 if !dry_run { fs::remove_dir_all(skill_dir)?; }
             }
@@ -402,6 +662,105 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
     }
     let prefix = if dry_run { "DRY-RUN uninstall" } else { "UNINSTALLED" };
     Ok(format!("{prefix} [{}]:\n  - {}", paths.harness.as_str(), actions.join("\n  - ")))
+}
+
+const CODEOWNERS_START: &str = "# skellycode:start";
+const CODEOWNERS_END: &str = "# skellycode:end";
+const CODEOWNERS_BODY: &str = "# Review shared architectural domain notes & agent instructions (replace @team-architecture)\n/.skellycode/ @team-architecture\n/AGENTS.md @team-architecture";
+
+pub fn upsert_marked_codeowners(existing: &str) -> String {
+    let block = format!("{CODEOWNERS_START}\n{CODEOWNERS_BODY}\n{CODEOWNERS_END}");
+    if let (Some(s), Some(e)) = (existing.find(CODEOWNERS_START), existing.find(CODEOWNERS_END))
+        && s <= e
+    {
+        return format!("{}{block}{}", &existing[..s], &existing[e + CODEOWNERS_END.len()..]);
+    }
+    if existing.trim().is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{}\n\n{block}\n", existing.trim_end())
+    }
+}
+
+/// Portable sub-30-second repository onboarding (`skellycode init`):
+/// generates/merges `.mcp.json` (portable `"skellycode"` binary name, zero local absolute paths),
+/// optional `.cursor/mcp.json`, marked `AGENTS.md` rule block, and optional `.github/CODEOWNERS`.
+pub fn run_init(root: &Path, dry_run: bool, with_cursor: bool, with_codeowners: bool) -> Result<String> {
+    if !root.is_dir() {
+        bail!("init target '{}' is not an existing directory", root.display());
+    }
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+
+    // 1. Portable project-root `.mcp.json` (VS Code / GitHub Copilot, Claude Code, standard MCP clients)
+    let mcp_path = root.join(".mcp.json");
+    let cur_mcp = fs::read_to_string(resolve_write_target(&mcp_path)).ok();
+    planned.push(PlannedWrite {
+        path: mcp_path,
+        content: upsert_mcp_json(cur_mcp.as_deref(), "skellycode")?,
+        kind: Kind::Json,
+    });
+
+    // 2. Optional `.cursor/mcp.json` when requested or `.cursor/` already exists in repo
+    if with_cursor || root.join(".cursor").is_dir() {
+        let cursor_mcp = root.join(".cursor/mcp.json");
+        let cur_cursor = fs::read_to_string(resolve_write_target(&cursor_mcp)).ok();
+        planned.push(PlannedWrite {
+            path: cursor_mcp,
+            content: upsert_mcp_json(cur_cursor.as_deref(), "skellycode")?,
+            kind: Kind::Json,
+        });
+    }
+
+    // 3. Standard `AGENTS.md` with idempotent marked block
+    let agents_path = root.join("AGENTS.md");
+    let cur_agents = fs::read_to_string(resolve_write_target(&agents_path)).unwrap_or_default();
+    planned.push(PlannedWrite {
+        path: agents_path,
+        content: upsert_marked_markdown(&cur_agents, MICRO_RULE_BODY),
+        kind: Kind::Md,
+    });
+
+    // 4. Optional `.github/CODEOWNERS` for `.skellycode/` and `AGENTS.md`
+    let codeowners_path = root.join(".github/CODEOWNERS");
+    if with_codeowners {
+        let cur_co = fs::read_to_string(resolve_write_target(&codeowners_path)).unwrap_or_default();
+        planned.push(PlannedWrite {
+            path: codeowners_path.clone(),
+            content: upsert_marked_codeowners(&cur_co),
+            kind: Kind::Md,
+        });
+    }
+
+    if dry_run {
+        let mut out = format!("DRY-RUN init ({}) — no files modified:\n", root.display());
+        for w in &planned {
+            let t = resolve_write_target(&w.path);
+            out.push_str(&format!("  [{}] {} ({} bytes)\n", if t.exists() { "update" } else { "create" }, t.display(), w.content.len()));
+        }
+        return Ok(out);
+    }
+
+    for w in &planned {
+        let resolved = resolve_write_target(&w.path);
+        atomic_write(&resolved, w.content.as_bytes())?;
+        validate_written(&resolved, w.kind)?;
+    }
+
+    let mut out = format!("INIT OK ({}) — wrote {} portable file(s):\n", root.display(), planned.len());
+    for w in &planned {
+        out.push_str(&format!("  - {}\n", w.path.display()));
+    }
+    if !with_codeowners {
+        let already_guarded = fs::read_to_string(&codeowners_path)
+            .ok()
+            .is_some_and(|s| s.contains(".skellycode") && s.contains("AGENTS.md"));
+        if !already_guarded {
+            out.push_str(
+                "\nRecommended .github/CODEOWNERS snippet (or re-run with --with-codeowners):\n  /.skellycode/ @team-architecture\n  /AGENTS.md @team-architecture\n",
+            );
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -450,15 +809,24 @@ mod tests {
     }
 
     #[test]
-    fn setup_all_and_uninstall_all_work_cleanly_across_four_harnesses() {
+    fn setup_all_and_uninstall_all_work_cleanly_across_nine_harnesses() {
         let tmp = tempfile::tempdir().unwrap();
         let (home, backups) = (tmp.path().join("home"), tmp.path().join("backups"));
+
+        // Pre-populate Zed settings.json with JSONC comments + trailing comma to verify safe merge
+        let zed_p = resolve_harness_paths_with_home(Harness::Zed, &home);
+        fs::create_dir_all(&zed_p.root_dir).unwrap();
+        fs::write(&zed_p.config_file, "{\n  // user theme\n  \"theme\": \"One Dark\",\n}\n").unwrap();
+
         let all = Harness::parse_many("all").unwrap();
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 9);
         for h in &all {
             let p = resolve_harness_paths_with_home(*h, &home);
             assert!(run_setup(&p, "/usr/local/bin/skellycode", false, &backups).unwrap().contains("SETUP OK"));
-            assert!(p.skill_file.exists() && p.config_file.exists());
+            assert!(p.config_file.exists(), "config missing for {}", h.as_str());
+            if let Some(ref sf) = p.skill_file {
+                assert!(sf.exists(), "skill missing for {}", h.as_str());
+            }
             if let Some(ref rf) = p.rules_file {
                 let raw = fs::read_to_string(rf).unwrap();
                 assert!(raw.contains(MARKER_START) && raw.contains("skelly_bridge"));
@@ -468,7 +836,24 @@ mod tests {
                 assert!(raw.contains("write_to_file") && raw.contains("replace_file_content") && raw.contains("\"timeout\": 15"));
             }
         }
-        // Verify user rules in Codex AGENTS.md & Claude CLAUDE.md survive setup + uninstall
+
+        // Verify Zed kept existing theme and wired context_servers
+        let zed_raw = fs::read_to_string(&zed_p.config_file).unwrap();
+        assert!(zed_raw.contains("\"theme\": \"One Dark\"") && zed_raw.contains("\"context_servers\""));
+
+        // Verify VS Code Copilot uses `"type": "local"` under `mcpServers`
+        let vscode_p = resolve_harness_paths_with_home(Harness::VsCode, &home);
+        let vscode_raw = fs::read_to_string(&vscode_p.config_file).unwrap();
+        assert!(vscode_raw.contains("\"type\": \"local\"") && vscode_raw.contains("\"mcpServers\""));
+
+        // Verify Continue wrote valid standalone YAML v1
+        let cont_p = resolve_harness_paths_with_home(Harness::Continue, &home);
+        let cont_raw = fs::read_to_string(&cont_p.config_file).unwrap();
+        let cont_yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&cont_raw).unwrap();
+        assert_eq!(cont_yaml["schema"].as_str(), Some("v1"));
+        assert_eq!(cont_yaml["mcpServers"][0]["name"].as_str(), Some("skellycode"));
+
+        // Verify user rules in Codex AGENTS.md survive setup + uninstall
         let codex_p = resolve_harness_paths_with_home(Harness::Codex, &home);
         fs::write(codex_p.rules_file.as_ref().unwrap(), "# My Codex Rules\nKeep this.\n").unwrap();
         run_setup(&codex_p, "/usr/local/bin/skellycode", false, &backups).unwrap();
@@ -476,8 +861,56 @@ mod tests {
         assert!(after_setup.contains("Keep this.") && after_setup.contains(MARKER_START));
         for h in &all {
             let p = resolve_harness_paths_with_home(*h, &home);
-            assert!(run_uninstall(&p, false).unwrap().contains("UNINSTALLED"));
+            assert!(run_uninstall(&p, false).unwrap().contains("UNINSTALLED"), "uninstall failed for {}", h.as_str());
         }
         assert_eq!(fs::read_to_string(codex_p.rules_file.as_ref().unwrap()).unwrap(), "# My Codex Rules\nKeep this.\n");
+        let zed_after = fs::read_to_string(&zed_p.config_file).unwrap();
+        assert!(zed_after.contains("\"theme\": \"One Dark\"") && !zed_after.contains("skellycode"));
+        assert!(!cont_p.config_file.exists());
+    }
+
+    #[test]
+    fn setup_auto_detects_only_installed_harnesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        assert!(detect_installed_harnesses_with_home(&home).is_empty());
+
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::create_dir_all(home.join(".continue")).unwrap();
+        fs::create_dir_all(zed_config_dir(&home)).unwrap();
+        let found = detect_installed_harnesses_with_home(&home);
+        assert_eq!(found, vec![Harness::Cursor, Harness::Zed, Harness::Continue]);
+    }
+
+    #[test]
+    fn init_generates_portable_mcp_json_agents_md_and_optional_codeowners_and_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("demo_repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join(".mcp.json"), "{\"mcpServers\":{\"existing\":{\"command\":\"foo\"}}}\n").unwrap();
+        fs::write(repo.join("AGENTS.md"), "# Team Guidelines\nPrefer Rust.\n").unwrap();
+
+        // Dry-run must not create .cursor/mcp.json or .github/CODEOWNERS
+        let dry = run_init(&repo, true, true, true).unwrap();
+        assert!(dry.contains("DRY-RUN init") && !repo.join(".cursor/mcp.json").exists() && !repo.join(".github/CODEOWNERS").exists());
+
+        // Real init with cursor + codeowners
+        let out = run_init(&repo, false, true, true).unwrap();
+        assert!(out.contains("INIT OK"));
+
+        let mcp: serde_json::Value = serde_json::from_str(&fs::read_to_string(repo.join(".mcp.json")).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["existing"]["command"], "foo");
+        assert_eq!(mcp["mcpServers"]["skellycode"]["command"], "skellycode");
+        assert_eq!(mcp["mcpServers"]["skellycode"]["args"], serde_json::json!(["mcp"]));
+
+        let cursor: serde_json::Value = serde_json::from_str(&fs::read_to_string(repo.join(".cursor/mcp.json")).unwrap()).unwrap();
+        assert_eq!(cursor["mcpServers"]["skellycode"]["command"], "skellycode");
+
+        let agents = fs::read_to_string(repo.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("Prefer Rust.") && agents.contains(MARKER_START) && agents.contains(MARKER_END));
+
+        let co = fs::read_to_string(repo.join(".github/CODEOWNERS")).unwrap();
+        assert!(co.contains("/.skellycode/") && co.contains("/AGENTS.md"));
     }
 }
