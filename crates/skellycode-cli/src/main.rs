@@ -93,6 +93,8 @@ enum Commands {
     Search {
         query: String,
         #[arg(long)] root: Option<PathBuf>,
+        /// Optional multi-repo workspace manifest (`.skellycode/workspace.toml`) for federated search.
+        #[arg(long)] workspace: Option<PathBuf>,
         #[arg(long)] scope: Option<String>,
         #[arg(long)] kind: Option<String>,
         #[arg(long, default_value_t = 15)] limit: usize,
@@ -103,6 +105,8 @@ enum Commands {
     Traverse {
         entity: String,
         #[arg(long)] root: Option<PathBuf>,
+        /// Optional multi-repo workspace manifest (`.skellycode/workspace.toml`) for federated traversal.
+        #[arg(long)] workspace: Option<PathBuf>,
         #[arg(long, default_value = "both")] direction: String,
         #[arg(long = "edge-kind")] edge_kinds: Vec<String>,
         #[arg(long, default_value_t = 2)] max_hops: u32,
@@ -115,6 +119,8 @@ enum Commands {
         #[arg(long = "from", required = true)] from_queries: Vec<String>,
         #[arg(long = "to", required = true)] to_queries: Vec<String>,
         #[arg(long)] root: Option<PathBuf>,
+        /// Optional multi-repo workspace manifest (`.skellycode/workspace.toml`) for cross-repo bridging.
+        #[arg(long)] workspace: Option<PathBuf>,
         #[arg(long, default_value_t = 5)] max_hops: usize,
         #[arg(long, default_value_t = 5)] max_paths: usize,
         #[arg(long, default_value_t = 1500)] token_budget: usize,
@@ -214,15 +220,27 @@ async fn main() -> Result<()> {
         Commands::Overview { root, max_dirs, outlines, token_budget, json } => {
             print!("{}", ops::run_overview(root.as_deref(), max_dirs, outlines, token_budget, json)?);
         }
-        Commands::Search { query, root, scope, kind, limit, token_budget, json } => {
-            print!("{}", ops::run_search(root.as_deref(), &query, scope.as_deref(), kind.as_deref(), limit, token_budget, json)?);
+        Commands::Search { query, root, workspace, scope, kind, limit, token_budget, json } => {
+            if let Some(ws_path) = workspace {
+                print!("{}", ops::run_search_federated(&ws_path, &query, scope.as_deref(), kind.as_deref(), limit, token_budget, json)?);
+            } else {
+                print!("{}", ops::run_search(root.as_deref(), &query, scope.as_deref(), kind.as_deref(), limit, token_budget, json)?);
+            }
         }
-        Commands::Traverse { entity, root, direction, edge_kinds, max_hops, limit, token_budget, json } => {
+        Commands::Traverse { entity, root, workspace, direction, edge_kinds, max_hops, limit, token_budget, json } => {
             let edges = (!edge_kinds.is_empty()).then_some(edge_kinds.as_slice());
-            print!("{}", ops::run_traverse(root.as_deref(), &entity, &direction, edges, max_hops, limit, token_budget, json)?);
+            if let Some(ws_path) = workspace {
+                print!("{}", ops::run_traverse_federated(&ws_path, &entity, &direction, edges, max_hops, limit, token_budget, json)?);
+            } else {
+                print!("{}", ops::run_traverse(root.as_deref(), &entity, &direction, edges, max_hops, limit, token_budget, json)?);
+            }
         }
-        Commands::Bridge { from_queries, to_queries, root, max_hops, max_paths, token_budget, json } => {
-            print!("{}", ops::run_bridge(root.as_deref(), &from_queries, &to_queries, max_hops, max_paths, token_budget, json)?);
+        Commands::Bridge { from_queries, to_queries, root, workspace, max_hops, max_paths, token_budget, json } => {
+            if let Some(ws_path) = workspace {
+                print!("{}", ops::run_bridge_federated(&ws_path, &from_queries, &to_queries, max_hops, max_paths, token_budget, json)?);
+            } else {
+                print!("{}", ops::run_bridge(root.as_deref(), &from_queries, &to_queries, max_hops, max_paths, token_budget, json)?);
+            }
         }
         Commands::View { root, format, out, serve, port, allow_hosts, token, max_files, max_nodes } => {
             if serve {

@@ -21,7 +21,37 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "7";
+pub const PARSER_VERSION: &str = "8";
+
+fn normalize_idl_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn build_idl_token_map(channels: &[(String, String)]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for (id, _name) in channels {
+        let Some(rest) = id.strip_prefix("chan:idl:") else { continue };
+        let Some((_, key)) = rest.split_once(':') else { continue };
+        let mut push = |tok: String| {
+            if tok.len() >= 4 {
+                let entry = map.entry(tok).or_default();
+                if !entry.contains(id) {
+                    entry.push(id.clone());
+                }
+            }
+        };
+        if let Some(op) = key.strip_prefix("op:") {
+            push(normalize_idl_token(op));
+        } else if let Some((_, method)) = key.rsplit_once('.') {
+            push(normalize_idl_token(method));
+            push(normalize_idl_token(key));
+        }
+    }
+    map
+}
 
 static PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -154,7 +184,10 @@ fn parse_one(df: &DiscoveredFile, existing: &HashMap<String, (String, u64, i64)>
 }
 
 fn resolve_bundle(
-    b: ParsedBundle, resolver: &RepoResolutionContext, symbol_candidates: &HashMap<String, Vec<SymbolCandidate>>,
+    b: ParsedBundle,
+    resolver: &RepoResolutionContext,
+    symbol_candidates: &HashMap<String, Vec<SymbolCandidate>>,
+    idl_tokens: &HashMap<String, Vec<String>>,
 ) -> (FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>) {
     let file_id = format!("file:{}", b.file.path);
     let mut edges = b.edges;
@@ -195,6 +228,27 @@ fn resolve_bundle(
             .and_then(|c| resolver.resolve_call(caller, &b.file.path, &b.file.language, &b.subsystem, caller_is_test, &imp_files, &imp_subs, callee, c))
         {
             edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
+        }
+        if !idl_tokens.is_empty() {
+            let tok = normalize_idl_token(callee);
+            if let Some(chans) = idl_tokens.get(&tok) {
+                for cid in chans {
+                    edges.push(EdgeRecord::new(caller, cid, EdgeKind::Calls, Confidence::HeuristicName, "idl contract"));
+                }
+            }
+        }
+    }
+    if !idl_tokens.is_empty() {
+        for n in &b.nodes {
+            if n.kind == NodeKind::Callable {
+                let short = n.name.rsplit("::").next().unwrap_or(&n.name);
+                let tok = normalize_idl_token(short);
+                if let Some(chans) = idl_tokens.get(&tok) {
+                    for cid in chans {
+                        edges.push(EdgeRecord::new(&n.id, cid, EdgeKind::Implements, Confidence::HeuristicName, "idl contract"));
+                    }
+                }
+            }
         }
     }
     (b.file, b.nodes, edges)
@@ -372,9 +426,11 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
             raw_imports: Vec<String>,
             raw_calls: Vec<(String, String)>,
             cargo_deps: Vec<CargoDepRaw>,
+            callables: Vec<(String, String)>,
         }
 
         let mut sym_candidates: HashMap<String, Vec<(String, u32, bool)>> = HashMap::with_capacity(discovered.len() * 3);
+        let mut idl_channels: Vec<(String, String)> = Vec::new();
         let mut pending: Vec<PendingResolve> = Vec::with_capacity(discovered.len());
         let mut next_rid = 1i64;
         let mut seen_chan_ids: HashSet<String> = HashSet::new();
@@ -400,16 +456,22 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
             for (fidx, b) in parsed_chunk {
                 total_updated += 1;
                 let caller_is_test = b.nodes.first().is_some_and(|n| n.is_test);
+                let mut callables = Vec::new();
                 for n in &b.nodes {
                     if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
                         let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
+                        if n.kind == NodeKind::Callable {
+                            callables.push((n.id.clone(), short.clone()));
+                        }
                         sym_candidates.entry(short).or_default().push((n.id.clone(), fidx, n.is_test));
+                    } else if n.id.starts_with("chan:idl:") {
+                        idl_channels.push((n.id.clone(), n.name.clone()));
                     }
                 }
-                if !b.cargo_deps.is_empty() || !b.raw_imports.is_empty() || !b.raw_calls.is_empty() {
+                if !b.cargo_deps.is_empty() || !b.raw_imports.is_empty() || !b.raw_calls.is_empty() || !callables.is_empty() {
                     pending.push(PendingResolve {
                         file_idx: fidx, caller_is_test,
-                        raw_imports: b.raw_imports, raw_calls: b.raw_calls, cargo_deps: b.cargo_deps,
+                        raw_imports: b.raw_imports, raw_calls: b.raw_calls, cargo_deps: b.cargo_deps, callables,
                     });
                 }
                 files_c.push(b.file);
@@ -418,6 +480,8 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
             }
             store.insert_cold_nodes_chunk(&files_c, &nodes_c, &edges_c, &mut next_rid, &mut seen_chan_ids)?;
         }
+
+        let idl_tokens = build_idl_token_map(&idl_channels);
 
         let resolve_pending = |p: &PendingResolve| -> Vec<EdgeRecord> {
             let (rel_path, lang, sub) = &meta[p.file_idx as usize];
@@ -457,6 +521,24 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
                     .and_then(|c| resolver.resolve_call_compact(caller, p.file_idx, lang, sub, p.caller_is_test, &imp_files, &imp_subs, callee, c, &meta))
                 {
                     edges.push(EdgeRecord::new(caller, target, EdgeKind::Calls, Confidence::HeuristicName, callee));
+                }
+                if !idl_tokens.is_empty() {
+                    let tok = normalize_idl_token(callee);
+                    if let Some(chans) = idl_tokens.get(&tok) {
+                        for cid in chans {
+                            edges.push(EdgeRecord::new(caller, cid, EdgeKind::Calls, Confidence::HeuristicName, "idl contract"));
+                        }
+                    }
+                }
+            }
+            if !idl_tokens.is_empty() {
+                for (cid_node, short_name) in &p.callables {
+                    let tok = normalize_idl_token(short_name);
+                    if let Some(chans) = idl_tokens.get(&tok) {
+                        for cid in chans {
+                            edges.push(EdgeRecord::new(cid_node, cid, EdgeKind::Implements, Confidence::HeuristicName, "idl contract"));
+                        }
+                    }
                 }
             }
             edges
@@ -613,12 +695,21 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
                 }
             }
         }
+        let mut idl_channels = if is_cold { Vec::new() } else { store.list_idl_channels()? };
+        for b in &changed_all {
+            for n in &b.nodes {
+                if n.id.starts_with("chan:idl:") {
+                    idl_channels.push((n.id.clone(), n.name.clone()));
+                }
+            }
+        }
+        let idl_tokens = build_idl_token_map(&idl_channels);
 
         if is_cold && changed_all.len() <= STREAMING_CHUNK_SIZE && removed_paths.is_empty() {
             let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if changed_all.len() >= 16 {
-                parse_pool().install(|| changed_all.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect())
+                parse_pool().install(|| changed_all.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect())
             } else {
-                changed_all.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect()
+                changed_all.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect()
             };
             let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
             for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
@@ -637,9 +728,9 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
                 let dirty_refs: Vec<&str> = existing_dirty.iter().map(String::as_str).collect();
 
                 let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if chunk.len() >= 16 {
-                    parse_pool().install(|| chunk.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect())
+                    parse_pool().install(|| chunk.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect())
                 } else {
-                    chunk.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates)).collect()
+                    chunk.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect()
                 };
 
                 let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
@@ -961,5 +1052,28 @@ mod tests {
         assert!(overlay.search("handle_b_rpc", None, None, 5).unwrap().iter().any(|h| h.name == "handle_b_rpc"));
         let trav = overlay.traverse("call_b_v2", skellycode_core::TraverseDirection::Outgoing, None, 1, 10).unwrap().unwrap();
         assert!(trav.items.iter().any(|i| i.name == "handle_b_rpc"), "expected cross-cone edge to base_snap handle_b_rpc, got: {:?}", trav.items);
+    }
+
+    #[test]
+    fn links_code_callers_and_handlers_to_idl_proto_contract_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(tmp.path(), "idl_repo", &[
+            ("proto/payments.proto", "syntax = \"proto3\";\nservice Payments {\n  rpc ChargeCard(ChargeReq) returns (ChargeResp);\n}\n"),
+            ("src/client.rs", "pub fn submit_order() { charge_card(); }\n"),
+            ("src/server.rs", "pub fn charge_card() -> bool { true }\n"),
+        ]);
+        index_repository(&id, &paths, &mut store).unwrap();
+        let trav = store.traverse("submit_order", skellycode_core::TraverseDirection::Outgoing, None, 2, 15).unwrap().unwrap();
+        assert!(
+            trav.items.iter().any(|i| i.node_id == "chan:idl:proto:Payments.ChargeCard"),
+            "expected submit_order to link to chan:idl:proto:Payments.ChargeCard, got: {:?}",
+            trav.items
+        );
+        let server_trav = store.traverse("charge_card", skellycode_core::TraverseDirection::Outgoing, None, 1, 10).unwrap().unwrap();
+        assert!(
+            server_trav.items.iter().any(|i| i.node_id == "chan:idl:proto:Payments.ChargeCard"),
+            "expected server charge_card to implement chan:idl:proto:Payments.ChargeCard, got: {:?}",
+            server_trav.items
+        );
     }
 }

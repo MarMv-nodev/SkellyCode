@@ -1185,6 +1185,31 @@ impl SkellyStore {
         self.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).map_err(Into::into)
     }
 
+    /// List canonical IDL contract channels (`chan:idl:*`) from local DB and attached base snapshot.
+    pub fn list_idl_channels(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut st = self.conn.prepare_cached("SELECT id, name FROM nodes WHERE id LIKE 'chan:idl:%'")?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, name) = row?;
+            if seen.insert(id.clone()) {
+                out.push((id, name));
+            }
+        }
+        if self.base_snapshot_path.is_some() {
+            let mut bst = self.conn.prepare_cached(
+                "SELECT id, name FROM base_snap.nodes WHERE id LIKE 'chan:idl:%'",
+            )?;
+            for row in bst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, name) = row?;
+                if seen.insert(id.clone()) {
+                    out.push((id, name));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn export_graph_snapshot(&self) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
         let nodes = self.conn.prepare_cached("SELECT id, kind, name, path, language, start_line, signature, subsystem, rank_score, is_test FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')")?
             .query_map([], |r| Ok(GraphNodeLite {

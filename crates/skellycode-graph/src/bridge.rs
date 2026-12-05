@@ -1,7 +1,8 @@
 use crate::analytics::TransientGraph;
 use anyhow::Result;
 use skellycode_core::{
-    SkellyStore, Confidence, EdgeKind, NodeKind, frame_untrusted_output, sanitize_inline_untrusted,
+    Confidence, DEFAULT_MAX_BRIDGE_NODES, EdgeKind, FederatedWorkspace, NodeKind, SkellyStore,
+    frame_untrusted_output, sanitize_inline_untrusted,
 };
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
@@ -216,6 +217,103 @@ pub fn find_bridge(store: &SkellyStore, from_q: &[String], to_q: &[String], max_
     find_bridge_with_graph(store, &tg, from_q, to_q, max_hops, max_paths)
 }
 
+fn resolve_seeds_federated(ws: &FederatedWorkspace, tg: &TransientGraph, queries: &[String], per_q: usize) -> Result<(Vec<NodeIndex>, Vec<SeedSummary>)> {
+    let (mut idxs, mut sums, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+    let mut add = |id: &str| -> bool {
+        let Some(&idx) = tg.id_to_idx.get(id) else { return false; };
+        if !seen.insert(idx) { return false; }
+        let n = &tg.graph[idx];
+        idxs.push(idx);
+        sums.push(SeedSummary { id: n.id.clone(), name: n.name.clone(), path: n.path.clone(), start_line: n.start_line });
+        true
+    };
+    for q in queries {
+        if let Some((exact_id, _, _)) = ws.resolve_entity_id(q)? { add(&exact_id); }
+        let hits = ws.federated_search(q, None, None, per_q + 4)?;
+        let has_code = hits.iter().any(|h| matches!(h.kind.as_str(), "file" | "type" | "callable"));
+        let has_prod = hits.iter().any(|h| tg.id_to_idx.get(&h.id).is_some_and(|&i| !tg.graph[i].is_test));
+        let mut added = 0;
+        for h in hits {
+            if (has_code && h.kind == "data_channel") || added >= per_q { continue; }
+            if has_prod && tg.id_to_idx.get(&h.id).is_some_and(|&i| tg.graph[i].is_test) { continue; }
+            if add(&h.id) { added += 1; }
+        }
+    }
+    if idxs.iter().any(|&i| !tg.graph[i].is_test) {
+        let mut prod_idxs = Vec::with_capacity(idxs.len());
+        let mut prod_sums = Vec::with_capacity(sums.len());
+        for (idx, sum) in idxs.into_iter().zip(sums) {
+            if !tg.graph[idx].is_test { prod_idxs.push(idx); prod_sums.push(sum); }
+        }
+        idxs = prod_idxs;
+        sums = prod_sums;
+    }
+    Ok((idxs, sums))
+}
+
+/// Find cross-repository architectural bridge paths across a federated multi-repo workspace,
+/// unifying canonical shared IDL/event/env channels across repository boundaries.
+pub fn find_bridge_federated(
+    ws: &FederatedWorkspace,
+    from_q: &[String],
+    to_q: &[String],
+    max_hops: usize,
+    max_paths: usize,
+) -> Result<BridgeReport> {
+    let (nodes, edges) = ws.export_federated_bridge_snapshot(DEFAULT_MAX_BRIDGE_NODES)?;
+    let tg = TransientGraph::from_parts(nodes, edges);
+    let (from_idxs, from_seeds) = resolve_seeds_federated(ws, &tg, from_q, 4)?;
+    let (to_idxs, to_seeds) = resolve_seeds_federated(ws, &tg, to_q, 4)?;
+    if from_idxs.is_empty() || to_idxs.is_empty() {
+        return Ok(BridgeReport {
+            from_queries: from_q.to_vec(), to_queries: to_q.to_vec(), from_seeds, to_seeds,
+            direct_paths: Vec::new(), shared_substrates: Vec::new(), has_uncertain_edges: false,
+        });
+    }
+    let fset_all: HashSet<_> = from_idxs.iter().copied().collect();
+    let tset_all: HashSet<_> = to_idxs.iter().copied().collect();
+    let from_distinct: Vec<NodeIndex> = from_idxs.iter().copied().filter(|n| !tset_all.contains(n)).collect();
+    let to_distinct: Vec<NodeIndex> = to_idxs.iter().copied().filter(|n| !fset_all.contains(n)).collect();
+    let active_from: &[NodeIndex] = if !from_distinct.is_empty() && !to_distinct.is_empty() { &from_distinct } else { &from_idxs };
+    let active_to: &[NodeIndex] = if !from_distinct.is_empty() && !to_distinct.is_empty() { &to_distinct } else { &to_idxs };
+
+    let hops = max_hops.clamp(1, 8);
+    let deg_penalties: Vec<f64> = tg.in_degrees.iter().map(|&d| 0.65 * (1.0 + d as f64).ln()).collect();
+    let (dist_from, prev_from, touched_from) = run_dijkstra(&tg, &deg_penalties, active_from, hops, true);
+    let (dist_to, _, _) = run_dijkstra(&tg, &deg_penalties, active_to, hops, false);
+
+    let mut reached: Vec<(NodeIndex, f64)> = active_to.iter()
+        .filter_map(|&t| { let c = dist_from[t.index()]; c.is_finite().then_some((t, c)) })
+        .collect();
+    let has_non_trivial = reached.iter().any(|(_, c)| *c > 0.0);
+    if has_non_trivial { reached.retain(|(_, c)| *c > 0.0); }
+    reached.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let (mut direct_paths, mut has_uncertain_edges) = (Vec::new(), false);
+    for (t, cost) in reached.into_iter().take(max_paths.max(1)) {
+        let (p, u) = reconstruct_path(&tg, &prev_from, t, cost);
+        has_uncertain_edges |= u;
+        direct_paths.push(p);
+    }
+
+    let (fset, tset): (HashSet<_>, HashSet<_>) = (active_from.iter().copied().collect(), active_to.iter().copied().collect());
+    let mut substrates: Vec<SharedSubstrate> = touched_from.into_iter()
+        .filter(|n| !fset.contains(n) && !tset.contains(n) && tg.in_degrees[n.index()] < 50 && dist_to[n.index()].is_finite())
+        .map(|node| {
+            let (df, dt, n) = (dist_from[node.index()], dist_to[node.index()], &tg.graph[node]);
+            let reason = match n.kind {
+                NodeKind::DataChannel => "shared cross-repo IDL/event/config channel",
+                NodeKind::File => "shared module/file",
+                NodeKind::Type => "shared type/component",
+                NodeKind::Callable => "shared dispatcher function",
+                _ => "shared graph node",
+            };
+            SharedSubstrate { node_id: n.id.clone(), name: n.name.clone(), kind: n.kind.as_str().into(), path: n.path.clone(), dist_from: df, dist_to: dt, reason: reason.into() }
+        }).collect();
+    substrates.sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
+    substrates.truncate(5);
+    Ok(BridgeReport { from_queries: from_q.to_vec(), to_queries: to_q.to_vec(), from_seeds, to_seeds, direct_paths, shared_substrates: substrates, has_uncertain_edges })
+}
+
 pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(500);
     let fq: Vec<String> = r.from_queries.iter().map(|q| sanitize_inline_untrusted(q)).collect();
@@ -327,5 +425,82 @@ mod tests {
         let rep = find_bridge(&store, &["Parser".into()], &["CodegenCx".into()], 4, 5).unwrap();
         assert!(!rep.from_seeds.is_empty());
         assert_eq!(rep.from_seeds[0].path, "compiler/parse/mod.rs", "test anchor hijacked bridge: {:?}", rep.from_seeds);
+    }
+
+    #[test]
+    fn federated_workspace_bridges_two_repos_via_shared_idl_proto_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_a = tmp.path().join("checkout-svc");
+        let repo_b = tmp.path().join("payments-svc");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let db_a = tmp.path().join("checkout.db");
+        let db_b = tmp.path().join("payments.db");
+
+        // Repo A: checkout-svc calls canonical IDL channel `chan:idl:proto:Payments.Charge`
+        let id_a = resolve_project_identity(&repo_a).unwrap();
+        let mut store_a = SkellyStore::open(&db_a).unwrap();
+        store_a.apply_incremental_update(
+            &id_a,
+            &[],
+            &[FileRecord { path: "src/checkout.rs".into(), language: "rust".into(), content_hash: "ha".into(), size_bytes: 40, line_count: 4, mtime_secs: 0 }],
+            &[
+                NodeRecord::simple("file:src/checkout.rs", NodeKind::File, "checkout.rs", "src/checkout.rs", "rust", "ha", 0.5, "src"),
+                NodeRecord::simple("sym:src/checkout.rs#submit_checkout", NodeKind::Callable, "submit_checkout", "src/checkout.rs", "rust", "ha", 0.8, "src"),
+                NodeRecord::simple("chan:idl:proto:Payments.Charge", NodeKind::DataChannel, "Payments.Charge", "channel/idl/proto/Payments.Charge", "channel", "", 0.85, "channel/idl"),
+            ],
+            &[
+                EdgeRecord::new("file:src/checkout.rs", "sym:src/checkout.rs#submit_checkout", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+                EdgeRecord::new("sym:src/checkout.rs#submit_checkout", "chan:idl:proto:Payments.Charge", EdgeKind::Calls, Confidence::HeuristicName, "idl contract"),
+            ],
+        ).unwrap();
+        drop(store_a);
+
+        // Repo B: payments-svc implements the exact same canonical IDL channel `chan:idl:proto:Payments.Charge`
+        let id_b = resolve_project_identity(&repo_b).unwrap();
+        let mut store_b = SkellyStore::open(&db_b).unwrap();
+        store_b.apply_incremental_update(
+            &id_b,
+            &[],
+            &[FileRecord { path: "src/charge_handler.rs".into(), language: "rust".into(), content_hash: "hb".into(), size_bytes: 40, line_count: 4, mtime_secs: 0 }],
+            &[
+                NodeRecord::simple("file:src/charge_handler.rs", NodeKind::File, "charge_handler.rs", "src/charge_handler.rs", "rust", "hb", 0.5, "src"),
+                NodeRecord::simple("sym:src/charge_handler.rs#execute_charge", NodeKind::Callable, "execute_charge", "src/charge_handler.rs", "rust", "hb", 0.8, "src"),
+                NodeRecord::simple("chan:idl:proto:Payments.Charge", NodeKind::DataChannel, "Payments.Charge", "channel/idl/proto/Payments.Charge", "channel", "", 0.85, "channel/idl"),
+            ],
+            &[
+                EdgeRecord::new("file:src/charge_handler.rs", "sym:src/charge_handler.rs#execute_charge", EdgeKind::Contains, Confidence::ResolvedAst, ""),
+                EdgeRecord::new("sym:src/charge_handler.rs#execute_charge", "chan:idl:proto:Payments.Charge", EdgeKind::Implements, Confidence::HeuristicName, "idl contract"),
+            ],
+        ).unwrap();
+        drop(store_b);
+
+        let manifest = tmp.path().join("workspace.toml");
+        std::fs::write(
+            &manifest,
+            format!(
+                "[[repos]]\nname = \"checkout-svc\"\npath = \"{}\"\ndb_path = \"{}\"\n\n[[repos]]\nname = \"payments-svc\"\npath = \"{}\"\ndb_path = \"{}\"\n",
+                repo_a.display(), db_a.display(), repo_b.display(), db_b.display()
+            ),
+        ).unwrap();
+
+        let ws = FederatedWorkspace::open(&manifest).unwrap();
+        let hits = ws.federated_search("submit_checkout", None, None, 5).unwrap();
+        assert!(hits.iter().any(|h| h.path == "checkout-svc/src/checkout.rs"));
+
+        let trav = ws.federated_traverse("submit_checkout", skellycode_core::TraverseDirection::Both, None, 2, 10).unwrap().unwrap();
+        assert!(
+            trav.items.iter().any(|i| i.path == "payments-svc/src/charge_handler.rs"),
+            "expected federated traverse to cross into payments-svc via shared IDL channel, got: {:?}",
+            trav.items
+        );
+
+        let bridge = find_bridge_federated(&ws, &["submit_checkout".into()], &["execute_charge".into()], 4, 3).unwrap();
+        assert!(
+            !bridge.direct_paths.is_empty(),
+            "expected cross-repo direct path via chan:idl:proto:Payments.Charge, got: {:?}",
+            bridge
+        );
+        assert!(bridge.direct_paths[0].hops.iter().any(|h| h.node_id == "chan:idl:proto:Payments.Charge"));
     }
 }

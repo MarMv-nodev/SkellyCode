@@ -37,6 +37,10 @@ impl TransientGraph {
         Self { graph, id_to_idx, in_degrees, hub_damps }
     }
 
+    pub fn from_parts(nodes: Vec<BridgeNodeLite>, edges: Vec<(u32, u32, CompactEdge)>) -> Self {
+        Self::from_bridge_snapshot(nodes, edges)
+    }
+
     pub fn load_from_store(store: &SkellyStore) -> Result<Self> {
         let (nodes, edges) = store.export_bridge_snapshot()?;
         Ok(Self::from_bridge_snapshot(nodes, edges))

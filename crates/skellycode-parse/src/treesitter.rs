@@ -32,6 +32,10 @@ fn ts_language(lang: CodeLang) -> Option<Language> {
         #[cfg(feature = "lang-java")] CodeLang::Java => Some(tree_sitter_java::LANGUAGE.into()),
         #[cfg(feature = "lang-ruby")] CodeLang::Ruby => Some(tree_sitter_ruby::LANGUAGE.into()),
         #[cfg(feature = "lang-php")] CodeLang::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
+        #[cfg(feature = "lang-kotlin")] CodeLang::Kotlin => Some(tree_sitter_kotlin_ng::LANGUAGE.into()),
+        #[cfg(feature = "lang-swift")] CodeLang::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
+        #[cfg(feature = "lang-scala")] CodeLang::Scala => Some(tree_sitter_scala::LANGUAGE.into()),
+        #[cfg(feature = "lang-sql")] CodeLang::Sql => Some(tree_sitter_sequel::LANGUAGE.into()),
         #[allow(unreachable_patterns)] _ => None,
     }
 }
@@ -128,6 +132,8 @@ fn is_symbol_public(lang: CodeLang, node: Node<'_>, name: &str, sig: &str) -> bo
         }
         CodeLang::Go => short.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
         CodeLang::Java | CodeLang::CSharp | CodeLang::Php => sig.starts_with("public ") || sig.contains(" public "),
+        CodeLang::Kotlin | CodeLang::Swift | CodeLang::Scala => !sig.starts_with("private ") && !sig.contains(" private ") && !sig.starts_with("fileprivate "),
+        CodeLang::Sql => true,
         CodeLang::C | CodeLang::Cpp => !sig.starts_with("static "),
         CodeLang::Python | CodeLang::Ruby | CodeLang::Bash => !short.starts_with('_'),
     }
@@ -174,7 +180,11 @@ fn child_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
     }
     let mut c = n.walk();
     n.children(&mut c)
-        .filter(|ch| matches!(ch.kind(), "identifier" | "type_identifier" | "property_identifier" | "field_identifier" | "constant" | "name" | "word"))
+        .filter(|ch| matches!(
+            ch.kind(),
+            "identifier" | "simple_identifier" | "type_identifier" | "property_identifier"
+                | "field_identifier" | "constant" | "name" | "word" | "object_reference"
+        ))
         .map(|ch| txt(ch, bytes).trim())
         .find(|s| !s.is_empty())
 }
@@ -259,14 +269,22 @@ fn classify_symbol(lang: CodeLang, kind: &str) -> Option<NodeKind> {
         | (CodeLang::Go, "type_spec")
         | (CodeLang::Java, "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration")
         | (CodeLang::Ruby, "class" | "module")
-        | (CodeLang::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration") => NodeKind::Type,
+        | (CodeLang::Php, "class_declaration" | "interface_declaration" | "trait_declaration" | "enum_declaration")
+        | (CodeLang::Kotlin, "class_declaration" | "object_declaration" | "interface_declaration")
+        | (CodeLang::Swift, "class_declaration" | "protocol_declaration")
+        | (CodeLang::Scala, "class_definition" | "trait_definition" | "object_definition" | "enum_definition")
+        | (CodeLang::Sql, "create_table" | "create_view" | "create_materialized_view" | "create_type" | "create_index") => NodeKind::Type,
         (CodeLang::Rust, "function_item")
         | (CodeLang::Python | CodeLang::Bash | CodeLang::C | CodeLang::Cpp, "function_definition")
         | (CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx, "function_declaration" | "method_definition")
         | (CodeLang::CSharp | CodeLang::Java, "method_declaration" | "constructor_declaration")
         | (CodeLang::Go, "function_declaration" | "method_declaration")
         | (CodeLang::Ruby, "method" | "singleton_method")
-        | (CodeLang::Php, "function_definition" | "method_declaration") => NodeKind::Callable,
+        | (CodeLang::Php, "function_definition" | "method_declaration")
+        | (CodeLang::Kotlin, "function_declaration")
+        | (CodeLang::Swift, "function_declaration" | "init_declaration")
+        | (CodeLang::Scala, "function_definition" | "function_declaration")
+        | (CodeLang::Sql, "create_function" | "create_procedure" | "create_trigger") => NodeKind::Callable,
         _ => return None,
     })
 }
@@ -290,6 +308,10 @@ fn walk_node<'a>(root: Node<'a>, init_scope: Option<&'a str>, init_test: bool, c
             CodeLang::Java => kind == "import_declaration",
             CodeLang::Ruby => kind == "call" && (txt(node, ctx.bytes).starts_with("require") || txt(node, ctx.bytes).starts_with("load")),
             CodeLang::Php => kind == "namespace_use_declaration",
+            CodeLang::Kotlin => kind == "import_header" || kind == "import",
+            CodeLang::Swift => kind == "import_declaration",
+            CodeLang::Scala => kind == "import_declaration",
+            CodeLang::Sql => false,
         };
         if is_import {
             let mut raw = String::new();
@@ -427,5 +449,30 @@ mod tests {
         let src = format!("fn deep() {{ let x = {}1{}; }}", "(".repeat(depth), ")".repeat(depth));
         let parsed = parse_code_file(CodeLang::Rust, "src/deep.rs", &src, "h2", "src");
         assert!(parsed.nodes.iter().any(|n| n.name == "deep"));
+    }
+
+    #[test]
+    fn parses_enterprise_languages_kotlin_swift_scala_and_sql() {
+        let kt = parse_code_file(CodeLang::Kotlin, "app/Billing.kt", "import com.acme.Ledger\nclass BillingService {\n  fun chargeCard() {}\n}\n", "h1", "app");
+        assert!(kt.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name == "BillingService"), "kt nodes: {:?}", kt.nodes);
+        assert!(kt.nodes.iter().any(|n| n.kind == NodeKind::Callable && n.name.ends_with("chargeCard")), "kt nodes: {:?}", kt.nodes);
+        assert!(!kt.raw_imports.is_empty(), "kt imports empty");
+
+        let sw = parse_code_file(CodeLang::Swift, "ios/Cart.swift", "import Foundation\npublic protocol CartProtocol {}\npublic class CartManager {\n  public func checkout() {}\n}\n", "h2", "ios");
+        assert!(sw.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name == "CartProtocol"), "sw nodes: {:?}", sw.nodes);
+        assert!(sw.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name == "CartManager"), "sw nodes: {:?}", sw.nodes);
+        assert!(sw.nodes.iter().any(|n| n.kind == NodeKind::Callable && n.name.ends_with("checkout")), "sw nodes: {:?}", sw.nodes);
+        assert!(!sw.raw_imports.is_empty(), "sw imports empty");
+
+        let sc = parse_code_file(CodeLang::Scala, "svc/Orders.scala", "import scala.concurrent.Future\ntrait OrderRepo\nclass OrderService {\n  def createOrder(): Unit = ()\n}\n", "h3", "svc");
+        assert!(sc.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name == "OrderRepo"), "sc nodes: {:?}", sc.nodes);
+        assert!(sc.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name == "OrderService"), "sc nodes: {:?}", sc.nodes);
+        assert!(sc.nodes.iter().any(|n| n.kind == NodeKind::Callable && n.name.ends_with("createOrder")), "sc nodes: {:?}", sc.nodes);
+        assert!(!sc.raw_imports.is_empty(), "sc imports empty");
+
+        let sql = parse_code_file(CodeLang::Sql, "db/schema.sql", "CREATE TABLE payments (id INT PRIMARY KEY);\nCREATE VIEW active_payments AS SELECT * FROM payments;\nCREATE FUNCTION calc_tax(x INT) RETURNS INT AS $$ SELECT x $$ LANGUAGE SQL;\n", "h4", "db");
+        assert!(sql.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name.contains("payments")), "sql nodes: {:?}", sql.nodes);
+        assert!(sql.nodes.iter().any(|n| n.kind == NodeKind::Type && n.name.contains("active_payments")), "sql nodes: {:?}", sql.nodes);
+        assert!(sql.nodes.iter().any(|n| n.kind == NodeKind::Callable && n.name.contains("calc_tax")), "sql nodes: {:?}", sql.nodes);
     }
 }

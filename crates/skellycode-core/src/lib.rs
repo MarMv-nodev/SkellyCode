@@ -1,4 +1,5 @@
 pub mod embeddings;
+pub mod federation;
 pub mod fs_sec;
 pub mod identity;
 pub mod model;
@@ -14,6 +15,10 @@ pub use embeddings::{
     PinnedArtifact, PinnedModelSpec, cosine_similarity, decode_f32_blob, dir_size_bytes,
     encode_f32_blob, is_offline_mode, lookup_pinned_model, models_cache_dir, resolve_model_dir,
     rrf_fuse_hits, sha256_file_streaming, should_activate_embeddings, validate_artifact_filename,
+};
+pub use federation::{
+    FederatedRepo, FederatedRepoSpec, FederatedWorkspace, WorkspaceManifest, federated_node_id,
+    is_shared_federated_channel, parse_federated_node_id,
 };
 pub use fs_sec::{
     atomic_write_private, create_dir_all_private, ensure_private_owned_dir,
