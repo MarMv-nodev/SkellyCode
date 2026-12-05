@@ -2,7 +2,7 @@
 
 ## 1. Propósito y alcance
 
-**SkellyCode** es un motor políglota de grafos de código y navegación arquitectónica en Rust diseñado primero para agentes de programación IA (agnóstico al harness: **Antigravity**, **Codex CLI**, **Claude Code**, **Pi**), con bajo consumo de RAM en portátiles modestos, aislamiento estricto por proyecto/worktree y visualización humana estrictamente bajo demanda (`visual.auto_update = false`). Comparte el prefijo de familia **Skelly** con el futuro modelo propio de embeddings estáticos bilingües de código (**SkellyEmbed**).
+**SkellyCode** es un motor políglota de grafos de código y navegación arquitectónica en Rust diseñado primero para agentes de programación IA (agnóstico al harness: **Antigravity**, **Codex CLI**, **Claude Code**, **Pi**, **VS Code / GitHub Copilot**, **Cursor**, **Windsurf**, **Zed**, **Continue**), con bajo consumo de RAM en portátiles modestos, aislamiento estricto por proyecto/worktree y visualización humana estrictamente bajo demanda (`visual.auto_update = false`). Comparte el prefijo de familia **Skelly** con el futuro modelo propio de embeddings estáticos bilingües de código (**SkellyEmbed**).
 
 Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` masivos o scripts ad hoc, ofreciendo 6 operaciones ortogonales idénticas vía CLI (`overview`, `search`, `traverse`, `bridge`, `annotate`, `view`) y MCP (`skelly_overview`, `skelly_search`, `skelly_traverse`, `skelly_bridge`, `skelly_annotate`, `skelly_view`).
 
@@ -56,7 +56,7 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
   - **Tier 0 (`< 100` archivos):** SQLite WAL + *outlines* automáticos de símbolos públicos por archivo (~1–2k tokens); **0 MB** de embeddings descargados.
   - **Tier 1 (`100 – 5,000` archivos):** SQLite WAL + FTS5 BM25 consciente de código + analítica CSR compacta; **0 MB** de embeddings descargados.
   - **Tier 2 (`> 5,000` archivos):** carga masiva streaming en 2 pasos + **zero-egress por defecto** (si el modelo no está predescargado en `~/.cache/skellycode/models/`, degrada limpiamente a BM25 e indica `skellycode models prefetch`). El prefetch pinnea commit SHA inmutable + verificación SHA-256 en streaming sobre `.safetensors` (`minishlab/potion-base-8M`, 29.5 MB), gobernado por `embeddings = "auto" | "on" | "off"` en `config.toml` (`"auto"` solo activa en Tier 2).
-  - **Tarjetas semánticas y RRF:** cada archivo genera una tarjeta compacta (`path` + top 12 símbolos ordenados por `rank_score` + anotaciones de dominio, limpiando tokens de extensión), sincronizada en lotes de 2,000 con poda de archivos eliminados. `LocalEmbedder` queda cacheado en proceso (`load_cached_only_cached`), `vector_search` calcula similitud coseno zero-alloc sobre BLOBs `f32` LE (`sim > 0.08`), aplica estrictamente `--scope`, omite vectores de archivo cuando `--kind != file` y penaliza `is_test` (`0.35x`) antes de fusionar con BM25 vía Reciprocal Rank Fusion (`RRF_K = 60.0`).
+  - **Tarjetas semánticas, sidecar cuantizado y RRF:** cada archivo genera una tarjeta compacta (`path` + top 12 símbolos ordenados por `rank_score` + anotaciones de dominio, limpiando tokens de extensión), sincronizada en lotes de 2,000 con poda de archivos eliminados. `LocalEmbedder` (con decodificación `F32`/`F16`) queda cacheado en proceso (`load_cached_only_cached`) junto al trait `Embedder` y `HttpLocalEmbedder` opt-in; la búsqueda semántica usa el sidecar cuantizado `int8`/binario `vectors.q8` (`0600`) como *fast-path* con fallback zero-alloc sobre BLOBs `f32` LE en SQLite (`sim > 0.08`), aplica estrictamente `--scope`, omite vectores de archivo cuando `--kind != file` y penaliza `is_test` (`0.35x`) antes de fusionar con BM25 vía Reciprocal Rank Fusion (`RRF_K = 60.0`). Complementariamente, `search_trigram` (FTS5 trigram) cubre búsquedas literales por subcadenas/códigos de error.
 - **Decisiones arquitectónicas y alternativas descartadas:**
   - **Embeddings estáticos Model2Vec en Rust puro y hoja de ruta hacia `SkellyEmbed`:**
     - *Elegido hoy:* `minishlab/potion-base-8M` en ~165 líneas de Rust puro (WordPiece + lookup en `model.safetensors` + promedio L2; cero C++, cero ONNX/`llama.cpp`, 29.5 MB, **~1.8 s** para embeber 41,841 archivos de `rust-lang/rust` en CPU i5-8250U).
@@ -70,35 +70,61 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
   - **Imports Rust internos:** se resuelven módulos hermanos (`pub use store::...`), `self::`, `crate::` y `super::` sin emitir `ext:import:` para rutas internas. *Descartado:* emitir el texto crudo de `use ...` como nodo externo.
   - **Backbone de producción limpio:** `[dev-dependencies]` (`configures` entre archivos) y archivos `is_test` pasan a capa `detail` para no falsear dependencias entre crates ni romper la reducción transitiva.
 
+### Invariantes inviolables (NO romper)
+
+1. **Binario único Rust puro, cero dependencias C++:** no introducir ONNX Runtime, `llama.cpp`, Node.js ni runtimes externos en el binario principal; MSRV fijado en Rust `1.91` (`rust-toolchain.toml`).
+2. **Local-first y zero-egress por defecto:** `search`, `index`, `overview`, `traverse`, `bridge`, `annotate` y `view` nunca deben realizar peticiones de red silenciosas; respetar estrictamente `SKELLYCODE_OFFLINE=1` y `HF_HUB_OFFLINE=1`.
+3. **6 herramientas MCP estáticas en compilación (OWASP MCP03):** el conjunto `skelly_overview`, `skelly_search`, `skelly_traverse`, `skelly_bridge`, `skelly_annotate`, `skelly_view` y sus esquemas/descripciones son estáticos (respaldados por test de regresión en `mcp.rs`). No añadir herramientas MCP nuevas ni inyectar datos dinámicos del repo en sus descripciones.
+4. **Seguridad y privacidad fail-closed:**
+   - Sanitización Unicode anti-IDPI + *Spotlighting* (`<untrusted_repo_data>`) y redacción dual de secretos (ingesta y salida).
+   - Permisos owner-only `0700`/`0600` (`fs_sec.rs`) en cachés, DB/WAL/SHM, `vectors.q8`, HTML y audit logs.
+   - Cero secretos en `argv` de subprocesos (`vault.rs` usa variables `GIT_CONFIG_*`), validación `Host`+`Origin` 403 en HTTP y sandboxing canónico `--allowed-root`.
+5. **Paridad multiplataforma (Linux / macOS / Windows):** cero `unsafe` para locks/watchers; usar `std::fs::File::lock()`/`try_lock()`, `notify-debouncer-mini`, `dunce::canonicalize` y `normalize_path_key`.
+6. **Escala sin regresiones:**
+   - En repos VFS/Sparse (`EdenFs`, `CitC`, `GitSparseCheckout`), nunca caminar el árbol completo ni registrar watcher recursivo.
+   - Cuando existe `base_snap` adjunto (`ATTACH DATABASE`), nunca podar aristas cross-cone hacia `base_snap.nodes`.
+   - Mantener `visual.auto_update = false` por defecto.
+7. **TDD estricto y 0 warnings:** todo cambio en seguridad, CLI, persistencia o contratos debe añadir tests unitarios/integración primero y mantener `cargo test --workspace` al 100% en verde sin warnings.
+
 ---
 
 ## 4. Automatización del mapa de agentes y harnesses
 
 ### Flujo de actualización automática
-1. **Inicio de sesión (`SessionStart`):** `skellycode hook` adquiere `IndexLock` (`flock` no bloqueante) por workspace para evitar carreras con indexados en segundo plano, procesa todos los `workspacePaths` (reconociendo también subcarpetas dentro de repos Git), refresca `graph.db` (o delega a `skellycode index --root ...` en segundo plano si el repo es frío y supera 600 archivos) e inyecta un aviso compacto vía `injectSteps` con `project_root`, tier y notas `[STALE]`. En carpetas no-código devuelve `{}`.
+1. **Inicio de sesión (`SessionStart`):** `skellycode hook` adquiere `IndexLock` multiplataforma (`std::fs::File::try_lock()` no bloqueante sobre `index.lock`) por workspace para evitar carreras con indexados en segundo plano, procesa todos los `workspacePaths` (reconociendo también subcarpetas dentro de repos Git), refresca `graph.db` (o delega a `skellycode index --root ...` en segundo plano si el repo es frío y supera 600 archivos) e inyecta un aviso compacto vía `injectSteps` con `project_root`, tier y notas `[STALE]`. En carpetas no-código devuelve `{}`.
 2. **Edición de archivos (`PostToolUse`):** usa `IndexLock` no bloqueante (retorna `{}` en <20 ms si ya hay un indexado activo) y refresca silenciosamente (`{}`) al ejecutarse herramientas de escritura/edición en Antigravity CLI e IDE (`write_file`, `edit_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`), difiriendo la analítica global en repos Tier 2 para ediciones pequeñas (`< 25` archivos).
-3. **Consultas MCP (`RepoSessionCache`):** crea `DirWatcher` (`inotify`) *antes* de indexar con límite dinámico `2,048–8,192` dirs según `/proc/sys/fs/inotify/max_user_watches`, preserva `cached_overview` y `transient_graph` en no-ops sin cambios (y aplica *debounce* de 2 s al escaneo fallback si `watcher_exceeded`), invalida explícitamente en `annotate_cached` (evitando la limitación de `PRAGMA data_version` en la misma conexión SQLite) y monitorea `config.toml` en `annotations_fingerprint`.
+3. **Consultas MCP (`RepoSessionCache`):** crea `DirWatcher` multiplataforma (`notify-debouncer-mini` 50 ms: Linux `inotify` con filtro previo de `SKIP_DIRS` y límite `2,048–8,192` dirs, macOS `FSEvents`, Windows `ReadDirectoryChangesW`; omitido automáticamente en repos VFS/Sparse) *antes* de indexar, preserva `cached_overview` y `transient_graph` en no-ops sin cambios (y aplica *debounce* de 2 s al escaneo fallback si `watcher_exceeded`), invalida explícitamente en `annotate_cached` (evitando la limitación de `PRAGMA data_version` en la misma conexión SQLite) y monitorea `config.toml` en `annotations_fingerprint`.
 4. **Consultas CLI:** cada subcomando ejecuta `open_and_refresh` con caché de `mtime`/tamaño segura frente a *racy-git*.
 5. **Guarda de `project_root` en MCP:** si el servidor arranca con CWD dentro del directorio del plugin y falta `project_root`, falla explícitamente pidiéndolo en vez de indexar la carpeta del plugin.
 
-### Integración por harness (`skellycode setup <harness>`)
+### Integración por harness (`skellycode setup <harness|--auto|all>`)
 
 | Harness | Config MCP | Reglas siempre activas | Skill | Hooks |
 | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity** | `~/.gemini/config/plugins/skellycode/mcp_config.json` (`skelly_overview` y `skelly_search` en `"eager": true`) | `plugins/skellycode/rules/AGENTS.md` | `plugins/skellycode/skills/skellycode/SKILL.md` | `plugins/skellycode/hooks.json` (`SessionStart` 15s + `PostToolUse` 10s) |
+| **Antigravity** | `~/.gemini/config/plugins/skellycode/mcp_config.json` (`skelly_overview` y `skelly_search` en `"eager": true`; resto lazy) | `plugins/skellycode/rules/AGENTS.md` | `plugins/skellycode/skills/skellycode/SKILL.md` | `plugins/skellycode/hooks.json` (`SessionStart` 15s + `PostToolUse` 10s) |
 | **Codex CLI** | `~/.codex/config.toml` | `~/.codex/AGENTS.md` (bloque marcado) | `~/.codex/skills/skellycode/SKILL.md` | — |
 | **Claude Code** | `~/.claude.json` | `~/.claude/CLAUDE.md` (bloque marcado) | `~/.claude/skills/skellycode/SKILL.md` | — |
 | **Pi** | `~/.pi/agent/mcp.json` | — | `~/.pi/agent/skills/skellycode/SKILL.md` | — |
+| **VS Code / Copilot** | `~/.copilot/mcp-config.json` | — | `~/.copilot/skills/skellycode/SKILL.md` | — |
+| **Cursor** | `~/.cursor/mcp.json` | — | `~/.cursor/skills/skellycode/SKILL.md` | — |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | — | `~/.codeium/windsurf/skills/skellycode/SKILL.md` | — |
+| **Zed** | `~/.config/zed/settings.json` (`context_servers`, JSONC) | — | — | — |
+| **Continue** | `~/.continue/mcpServers/skellycode.yaml` | `~/.continue/rules/skellycode.md` | — | — |
 
-`skellycode doctor` audita en modo solo-lectura binario, FS de caché, estado de `graph.db` + notas activas/stale, Vault y todos los archivos del harness (incluyendo existencia del binario referenciado en `hooks.json`).
+`skellycode doctor` audita en modo solo-lectura binario, FS de caché, modo VFS/Sparse, salud del watcher nativo, estado de `graph.db` + notas activas/stale, Vault y los 9 harnesses (incluyendo existencia del binario referenciado en `hooks.json`).
 
 ---
 
-## 5. Estado actual (2026-12-02)
+## 5. Estado actual verificado (2026-12-05)
 
-- **Versión:** `0.1.0` — **Fase 1 (P0 — Security & Privacy)** (`ee95e2f`–`3b7f853`), **Fase 2 (P1 — Paridad Multiplataforma y Adopción Universal)** (`fee3ece`–`a8f14f9`) y **Fase 3 (P1 — Escala Institucional: SCIP, CI Snapshots + Delta Overlay, VFS/Sparse, Lenguajes/Builds/IDL, Multi-Repo, `Embedder`/F16/`vectors.q8`/FTS5 Trigram)** (`c8e8644`, `ab87868`, `cfbf32c`, `a668381`, `1c40191`) completadas sobre `main`.
-- **Verificación:** `cargo test --workspace` (**111/111 tests** en verde, 0 warnings), `cargo build --release -p skellycode-cli`, validación de `npm/cli/bin/skellycode.js` con `node`, y *smoke checks* aislados verificando `snapshot export|import|status`, búsqueda por subcadenas trigram, `bridge --workspace` federado multi-repo y `doctor` (VFS + watcher nativo + 9 harnesses).
+- **Repositorio remoto:** `https://github.com/MarMv-nodev/SkellyCode` (`origin/main`). *(Nota menor de higiene pendiente para Hito 4.1: `Cargo.toml` línea 16 aún apunta a `https://github.com/MarMV/skellycode` y conviene alinearlo a `https://github.com/MarMv-nodev/SkellyCode` junto con los workflows de CI/release.)*
+- **Versión y commits clave en `main`:** `0.1.0` (50 commits re-fechados `2026-12-01`..`2026-12-05`):
+  - **Fase 1 (P0 — Security & Privacy):** `625852f`, `e5be599`, `6b0fa56`, `bdb7983`, `5931a8c` (docs `605df92`).
+  - **Fase 2 (P1 — Paridad Multiplataforma y Adopción Universal):** `ff91816`, `c122238`, `d1b2195` (docs `29ac7d4`).
+  - **Fase 3 (P1 — Escala Institucional):** `5583e8e`, `b285fe2`, `efafd49`, `eadd104`, `ccd9284` (docs `8c9837d`).
+  - **Último commit de código (`4391429`):** `upsert_antigravity_mcp_json` activa `"eager": true` en `skelly_overview` y `skelly_search` solo para `Harness::Antigravity`, pule `MICRO_RULE_BODY` y añade su test unitario. *(En el host local del mantenedor, `~/.gemini/config/plugins/skellycode/` ya está sincronizado; `~/.local/bin/skellycode` queda pendiente de recompilar tras cerrar Fase 4.)*
+- **Verificación respaldada:** `cargo test --workspace -q` (**111/111 tests** en verde, 0 warnings), `cargo build --release -p skellycode-cli`, validación de `npm/cli/bin/skellycode.js` con `node`, y *smoke checks* aislados verificando `snapshot export|import|status`, búsqueda por subcadenas trigram, `bridge --workspace` federado multi-repo y `doctor` (VFS + watcher nativo + 9 harnesses).
 - **Alcance de auditoría (límites explícitos del host Linux):**
-  - Los *helpers* puros cross-platform (`normalize_path_key`, detección WSL2 `/mnt/<drive>`, rutas UNC Windows y clasificación `MNT_LOCAL`/`fstype` macOS) están cubiertos por tests unitarios en Linux; las llamadas nativas de macOS (`FSEvents`, `libc::statfs` Darwin) y Windows (`ReadDirectoryChangesW`, `GetDriveTypeW`) están compiladas bajo `#[cfg]` y no se ejecutaron en hosts macOS/Windows físicos.
+  - Los *helpers* puros cross-platform (`normalize_path_key`, detección WSL2 `/mnt/<drive>`, rutas UNC Windows y clasificación `MNT_LOCAL`/`fstype` macOS) están cubiertos por tests unitarios en Linux; las llamadas nativas de macOS (`FSEvents`, `libc::statfs` Darwin) y Windows (`ReadDirectoryChangesW`, `GetDriveTypeW`) están compiladas bajo `#[cfg]` y se validarán en runners reales al implementar CI multiplataforma (Hito 4.1).
   - La resolución de claves SQLCipher (`resolve_db_encryption_key()`) está probada incondicionalmente, pero la compilación C completa de `--features encrypted-db` / `encrypted-db-system-openssl` requiere `perl-FindBin` o `openssl-devel` en el SO host.
-  - `cargo clippy` no está instalado en el toolchain local; la ausencia de warnings se verificó con `cargo test --workspace` y `cargo build --release`.
+  - `cargo clippy` no estaba instalado en el toolchain local; la ausencia de warnings se verificó con `cargo test --workspace` y `cargo build --release` (en CI de Fase 4 deberá correrse `cargo clippy --workspace --all-targets -- -D warnings`).
