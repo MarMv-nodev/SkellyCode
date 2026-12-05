@@ -1,3 +1,4 @@
+pub mod drift;
 pub mod embeddings;
 pub mod federation;
 pub mod fs_sec;
@@ -10,6 +11,7 @@ pub mod store;
 pub mod tokenizer;
 pub mod vault;
 
+pub use drift::{extract_note_references, reference_exists, target_ids_for_touched_paths};
 pub use embeddings::{
     DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_MODEL_COMMIT, Embedder, HttpLocalEmbedder, LocalEmbedder,
     ModelDownloadOptions, PinnedArtifact, PinnedModelSpec, QuantizedVectorEntry,
@@ -39,7 +41,8 @@ pub use model::{
 };
 pub use notes::{
     PersistenceMode, ProjectConfig, annotations_fingerprint, detect_active_mode,
-    load_effective_config, load_merged_annotations, switch_persistence_mode, write_annotation,
+    load_effective_config, load_merged_annotations, slug_for_target, switch_persistence_mode,
+    write_annotation,
 };
 pub use redact::{redact_sensitive, redact_sensitive_cow};
 pub use sanitize::{

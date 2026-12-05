@@ -1,3 +1,4 @@
+mod check;
 mod doctor;
 mod http_mcp;
 mod mcp;
@@ -208,6 +209,20 @@ enum Commands {
     Restore { backup_id: Option<String>, #[arg(long)] list: bool },
     /// Remove SkellyCode entries from a coding harness cleanly.
     Uninstall { harness: String, #[arg(long)] dry_run: bool },
+    /// Audit domain annotation drift and broken references scoped to the current git diff (CI-friendly).
+    Check {
+        #[arg(long)] root: Option<PathBuf>,
+        /// CI mode: default to HEAD~1..HEAD when --diff is omitted.
+        #[arg(long)] ci: bool,
+        /// Explicit git diff range (e.g. origin/main..HEAD); must not start with '-'.
+        #[arg(long)] diff: Option<String>,
+        /// Exit non-zero if stale notes or broken references are found within scope.
+        #[arg(long)] strict: bool,
+        /// Output structured JSON report.
+        #[arg(long)] json: bool,
+        /// Restrict --strict failure to paths under these prefixes (repeatable).
+        #[arg(long = "core-path")] core_paths: Vec<String>,
+    },
     /// Strictly read-only diagnostics of binary, SQLite WAL, filesystem safety, and harnesses.
     Doctor { #[arg(long)] root: Option<PathBuf> },
 }
@@ -370,6 +385,14 @@ async fn main() -> Result<()> {
         Commands::Uninstall { harness, dry_run } => {
             for h in setup::Harness::parse_many(&harness)? {
                 println!("{}", setup::run_uninstall(&setup::resolve_harness_paths(h)?, dry_run)?);
+            }
+        }
+        Commands::Check { root, ci, diff, strict, json, core_paths } => {
+            let opts = check::CheckOptions { ci, diff, strict, json, core_paths };
+            let (out, strict_failed) = check::run_check(root.as_deref(), &opts)?;
+            print!("{out}");
+            if strict_failed {
+                anyhow::bail!("skellycode check --strict failed: stale domain notes or broken references detected in scope");
             }
         }
         Commands::Doctor { root } => println!("{}", doctor::run_doctor(root.as_deref())?),
