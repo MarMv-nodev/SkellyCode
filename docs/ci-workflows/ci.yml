@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SKELLYCODE_OFFLINE: "1"
+  HF_HUB_OFFLINE: "1"
+
+jobs:
+  test-and-lint:
+    name: Test & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+      - name: Run Clippy (deny all warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Verify npm CLI launcher syntax
+        run: node --check npm/cli/bin/skellycode.js
+
+  benchmarks-offline:
+    name: Benchmarks Harness (Offline Unit & Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run offline benchmark harness tests & dry-run smoke
+        run: |
+          if [ -d benchmarks/tests ]; then
+            python3 -m unittest discover -s benchmarks/tests -v
+            python3 benchmarks/ab_harness.py --dry-run --suite benchmarks/suites/large_repos.json --out "${RUNNER_TEMP}/skellycode-ab-smoke"
+          fi
+
+  security-audit:
+    name: Supply-Chain Security (cargo-audit & cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Run cargo-deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+      - name: Run cargo-audit
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
