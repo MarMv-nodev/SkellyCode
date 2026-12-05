@@ -27,13 +27,15 @@
   - **Hito 1.4 (`268ae9a`):** redacción dual de secretos en 2 etapas (prefiltro SIMD `aho-corasick` + reglas de alta confianza + entropía de Shannon), permisos `0700`/`0600` (`fs_sec.rs`), fallback NFS/SMB seguro (`$XDG_RUNTIME_DIR/skellycode` o `/tmp/skellycode-<uid>`), soporte opt-in SQLCipher (`encrypted-db` / `encrypted-db-system-openssl`) y hardening de `vault.rs` (cero secretos en `argv`, bloqueo de inyección de opciones).
   - **Hito 1.5 (`3b7f853`):** hardening de Streamable HTTP MCP (`Host`+`Origin` 403 en todas las rutas, token Bearer CSPRNG efímero en loopback, `MCP-Protocol-Version`, vinculación `Mcp-Session-Id`↔principal, límite de body 413, rate-limiting 429, audit log JSONL `0600`, OAuth 2.1 Resource Server RFC 9728 / RFC 8707) y visor offline con CSP SHA-256 estricto, eliminación de `new Function` y token de capacidad en `view --serve`.
 
+- [x] **Fase 2 institucional (P1 — Paridad Multiplataforma Linux/macOS/Windows y Adopción Universal):**
+  - **Hito 2.1 (`fee3ece`):** MSRV Rust `1.91` (`rust-toolchain.toml`), `IndexLock` con `std::fs::File::lock()`/`try_lock()` (cero `unsafe`), `DirWatcher` multiplataforma con `notify-debouncer-mini` (Linux `inotify` filtrando `SKIP_DIRS` antes de registrar watches, macOS `FSEvents`, Windows `ReadDirectoryChangesW`) + diagnóstico en `doctor`, `dunce::canonicalize` + `normalize_path_key` en todo el workspace y `detect_unsafe_sqlite_fs` cross-OS (Linux/WSL2/macOS/Windows).
+  - **Hito 2.2 (`2b8c7a7`):** cobertura universal de **9 harnesses** en `setup.rs` y `doctor.rs` (añadidos VS Code/Copilot, Cursor, Windsurf, Zed JSONC `context_servers` y Continue YAML modular), `skellycode setup --auto` y `skellycode init` (`.mcp.json` portable, `AGENTS.md`, `.cursor/mcp.json` y `.github/CODEOWNERS` opcionales).
+  - **Hito 2.3 (`a8f14f9`):** `aarch64-pc-windows-msvc` en `cargo-dist` y `cargo-binstall`, distribución npm nativa vía `optionalDependencies` sin `postinstall` (`npm/cli`, 6 paquetes plataforma, compatible `--ignore-scripts`) y manifiesto `server.json` para el Official MCP Registry (`2025-12-11`).
+
 ---
 
-## 2. Backlog técnico (Plan institucional Fases 2–4 y `SkellyEmbed`)
+## 2. Backlog técnico (Plan institucional Fases 3–4 y `SkellyEmbed`)
 
-- [ ] **Fase 2 (P1) — Paridad Multiplataforma Real (Linux / macOS / Windows) y Adopción Universal:**
-  1. Subir MSRV a Rust `>= 1.89` (`rust-toolchain.toml`), reemplazar `libc::flock` por `std::fs::File::lock()`/`try_lock()`, `libc::inotify` por `notify` (+ debouncer), `fs::canonicalize` por `dunce::canonicalize` y `detect_unsafe_sqlite_fs` cross-platform (Linux/macOS/Windows/WSL2).
-  2. Extender `setup.rs` a VS Code/Copilot, Cursor, Windsurf, Zed y Continue + `setup --auto` + `skellycode init` (`.mcp.json`, `AGENTS.md`, `CODEOWNERS`), distribución universal (`binstall`, `aarch64-pc-windows-msvc`, npm `optionalDependencies` sin `postinstall`, `server.json` MCP Registry).
 - [ ] **Fase 3 (P1) — Escala Institucional (200k–10M+ archivos), SCIP, VFS/Sparse, IDL y Multi-Repo:**
   1. Ingesta SCIP (`skellycode ingest-scip`, `Confidence::ExactScip`).
   2. Snapshots preconstruidos de CI + overlay delta local (`ATTACH DATABASE` + tombstones).
@@ -49,6 +51,6 @@
 
 ## 3. Criterios de verificación y mantenimiento
 
-- **Tests:** ejecutar `cargo test --workspace` (88 tests) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
+- **Tests:** ejecutar `cargo test --workspace` (96 tests) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
 - **Verificación aislada:** probar el binario release con `SKELLYCODE_CACHE_DIR` y `SKELLYCODE_DATA_DIR` temporales antes de modificar rutas en `~`, limpiando temporales al terminar.
 - **Docs vivas:** mantener sincronizados `README.md`, `docs/CONTEXTO.md` y `docs/PLAN.md` tras cada hito o decisión arquitectónica relevante.

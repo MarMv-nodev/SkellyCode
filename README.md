@@ -1,6 +1,6 @@
 # SkellyCode
 
-**Adaptive-scale, polyglot codebase graph & architectural navigation engine built in Rust for AI coding agents** — harness-agnostic (**Antigravity**, **Codex CLI**, **Claude Code**, **Pi**) with strict per-project isolation, low RAM on modest laptops, and on-demand visual maps. Part of the **Skelly** family (alongside the planned **SkellyEmbed** static code+bilingual embedding model).
+**Adaptive-scale, polyglot codebase graph & architectural navigation engine built in Rust for AI coding agents** — cross-platform (**Linux / macOS / Windows**, MSRV Rust `1.91`), harness-agnostic (**Antigravity, Codex CLI, Claude Code, Pi, VS Code / GitHub Copilot, Cursor, Windsurf, Zed, Continue**), with strict per-project isolation, low RAM on modest laptops, and on-demand visual maps. Part of the **Skelly** family (alongside the planned **SkellyEmbed** static code+bilingual embedding model).
 
 ## Why SkellyCode?
 
@@ -15,10 +15,10 @@
   - **Anti-IDPI & dual-point secret redaction:** Static compile-time MCP tool definitions, Unicode Tags/BiDi/zero-width sanitizer + `<untrusted_repo_data>` Spotlighting framing, and 2-stage SIMD (`aho-corasick`) + Shannon entropy redaction at both ingestion and output.
   - **Least-privilege storage & hardened transports:** Owner-only `0700`/`0600` permissions on caches/DB/WAL/SHM/HTML/vault, safe NFS/SMB cache relocation (`$XDG_RUNTIME_DIR/skellycode` or `/tmp/skellycode-<uid>`), opt-in SQLCipher encryption at rest (`--features encrypted-db`), zero-argv-secret Vault Git sync, strict SHA-256 CSP offline viewer (zero `new Function`, capability token on `--serve`), and hardened Streamable HTTP MCP (Host+Origin 403, auto CSPRNG loopback Bearer token, `MCP-Protocol-Version`, `Mcp-Session-Id` principal binding, body/rate limits, `0600` JSONL audit log, and OAuth 2.1 Resource Server RFC 9728/8707).
 - **Zero-touch agent automation:**
-  - Persistent MCP servers keep a warm `RepoSessionCache` guarded by Linux `inotify` + SQLite WAL + `config.toml`/annotation fingerprinting (0 ms staleness on edits, instant warm queries).
+  - Persistent MCP servers keep a warm `RepoSessionCache` guarded by a cross-platform debounced native watcher (`notify-debouncer-mini`: Linux `inotify`, macOS `FSEvents`, Windows `ReadDirectoryChangesW`) + SQLite WAL + `config.toml`/annotation fingerprinting (filtering ignored dirs before watching, instant warm queries).
   - Incremental indexing automatically prunes dangling internal edges and heals cross-file imports/calls when files are added, renamed, or deleted.
-  - Antigravity lifecycle hooks (`SessionStart` + `PostToolUse` across CLI and IDE file-edit tools) refresh all open code workspaces (offloading cold repos `> 600` files to background) and inject a compact `SessionStart` status cue with exact `project_root` and `[STALE]` note reminders.
-  - Transactional `skellycode setup` wires MCP configs, `SKILL.md`, and always-on rules (`AGENTS.md` / `CLAUDE.md`) across harnesses.
+  - Antigravity lifecycle hooks (`SessionStart` + `PostToolUse` across CLI and IDE file-edit tools) use cross-platform `std::fs::File::lock()`/`try_lock()` on `index.lock`, refresh all open code workspaces (offloading cold repos `> 600` files to background), and inject a compact `SessionStart` status cue with exact `project_root` and `[STALE]` note reminders.
+  - Transactional `skellycode setup --auto` (or `<harness|all>`) wires MCP configs, `SKILL.md`, and always-on rules across **9 harnesses** (`antigravity`, `codex`, `claude`, `pi`, `vscode`/`copilot`, `cursor`, `windsurf`, `zed`, `continue`); `skellycode init` scaffolds portable `.mcp.json`, `AGENTS.md`, and optional `.cursor/mcp.json` + `.github/CODEOWNERS` in under 30 seconds.
 - **Cross-subsystem concept localization (`bridge`):** Connects distant concepts (e.g. `VehiclePhysics` ↔ `GrassBend.hlsl`) across code, event buses (`emit`/`subscribe`), env keys, and GPU shaders using hub-damped Dijkstra — or surfaces the **nearest shared architectural substrate** when wiring a brand-new feature.
 - **13 languages + config/infra + shaders:** Rust, Python, JavaScript, TypeScript, TSX, Bash, C, C++, C#, Go, Java, Ruby, PHP + native parsers for `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile`, and HLSL/GLSL/WGSL shaders.
 - **3-tier persistence & strict project isolation:**
@@ -52,8 +52,8 @@ flowchart TD
 - `crates/skellycode-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, `.skellyignore` + symlink containment + pre-read sensitive denylist, and true 2-pass streaming incremental indexer.
 - `crates/skellycode-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem `bridge` with production-first anchor resolution.
 - `crates/skellycode-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and strict SHA-256 CSP offline ELK.js + SVG viewer (zero `new Function`).
-- `crates/skellycode-cli`: Unified CLI, sandboxed stdio & hardened Streamable HTTP MCP servers (Host/Origin 403, ephemeral loopback Bearer / OAuth 2.1 RS, session binding, body/rate limits, audit log), dynamic `inotify` session cache, non-blocking `flock` lifecycle hooks, transactional `setup`/`restore`/`uninstall`, and read-only `doctor`.
-- `skills/skellycode/SKILL.md` & `devcontainer-feature/skellycode/`: Canonical agent skill and Dev Container feature.
+- `crates/skellycode-cli`: Unified CLI, sandboxed stdio & hardened Streamable HTTP MCP servers (Host/Origin 403, ephemeral loopback Bearer / OAuth 2.1 RS, session binding, body/rate limits, audit log), cross-platform `notify` debounced session cache, `std::fs::File::lock()` lifecycle hooks, transactional 9-harness `setup`/`--auto`/`init`/`restore`/`uninstall`, and read-only `doctor`.
+- `skills/skellycode/SKILL.md`, `devcontainer-feature/skellycode/`, `npm/`, & `server.json`: Canonical agent skill, Dev Container feature, zero-`postinstall` native npm `optionalDependencies` packages (`@skellycode/cli`), and Official MCP Registry manifest.
 - Living docs: [docs/CONTEXTO.md](docs/CONTEXTO.md) (architecture, invariants & technical decisions) and [docs/PLAN.md](docs/PLAN.md) (milestones, checklist & roadmap including **SkellyEmbed**).
 
 ## Quickstart
@@ -62,11 +62,15 @@ flowchart TD
 # Build from source (only rustc + gcc required; no clang, no g++, no Node.js needed)
 cargo build --release -p skellycode-cli
 
-# Wire cleanly into your coding harness (transactional backup + auto-rollback + --dry-run)
-./target/release/skellycode setup antigravity --dry-run
-./target/release/skellycode setup antigravity   # or: codex | claude | pi | all
+# Wire cleanly into all detected coding harnesses (transactional backup + auto-rollback + --dry-run)
+./target/release/skellycode setup --auto --dry-run
+./target/release/skellycode setup --auto       # or: antigravity | codex | claude | pi | vscode | cursor | windsurf | zed | continue | all
 
-# Read-only diagnostics (verifies binary, cache FS, DB + active/stale notes, and full harness wiring)
+# Sub-30s portable repository onboarding (.mcp.json + AGENTS.md + optional .cursor/mcp.json & CODEOWNERS)
+./target/release/skellycode init --dry-run
+./target/release/skellycode init --with-cursor --with-codeowners
+
+# Read-only diagnostics (binary, cache FS, native watcher health, DB + notes, and all 9 harnesses)
 ./target/release/skellycode doctor
 
 # Safe rollback or removal

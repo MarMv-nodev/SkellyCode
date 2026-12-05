@@ -10,8 +10,8 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 ## 2. Estructura del repositorio y responsabilidades
 
-- **`crates/skellycode-core`**: núcleo del motor.
-  - Identidad portable de proyecto sin subprocesos `git` en estado estable (`identity.rs`), con relocalización segura en NFS/SMB hacia `$XDG_RUNTIME_DIR/skellycode` o `/tmp/skellycode-<uid>` (`0700`, dueño y no-symlink verificados).
+- **`crates/skellycode-core`**: núcleo del motor (MSRV Rust `1.91`, `rust-toolchain.toml`).
+  - Identidad portable de proyecto sin subprocesos `git` en estado estable (`identity.rs`), usando `dunce::canonicalize` + `normalize_path_key` (sin prefijos UNC `\\?\` en Windows y separadores `/` normalizados), detección cross-platform `detect_unsafe_sqlite_fs` (Linux `statfs` + WSL2 `/mnt/<drive>`, macOS `statfs`/`MNT_LOCAL`, Windows `GetDriveTypeW == DRIVE_REMOTE` + UNC), y relocalización segura hacia `$XDG_RUNTIME_DIR/skellycode` o `/tmp/skellycode-<uid>` (`0700`, dueño y no-symlink verificados).
   - Permisos owner-only `0700`/`0600` y escritura atómica sin TOCTOU (`fs_sec.rs`).
   - Almacén SQLite WAL + FTS5 **schema v5** (`store.rs` — `SkellyStore`, sin índices redundantes `idx_edges_src`/`idx_edges_kind`, con índice parcial `idx_edges_ext_imports`), soporte opt-in de cifrado en reposo SQLCipher (`--features encrypted-db` / `encrypted-db-system-openssl` + `resolve_db_encryption_key`), modelo compartido (`model.rs`, `subsystem_of` para monorepos masivos), tokenizador `camelCase`/`snake_case` (`tokenizer.rs`).
   - Redacción offline en 2 etapas (`redact.rs`: prefiltro SIMD `aho-corasick` + reglas de alta confianza + entropía de Shannon con exclusiones y bloques `<private>...</private>`) aplicada en ingesta y salida.
@@ -32,10 +32,9 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 - **`crates/skellycode-cli`**: punto de entrada y superficie operativa.
   - CLI `clap` (`main.rs`), servidor MCP `stdio` (`mcp.rs` — `SkellyCodeMcp` con 6 herramientas estáticas `skelly_*`, sandboxing `--allowed-root` y `output_path` seguro en `skelly_view`) y `Streamable HTTP` endurecido (`http_mcp.rs`: validación `Host`+`Origin` 403 en todas las rutas, token Bearer CSPRNG efímero en loopback por defecto, `MCP-Protocol-Version`, vinculación `Mcp-Session-Id`↔principal, límite de body 413, rate-limiting 429, audit log JSONL `0600` sin secretos y OAuth 2.1 Resource Server RFC 9728 / RFC 8707).
   - `view --serve` protegido con validación `Host`+`Origin` 403, token de capacidad CSPRNG (`?token=` / `Authorization: Bearer`) y cabeceras CSP/nosniff/DENY/no-referrer (`ops.rs`).
-  - Caché de sesión caliente `RepoSessionCache` con `DirWatcher` dinámico (`inotify` hasta 8,192 dirs según `max_user_watches`, preservando cachés en no-ops), `IndexLock` (`flock`) no bloqueante para hooks y analítica incremental diferida en repos Tier 2 (`ops.rs`).
-  - Instalación/desinstalación transaccional con respaldo y rollback automático (`setup.rs`) y diagnóstico solo-lectura (`doctor.rs`).
-- **`skills/skellycode/SKILL.md`**: skill canónica embebida en el binario para todos los harnesses.
-- **`.devcontainer/` y `devcontainer-feature/skellycode/`**: soporte para Dev Containers / Codespaces con verificación `SHA256SUMS` (fallo cerrado) y soporte opcional `VERIFY_COSIGN=true` en `install.sh`.
+  - Caché de sesión caliente `RepoSessionCache` con `DirWatcher` multiplataforma (`notify-debouncer-mini` 50ms: Linux `inotify` filtrando `SKIP_DIRS` antes de registrar watches hasta 8,192 dirs, macOS `FSEvents`, Windows `ReadDirectoryChangesW`, preservando cachés en no-ops y con diagnóstico de salud en `doctor`), `IndexLock` multiplataforma (`std::fs::File::lock()`/`try_lock()` sin `unsafe` sobre `index.lock`) y analítica incremental diferida en repos Tier 2 (`ops.rs`).
+  - Instalación/desinstalación transaccional con respaldo y rollback automático para **9 harnesses** (`antigravity`, `codex`, `claude`, `pi`, `vscode`/`copilot`, `cursor`, `windsurf`, `zed` JSONC `context_servers`, `continue` YAML modular), `setup --auto`, onboarding portable `skellycode init` (`.mcp.json`, `AGENTS.md`, `.cursor/mcp.json`, `.github/CODEOWNERS`) (`setup.rs`) y diagnóstico solo-lectura (`doctor.rs`).
+- **`skills/skellycode/SKILL.md`**, **`npm/`**, **`server.json`** y **`devcontainer-feature/skellycode/`**: skill canónica, paquetes npm nativos vía `optionalDependencies` (cero `postinstall`, compatibles con `--ignore-scripts` y `npx -y @skellycode/cli`), manifiesto `server.json` para Official MCP Registry (`2025-12-11`), `cargo-dist`/`binstall` con `aarch64-pc-windows-msvc` y Dev Container feature con verificación `SHA256SUMS` + cosign opcional.
 
 ---
 
@@ -92,10 +91,11 @@ Objetivo central: evitar que los agentes desperdicien tokens haciendo `grep` mas
 
 ---
 
-## 5. Estado actual (2026-12-01)
+## 5. Estado actual (2026-12-02)
 
-- **Versión:** `0.1.0` — **Fase 1 institucional (P0 — Security-by-Design & Privacy-by-Design)** completada sobre el núcleo `SkellyCode` (`ee95e2f`, `3c1d652`, `1b779de`, `268ae9a`, `3b7f853`).
-- **Verificación:** `cargo test --workspace` (**88/88 tests** en verde, 0 warnings), `cargo build --release -p skellycode-cli`, y *smoke check* aislado verificando permisos `0700`/`0600`, CSP del visor sin `new Function` y búsqueda `SKELLYCODE_OFFLINE=1` con *Spotlighting*.
-- **Alcance de auditoría (límites explícitos del host):**
-  - La resolución de claves SQLCipher (`resolve_db_encryption_key()`) está probada de forma incondicional en `skellycode-core`, pero la compilación C completa de `--features encrypted-db` / `encrypted-db-system-openssl` requiere `perl-FindBin` o `openssl-devel` en el SO host (no instalados en esta máquina; no se instalaron paquetes globales).
-  - `cargo clippy` no está instalado en el toolchain local; se verificó compilación limpia sin warnings en `cargo test --workspace` y `cargo build --release`.
+- **Versión:** `0.1.0` — **Fase 1 (P0 — Security & Privacy)** (`ee95e2f`–`3b7f853`) y **Fase 2 (P1 — Paridad Multiplataforma y Adopción Universal)** (`fee3ece`, `2b8c7a7`, `a8f14f9`) completadas sobre `main`.
+- **Verificación:** `cargo test --workspace` (**96/96 tests** en verde, 0 warnings), `cargo build --release -p skellycode-cli`, validación de `npm/cli/bin/skellycode.js` con `node`, y *smoke check* aislado verificando `doctor` (watcher nativo + 9 harnesses), `skellycode init` y `setup --auto --dry-run`.
+- **Alcance de auditoría (límites explícitos del host Linux):**
+  - Los *helpers* puros cross-platform (`normalize_path_key`, detección WSL2 `/mnt/<drive>`, rutas UNC Windows y clasificación `MNT_LOCAL`/`fstype` macOS) están cubiertos por tests unitarios en Linux; las llamadas nativas de macOS (`FSEvents`, `libc::statfs` Darwin) y Windows (`ReadDirectoryChangesW`, `GetDriveTypeW`) están compiladas bajo `#[cfg]` y no se ejecutaron en hosts macOS/Windows físicos.
+  - La resolución de claves SQLCipher (`resolve_db_encryption_key()`) está probada incondicionalmente, pero la compilación C completa de `--features encrypted-db` / `encrypted-db-system-openssl` requiere `perl-FindBin` o `openssl-devel` en el SO host.
+  - `cargo clippy` no está instalado en el toolchain local; la ausencia de warnings se verificó con `cargo test --workspace` y `cargo build --release`.
