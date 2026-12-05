@@ -11,7 +11,7 @@ use axum::{
 use constant_time_eq::constant_time_eq;
 use skellycode_core::{
     SkellyStore, DEFAULT_LOCAL_MODEL, EdgeKind, LocalEmbedder, NodeKind, OverviewReport,
-    PersistenceMode, ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection,
+    PersistenceMode, ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection, VfsMode,
     annotations_fingerprint, atomic_write_private, create_dir_all_private, detect_active_mode,
     format_overview_compact, format_search_compact, format_traverse_compact,
     frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_effective_config,
@@ -312,8 +312,12 @@ impl RepoSessionCache {
             let paths = resolve_project_paths(&identity)?;
             let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
             let mut store = SkellyStore::open(&paths.db_path)?;
-            // Establish watcher BEFORE indexing so edits occurring during indexing are never missed.
-            let watcher = DirWatcher::watch_tree(&identity.worktree_root, watch_limit).ok();
+            // Establish watcher BEFORE indexing on standard local FS; skip recursive walk on VFS/sparse repos to avoid hydrating virtual trees.
+            let watcher = if identity.vfs_mode == VfsMode::Standard {
+                DirWatcher::watch_tree(&identity.worktree_root, watch_limit).ok()
+            } else {
+                None
+            };
             let watcher_exceeded = watcher.is_none();
             refresh_opened_locked(&identity, &paths, &mut store)?;
             let last_data_ver = store.data_version().unwrap_or(0);

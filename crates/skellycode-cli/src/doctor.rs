@@ -2,8 +2,9 @@ use crate::ops;
 use crate::setup::{Harness, HarnessPaths, resolve_harness_paths, resolve_write_target, strip_jsonc};
 use anyhow::Result;
 use skellycode_core::{
-    SkellyStore, base_cache_dir, default_vault_dir, detect_active_mode, detect_unsafe_sqlite_fs,
-    is_code_workspace, resolve_project_identity, resolve_project_paths, vault_status,
+    SkellyStore, VfsMode, base_cache_dir, default_vault_dir, detect_active_mode,
+    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_identity, resolve_project_paths,
+    vault_status,
 };
 use std::{fs, path::Path};
 
@@ -94,8 +95,12 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
             out.push(format!("[INFO] workspace: {} is not a code project (SkellyCode stays silent)", target.display()));
         } else if let Ok(id) = resolve_project_identity(&target) {
             out.push(format!("[OK]   project_id: {} (source={}, shallow={})", id.project_id, id.identity_source, id.is_shallow));
-            let (w_ok, w_msg) = ops::check_watcher_health(&id.worktree_root);
-            out.push(format!("{} watcher: {w_msg}", if w_ok { "[OK]  " } else { "[WARN]" }));
+            if id.vfs_mode != VfsMode::Standard {
+                out.push(format!("[OK]   vfs: {} (VCS-driven incremental discovery; blind tree walk disabled)", id.vfs_mode.as_str()));
+            } else {
+                let (w_ok, w_msg) = ops::check_watcher_health(&id.worktree_root);
+                out.push(format!("{} watcher: {w_msg}", if w_ok { "[OK]  " } else { "[WARN]" }));
+            }
             if let Ok(paths) = resolve_project_paths(&id) {
                 out.push(format!("[OK]   mode: {}", detect_active_mode(&paths).as_str()));
                 if paths.db_path.exists() {

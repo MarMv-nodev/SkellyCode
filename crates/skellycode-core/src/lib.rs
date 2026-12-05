@@ -20,9 +20,9 @@ pub use fs_sec::{
     harden_file_mode_private, harden_sqlite_permissions,
 };
 pub use identity::{
-    ProjectIdentity, ProjectPaths, base_cache_dir, base_data_dir, cache_root_commit,
-    detect_unsafe_sqlite_fs, is_code_workspace, normalize_path_key, resolve_project_identity,
-    resolve_project_paths, resolve_safe_temp_cache_root,
+    ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
+    detect_unsafe_sqlite_fs, detect_vfs_mode, is_code_workspace, normalize_path_key,
+    resolve_project_identity, resolve_project_paths, resolve_safe_temp_cache_root,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,

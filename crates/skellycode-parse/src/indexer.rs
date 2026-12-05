@@ -5,15 +5,17 @@ use crate::treesitter::parse_code_file;
 use anyhow::Result;
 use skellycode_core::{
     SkellyStore, Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
-    ProjectIdentity, ProjectPaths, SymbolCandidate, annotations_fingerprint, cache_root_commit,
-    is_test_entity, load_merged_annotations, subsystem_of,
+    ProjectIdentity, ProjectPaths, SymbolCandidate, VfsMode, annotations_fingerprint,
+    cache_root_commit, is_test_entity, load_merged_annotations, subsystem_of,
 };
 use ignore::WalkBuilder;
+use ignore::gitignore::GitignoreBuilder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -198,17 +200,142 @@ fn resolve_bundle(
     (b.file, b.nodes, edges)
 }
 
+fn build_skellyignore(root: &Path) -> Option<ignore::gitignore::Gitignore> {
+    let p = root.join(".skellyignore");
+    if !p.is_file() { return None; }
+    let mut b = GitignoreBuilder::new(root);
+    b.add(&p);
+    b.build().ok()
+}
+
+fn push_checked_vcs_file(
+    root: &Path, canon_root: &Path, skelly_ign: Option<&ignore::gitignore::Gitignore>,
+    rel_raw: &str, files: &mut Vec<DiscoveredFile>, go_mods: &mut Vec<String>, seen: &mut HashSet<String>,
+) {
+    let rel_path = rel_raw.replace('\\', "/").trim_start_matches("./").to_string();
+    if rel_path.is_empty() || !seen.insert(rel_path.clone()) { return; }
+    if rel_path.split('/').any(|seg| matches!(
+        seg, ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | ".skellycode"
+            | "vendor" | "thirdparty" | "third_party"
+    )) {
+        return;
+    }
+    if is_sensitive_file(&rel_path) { return; }
+    let abs = root.join(&rel_path);
+    if skelly_ign.is_some_and(|ig| ig.matched_path_or_any_parents(&abs, false).is_ignore()) {
+        return;
+    }
+    let Ok(sym_meta) = fs::symlink_metadata(&abs) else { return };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() { return; }
+    let Ok(canon_abs) = dunce::canonicalize(&abs) else { return };
+    if !canon_abs.starts_with(canon_root) { return; }
+    if abs.file_name().is_some_and(|n| n == "go.mod") {
+        go_mods.push(rel_path);
+        return;
+    }
+    let Some(category) = classify_file(&abs) else { return };
+    if sym_meta.len() > MAX_FILE_BYTES { return; }
+    let mtime_secs = sym_meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+    files.push(DiscoveredFile { abs_path: abs, rel_path, category, size_bytes: sym_meta.len(), mtime_secs });
+}
+
+/// VCS-driven file discovery for VFS / Sparse Checkout repositories (EdenFS, CitC, Git/Scalar).
+/// NEVER walks the full directory tree; reads only materialized sparse-cone files or working-tree deltas.
+fn discover_files_vcs(root: &Path, vfs_mode: VfsMode, delta_only: bool) -> (Vec<DiscoveredFile>, Vec<String>, Vec<String>) {
+    let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let skelly_ign = build_skellyignore(root);
+    let (mut files, mut go_mods, mut deleted, mut seen) = (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
+
+    let has_git = root.join(".git").exists();
+    if has_git {
+        if !delta_only {
+            // Tracked materialized files ONLY (`git ls-files -v` prefixes skip-worktree files outside sparse cone with `S ` / `s `).
+            if let Ok(out) = Command::new("git").current_dir(root).args(["ls-files", "-v", "-z"]).output()
+                && out.status.success()
+            {
+                for entry in out.stdout.split(|&b| b == 0) {
+                    if entry.len() < 3 { continue; }
+                    let tag = entry[0];
+                    // Skip unmaterialized sparse-checkout entries (`S` / `s`) so we NEVER hydrate outside the cone!
+                    if matches!(tag, b'S' | b's') || entry[1] != b' ' { continue; }
+                    if let Ok(rel) = std::str::from_utf8(&entry[2..]) {
+                        push_checked_vcs_file(root, &canon_root, skelly_ign.as_ref(), rel, &mut files, &mut go_mods, &mut seen);
+                    }
+                }
+            }
+        }
+        // Working-tree modified, added, deleted, and untracked files (also handles delta_only over CI snapshots).
+        if let Ok(out) = Command::new("git").current_dir(root).args(["status", "--porcelain=v1", "-z", "-uall"]).output()
+            && out.status.success()
+        {
+            let mut parts = out.stdout.split(|&b| b == 0);
+            while let Some(entry) = parts.next() {
+                if entry.len() < 4 { continue; }
+                let (x, y) = (entry[0], entry[1]);
+                let Ok(rel) = std::str::from_utf8(&entry[3..]) else { continue };
+                if matches!(x, b'R' | b'C') {
+                    // Rename/copy in `-z` emits `new_path\0old_path\0`
+                    if let Some(old_raw) = parts.next()
+                        && let Ok(old_rel) = std::str::from_utf8(old_raw)
+                        && !old_rel.is_empty()
+                    {
+                        deleted.push(old_rel.replace('\\', "/"));
+                    }
+                }
+                if x == b'D' || y == b'D' {
+                    deleted.push(rel.replace('\\', "/"));
+                } else {
+                    push_checked_vcs_file(root, &canon_root, skelly_ign.as_ref(), rel, &mut files, &mut go_mods, &mut seen);
+                }
+            }
+        }
+    } else if matches!(vfs_mode, VfsMode::EdenFs | VfsMode::CitC) {
+        // Fallback for Mercurial/Sapling-backed EdenFS or CitC workspaces without `.git`.
+        if let Ok(out) = Command::new("hg").current_dir(root).args(["status", "-0"]).output()
+            && out.status.success()
+        {
+            for entry in out.stdout.split(|&b| b == 0) {
+                if entry.len() < 3 || entry[1] != b' ' { continue; }
+                let Ok(rel) = std::str::from_utf8(&entry[2..]) else { continue };
+                if matches!(entry[0], b'R' | b'!') {
+                    deleted.push(rel.replace('\\', "/"));
+                } else {
+                    push_checked_vcs_file(root, &canon_root, skelly_ign.as_ref(), rel, &mut files, &mut go_mods, &mut seen);
+                }
+            }
+        }
+    }
+
+    (files, go_mods, deleted)
+}
+
 pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store: &mut SkellyStore) -> Result<IndexStats> {
     let started = Instant::now();
+    let has_base = store.has_base_snapshot();
     let version_ok = store.get_meta("parser_version")?.as_deref() == Some(PARSER_VERSION);
-    if !version_ok { store.clear_indexed_graph()?; }
+    if !version_ok && !has_base { store.clear_indexed_graph()?; }
 
-    let (discovered, go_mods) = discover_files(&identity.worktree_root);
-    let existing = if version_ok { store.get_indexed_file_meta()? } else { HashMap::new() };
+    let (discovered, go_mods, vcs_deletions) = if identity.vfs_mode != VfsMode::Standard {
+        discover_files_vcs(&identity.worktree_root, identity.vfs_mode, has_base)
+    } else {
+        let (f, gm) = discover_files(&identity.worktree_root);
+        (f, gm, Vec::new())
+    };
+    let existing = if version_ok || has_base { store.get_indexed_file_meta()? } else { HashMap::new() };
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
 
     let current: HashSet<&str> = discovered.iter().map(|d| d.rel_path.as_str()).collect();
-    let removed_paths: Vec<String> = existing.keys().filter(|p| !current.contains(p.as_str())).cloned().collect();
+    let mut removed_paths: Vec<String> = if identity.vfs_mode != VfsMode::Standard && has_base {
+        vcs_deletions
+    } else {
+        let mut rem: Vec<String> = existing.keys().filter(|p| !current.contains(p.as_str())).cloned().collect();
+        for d in vcs_deletions {
+            if !rem.contains(&d) { rem.push(d); }
+        }
+        rem
+    };
+    removed_paths.sort_unstable();
+    removed_paths.dedup();
 
     // Racy-git safe stat cache: skip reading & hashing unchanged files whose mtime is >= 2s in the past.
     let candidates: Vec<&DiscoveredFile> = discovered.iter().filter(|df| {
@@ -229,7 +356,7 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
         return Ok(IndexStats { total_files, updated_files: 0, removed_files: 0, skipped_unchanged: total_files, elapsed_ms: started.elapsed().as_millis() });
     }
 
-    let is_cold = existing.is_empty();
+    let is_cold = existing.is_empty() && !has_base;
     if is_cold && removed_paths.is_empty() {
         // True streaming 2-pass cold bulk load: drops secondary indexes once, parses and writes
         // files/nodes/FTS in 4,000-file chunks (freeing heavy NodeRecords after each chunk),
@@ -448,9 +575,17 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
     let mut finalized = false;
 
     if !changed_all.is_empty() {
-        let meta: Vec<(String, String, String)> = discovered.iter()
+        let mut meta: Vec<(String, String, String)> = discovered.iter()
             .map(|d| (d.rel_path.clone(), d.category.language_name().into(), subsystem_of(&d.rel_path, false)))
             .collect();
+        if has_base {
+            let mut seen_meta: HashSet<String> = meta.iter().map(|(p, _, _)| p.clone()).collect();
+            for (p, l, s) in store.list_base_snapshot_file_meta()? {
+                if seen_meta.insert(p.clone()) {
+                    meta.push((p, l, s));
+                }
+            }
+        }
         let resolver = RepoResolutionContext::build(&identity.worktree_root, &meta, &go_mods);
         let mut symbol_candidates: HashMap<String, Vec<SymbolCandidate>> = if is_cold {
             HashMap::with_capacity(changed_all.len() * 4)
@@ -769,5 +904,62 @@ mod tests {
         assert!(store.search(secret, None, None, 5).unwrap().is_empty(), "raw secret leaked into search_fts");
         let (nodes, _) = store.export_graph_snapshot().unwrap();
         assert!(nodes.iter().all(|n| !n.signature.contains(secret)), "raw secret leaked into node signature");
+    }
+
+    #[test]
+    fn vfs_sparse_checkout_indexes_only_cone_and_resolves_against_ci_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let full_repo = tmp.path().join("full_repo");
+        fs::create_dir_all(full_repo.join("src/svc_a")).unwrap();
+        fs::create_dir_all(full_repo.join("src/svc_b")).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git").current_dir(dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed in {}", dir.display());
+        };
+        git(&full_repo, &["init", "-b", "main"]);
+        git(&full_repo, &["config", "user.name", "Test"]);
+        git(&full_repo, &["config", "user.email", "test@example.com"]);
+        fs::write(full_repo.join("src/svc_a/client.rs"), "pub fn call_b() {}\n").unwrap();
+        fs::write(full_repo.join("src/svc_b/server.rs"), "pub fn handle_b_rpc() {}\n").unwrap();
+        git(&full_repo, &["add", "."]);
+        git(&full_repo, &["commit", "-m", "initial"]);
+
+        // 1. Export CI base snapshot of the full monorepo (both src/svc_a and src/svc_b)
+        let full_id = resolve_project_identity(&full_repo).unwrap();
+        let full_paths = resolve_project_paths(&full_id).unwrap();
+        let ci_db = tmp.path().join("ci.db");
+        let mut ci_store = SkellyStore::open(&ci_db).unwrap();
+        index_repository(&full_id, &full_paths, &mut ci_store).unwrap();
+        let snap_file = tmp.path().join("monorepo_ci.db");
+        let snap_info = ci_store.export_snapshot(&snap_file).unwrap();
+
+        // 2. Enable Git sparse-checkout cone covering ONLY src/svc_a/
+        git(&full_repo, &["sparse-checkout", "init", "--cone"]);
+        git(&full_repo, &["sparse-checkout", "set", "src/svc_a"]);
+        assert!(!full_repo.join("src/svc_b/server.rs").exists(), "src/svc_b should be unmaterialized outside cone");
+
+        let sparse_id = resolve_project_identity(&full_repo).unwrap();
+        assert_eq!(sparse_id.vfs_mode, VfsMode::GitSparseCheckout);
+
+        // 3. Standalone sparse index (no base snapshot): indexes ONLY materialized src/svc_a/
+        let sparse_paths = resolve_project_paths(&sparse_id).unwrap();
+        let mut standalone = SkellyStore::open(&tmp.path().join("sparse_only.db")).unwrap();
+        let st = index_repository(&sparse_id, &sparse_paths, &mut standalone).unwrap();
+        assert_eq!(st.total_files, 1);
+        assert!(standalone.search("call_b", None, None, 5).unwrap().iter().any(|h| h.name == "call_b"));
+        assert!(standalone.search("handle_b_rpc", None, None, 5).unwrap().is_empty());
+
+        // 4. Sparse checkout attached to CI base snapshot: local edits in src/svc_a/ overlay over base src/svc_b/
+        let overlay_cache = tmp.path().join("overlay_cache");
+        SkellyStore::import_snapshot(&snap_file, &overlay_cache, Some(&snap_info.sha256)).unwrap();
+        fs::write(full_repo.join("src/svc_a/client.rs"), "use crate::svc_b::server::handle_b_rpc;\npub fn call_b_v2() { handle_b_rpc(); }\n").unwrap();
+        let mut overlay = SkellyStore::open(&overlay_cache.join("graph.db")).unwrap();
+        index_repository(&sparse_id, &sparse_paths, &mut overlay).unwrap();
+
+        // Local delta has new call_b_v2 AND unmaterialized svc_b::handle_b_rpc resolves via CI base snapshot!
+        assert!(overlay.search("call_b_v2", None, None, 5).unwrap().iter().any(|h| h.name == "call_b_v2"));
+        assert!(overlay.search("handle_b_rpc", None, None, 5).unwrap().iter().any(|h| h.name == "handle_b_rpc"));
+        let trav = overlay.traverse("call_b_v2", skellycode_core::TraverseDirection::Outgoing, None, 1, 10).unwrap().unwrap();
+        assert!(trav.items.iter().any(|i| i.name == "handle_b_rpc"), "expected cross-cone edge to base_snap handle_b_rpc, got: {:?}", trav.items);
     }
 }

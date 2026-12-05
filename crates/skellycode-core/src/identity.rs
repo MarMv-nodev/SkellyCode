@@ -7,11 +7,34 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use ulid::Ulid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsMode {
+    #[default]
+    Standard,
+    EdenFs,
+    CitC,
+    GitSparseCheckout,
+}
+
+impl VfsMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::EdenFs => "edenfs",
+            Self::CitC => "citc",
+            Self::GitSparseCheckout => "git_sparse_checkout",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectIdentity {
     pub project_id: String, pub identity_source: String, pub worktree_root: PathBuf,
     pub git_common_dir: Option<PathBuf>, pub worktree_hash: String, pub is_git_repo: bool,
     pub is_shallow: bool, pub remote_url: Option<String>, pub root_commit: Option<String>,
+    #[serde(default)]
+    pub vfs_mode: VfsMode,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +142,50 @@ fn discover_git_dirs(start: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
         }
         cur = cur.parent()?;
     }
+}
+
+fn git_config_has_sparse_checkout(config_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(config_path) else { return false };
+    let mut in_core = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') { continue; }
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_core = inner.trim().eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core { continue; }
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("sparsecheckout")
+            && matches!(v.trim().trim_matches('"').to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects virtualized / sparse filesystems (Meta EdenFS, Google CitC, Microsoft Scalar / Git sparse-checkout)
+/// with 0 subprocesses before any directory walk is attempted.
+pub fn detect_vfs_mode(worktree_root: &Path, git_common_dir: Option<&Path>) -> VfsMode {
+    if worktree_root.join(".eden").exists() {
+        return VfsMode::EdenFs;
+    }
+    if worktree_root.join(".citc").exists() {
+        return VfsMode::CitC;
+    }
+    if let Some(common) = git_common_dir {
+        if git_config_has_sparse_checkout(&common.join("config"))
+            || git_config_has_sparse_checkout(&common.join("config.worktree"))
+        {
+            return VfsMode::GitSparseCheckout;
+        }
+    }
+    let dot_git = worktree_root.join(".git");
+    if dot_git.is_dir() && git_config_has_sparse_checkout(&dot_git.join("config")) {
+        return VfsMode::GitSparseCheckout;
+    }
+    VfsMode::Standard
 }
 
 /// Pure-Rust `.git/config` parser for origin/upstream URL and `skellycode.projectId`.
@@ -254,9 +321,10 @@ pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
         (format!("dir--{wt_hash}"), "local_dir_hash")
     };
 
+    let vfs_mode = detect_vfs_mode(&worktree_root, git_common_dir.as_deref());
     Ok(ProjectIdentity {
         project_id, identity_source: identity_source.into(), worktree_root, git_common_dir,
-        worktree_hash: wt_hash, is_git_repo, is_shallow, remote_url, root_commit,
+        worktree_hash: wt_hash, is_git_repo, is_shallow, remote_url, root_commit, vfs_mode,
     })
 }
 
@@ -561,5 +629,26 @@ mod tests {
         assert_eq!(classify_macos_fs(0, MNT_LOCAL, "smbfs"), Some("SMB/CIFS"));
         assert_eq!(classify_macos_fs(MNT_LOCAL, MNT_LOCAL, "macfuse"), Some("FUSE"));
         assert_eq!(classify_macos_fs(0, MNT_LOCAL, "customnet"), Some("non-local FS"));
+    }
+
+    #[test]
+    fn detect_vfs_mode_recognizes_eden_citc_and_git_sparse_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let std_dir = tmp.path().join("standard");
+        fs::create_dir_all(&std_dir).unwrap();
+        assert_eq!(detect_vfs_mode(&std_dir, None), VfsMode::Standard);
+
+        let eden = tmp.path().join("eden_repo");
+        fs::create_dir_all(eden.join(".eden")).unwrap();
+        assert_eq!(detect_vfs_mode(&eden, None), VfsMode::EdenFs);
+
+        let citc = tmp.path().join("citc_repo");
+        fs::create_dir_all(citc.join(".citc")).unwrap();
+        assert_eq!(detect_vfs_mode(&citc, None), VfsMode::CitC);
+
+        let sparse = tmp.path().join("sparse_repo");
+        fs::create_dir_all(sparse.join(".git")).unwrap();
+        fs::write(sparse.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n\tsparseCheckout = true\n").unwrap();
+        assert_eq!(detect_vfs_mode(&sparse, Some(&sparse.join(".git"))), VfsMode::GitSparseCheckout);
     }
 }

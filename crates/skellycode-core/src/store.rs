@@ -272,6 +272,26 @@ impl SkellyStore {
         self.base_snapshot_path.as_deref()
     }
 
+    /// Returns `(path, language, subsystem)` for non-tombstoned files in the attached CI base snapshot
+    /// so incremental VFS/sparse-checkout resolution can resolve imports outside the materialized cone.
+    pub fn list_base_snapshot_file_meta(&self) -> Result<Vec<(String, String, String)>> {
+        if self.base_snapshot_path.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare_cached(
+            "SELECT bf.path, bf.language FROM base_snap.files bf
+             WHERE NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
+               AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)"
+        )?;
+        let rows = st.query_map([], |r| {
+            let p: String = r.get(0)?;
+            let lang: String = r.get(1)?;
+            let sub = subsystem_of(&p, false);
+            Ok((p, lang, sub))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn record_tombstones(&mut self, paths: &[String]) -> Result<()> {
         if paths.is_empty() { return Ok(()); }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -644,7 +664,7 @@ impl SkellyStore {
 
     pub fn finalize_index(&mut self, identity: &ProjectIdentity, parser_version: &str) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), true)?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), self.base_snapshot_path.is_none())?;
         tx.commit()?;
         harden_sqlite_permissions(&self.db_path);
         Ok(())
@@ -1508,15 +1528,37 @@ impl SkellyStore {
     }
 
     /// Indexed lookup of symbol candidates ONLY for the specific callee short names referenced in an incremental edit.
+    /// Also queries `base_snap.nodes` when a CI base snapshot is attached so sparse-checkout edits resolve cross-cone calls.
     pub fn load_symbol_candidates_for(&self, names: &[&str]) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::with_capacity(names.len());
         let mut st = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND kind IN ('callable','type')")?;
+        let has_base = self.base_snapshot_path.is_some();
         for &name in names {
             let mut list = Vec::new();
+            let mut seen_ids = HashSet::new();
             for r in st.query_map(params![name], |r| Ok(SymbolCandidate {
                 id: r.get(0)?, file_path: r.get(1)?, language: r.get(2)?, subsystem: r.get(3)?, is_test: r.get::<_, i64>(4)? != 0,
             }))? {
-                list.push(r?);
+                let c = r?;
+                if seen_ids.insert(c.id.clone()) {
+                    list.push(c);
+                }
+            }
+            if has_base {
+                let mut bst = self.conn.prepare_cached(
+                    "SELECT id, path, language, subsystem, is_test FROM base_snap.nodes bn
+                     WHERE bn.short_name=?1 AND bn.kind IN ('callable','type')
+                       AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
+                       AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)"
+                )?;
+                for r in bst.query_map(params![name], |r| Ok(SymbolCandidate {
+                    id: r.get(0)?, file_path: r.get(1)?, language: r.get(2)?, subsystem: r.get(3)?, is_test: r.get::<_, i64>(4)? != 0,
+                }))? {
+                    let c = r?;
+                    if seen_ids.insert(c.id.clone()) {
+                        list.push(c);
+                    }
+                }
             }
             if !list.is_empty() { map.insert(name.to_string(), list); }
         }
