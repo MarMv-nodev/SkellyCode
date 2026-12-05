@@ -32,25 +32,27 @@
   - **Hito 2.2 (`2b8c7a7`):** cobertura universal de **9 harnesses** en `setup.rs` y `doctor.rs` (añadidos VS Code/Copilot, Cursor, Windsurf, Zed JSONC `context_servers` y Continue YAML modular), `skellycode setup --auto` y `skellycode init` (`.mcp.json` portable, `AGENTS.md`, `.cursor/mcp.json` y `.github/CODEOWNERS` opcionales).
   - **Hito 2.3 (`a8f14f9`):** `aarch64-pc-windows-msvc` en `cargo-dist` y `cargo-binstall`, distribución npm nativa vía `optionalDependencies` sin `postinstall` (`npm/cli`, 6 paquetes plataforma, compatible `--ignore-scripts`) y manifiesto `server.json` para el Official MCP Registry (`2025-12-11`).
 
+- [x] **Fase 3 institucional (P1 — Escala Institucional 200k–10M+ archivos, SCIP, VFS/Sparse, IDL y Multi-Repo):**
+  - **Hito 3.1 (`c8e8644`):** capa de ingesta Protobuf SCIP (`skellycode ingest-scip`, `prost`, `Confidence::ExactScip`, `external_symbols`, sanitización/redacción de documentación).
+  - **Hito 3.2 (`ab87868`):** Schema v6 (`tombstones` + `search_trigram`), `skellycode snapshot export|import|status` (`VACUUM INTO` + SHA-256 fail-closed), overlay delta local apilado vía `ATTACH DATABASE ... AS base_snap` inmutable y `TransientGraph` acotado (`SKELLYCODE_MAX_BRIDGE_NODES`, default 250k).
+  - **Hito 3.3 (`cfbf32c`):** detección automática VFS/Sparse (`EdenFs`, `CitC`, `GitSparseCheckout`), descubrimiento incremental impulsado por VCS (`git ls-files -v -z` omitiendo `S`/`s`, `git status --porcelain=v1 -z -uall`, fallback `hg status -0`), resolución cross-cone contra `base_snap.nodes`, exclusión de watcher recursivo en VFS y diagnóstico en `doctor`.
+  - **Hito 3.4 (`a668381`):** 4 lenguajes empresariales (**Kotlin, Swift, Scala, SQL**, parser v8), 5 manifiestos/build-graphs (**Bazel, CMake, Maven, Gradle, Terraform/HCL**), nodos puente IDL de primera clase (`.proto`, `.thrift`, `.graphql`, OpenAPI YAML/JSON -> `chan:idl:*` con enlace automático a código) y federación multi-repo (`FederatedWorkspace`, `find_bridge_federated`, `--workspace` en `search`/`traverse`/`bridge`).
+  - **Hito 3.5 (`1c40191`):** trait `Embedder` desacoplado, soporte `F16` en safetensors, `HttpLocalEmbedder` opt-in con guardas loopback/offline, índice vectorial cuantizado `int8`/binario (`vectors.q8` `0600`) y búsqueda literal por subcadenas FTS5 trigram (`search_substring` integrada en `search`).
+
 ---
 
-## 2. Backlog técnico (Plan institucional Fases 3–4 y `SkellyEmbed`)
+## 2. Backlog técnico (Plan institucional Fase 4 y `SkellyEmbed`)
 
-- [ ] **Fase 3 (P1) — Escala Institucional (200k–10M+ archivos), SCIP, VFS/Sparse, IDL y Multi-Repo:**
-  1. Ingesta SCIP (`skellycode ingest-scip`, `Confidence::ExactScip`).
-  2. Snapshots preconstruidos de CI + overlay delta local (`ATTACH DATABASE` + tombstones).
-  3. Detección VFS/Sparse (`.eden`, `.citc`, `core.sparseCheckout=true`) impulsada por VCS.
-  4. Lenguajes/builds empresariales (Kotlin, Swift, Scala, SQL, Bazel, CMake, Maven, Gradle, Terraform/HCL), nodos puente IDL (`.proto`, `.thrift`, OpenAPI, `.graphql`), federación multi-repo y trait `Embedder` extensible.
 - [ ] **Fase 4 (P2) — Supply Chain, Gobernanza de Equipos y Benchmarks A/B:**
   1. CI reproducible (SBOM CycloneDX/SPDX, SLSA/Cosign, `cargo-deny`/`cargo-audit`), `skellycode check` en CI (drift de notas/fronteras) y harness A/B de reducción de tokens.
 - [ ] **Evolución de embeddings Tier 2 y desarrollo de `SkellyEmbed` (calidad código + español manteniendo velocidad Model2Vec cero-C++):**
-  1. Añadir decodificación `F16` + campo configurable `embeddings_model` en `config.toml` para habilitar `minishlab/potion-code-16M-v2` (31 MB, CoIR 43.36 híbrido).
+  1. Añadir campo configurable `embeddings_model` en `config.toml` aprovechando el decodificador `F16` ya implementado para habilitar `minishlab/potion-code-16M-v2` (31 MB, CoIR 43.36 híbrido).
   2. Diseñar, destilar y entrenar **`SkellyEmbed`** (`model2vec` + `tokenlearn` a partir de `google/embeddinggemma-2` o base multilingüe ES+EN+Código en ~32–50 MB `F16`) con soporte opcional Unigram, validado con benchmark bilingüe español ↔ código en hardware objetivo.
 
 ---
 
 ## 3. Criterios de verificación y mantenimiento
 
-- **Tests:** ejecutar `cargo test --workspace` (96 tests) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
+- **Tests:** ejecutar `cargo test --workspace` (111 tests) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
 - **Verificación aislada:** probar el binario release con `SKELLYCODE_CACHE_DIR` y `SKELLYCODE_DATA_DIR` temporales antes de modificar rutas en `~`, limpiando temporales al terminar.
 - **Docs vivas:** mantener sincronizados `README.md`, `docs/CONTEXTO.md` y `docs/PLAN.md` tras cada hito o decisión arquitectónica relevante.

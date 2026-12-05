@@ -5,10 +5,11 @@
 ## Why SkellyCode?
 
 - **Agent-first, zero boilerplate:** Fixed opinionated 4-level graph schema exposed through **6 orthogonal tools** (CLI = MCP `stdio` = MCP `Streamable HTTP`) so agents never waste tokens grepping blindly or inventing mapping scripts.
-- **Scales adaptively from 15 files to 200k+ files:**
+- **Scales adaptively from 15 files to 200k–10M+ files (Institutional Scale):**
   - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens), zero embeddings.
-  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
-  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + **zero-egress by default** (degrades cleanly to BM25 until you explicitly run `skellycode models prefetch` to download & SHA-256-verify the 29.5 MB pure-Rust static Model2Vec model `minishlab/potion-base-8M` pinned by immutable commit SHA, paving the way for **SkellyEmbed**), fused with BM25 via Reciprocal Rank Fusion (RRF).
+  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + FTS5 trigram substring search (mid-token fragments & error codes) + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
+  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + **zero-egress by default** (degrades cleanly to BM25 until you explicitly run `skellycode models prefetch` to download & SHA-256-verify the 29.5 MB pure-Rust static Model2Vec model `minishlab/potion-base-8M` pinned by immutable commit SHA, with `F32`/`F16` safetensors, pluggable `Embedder` trait / loopback HTTP provider, and `0600` quantized `int8` sidecar `vectors.q8` paving the way for **SkellyEmbed**), fused with BM25 via Reciprocal Rank Fusion (RRF).
+  - **Monorepo & Multi-Repo Scale:** Compiler-exact **SCIP Protobuf** overlay (`skellycode ingest-scip`, `Confidence::ExactScip`), **CI Prebuilt Snapshots + Local Delta Overlay** (`skellycode snapshot export|import|status`, `ATTACH DATABASE` + tombstones, bounded `TransientGraph`), automatic **VFS / Sparse-Checkout** detection (`.eden`, `.citc`, `core.sparseCheckout=true` with VCS-driven discovery and cross-cone resolution over CI snapshots), and **Multi-Repo Federation** (`--workspace .skellycode/workspace.toml` unifying shared IDL/event/env channels across repos).
 - **Security-by-Design & Privacy-by-Design (OWASP MCP03/MCP06 & air-gap ready):**
   - **Zero-egress default & cryptographic model pinning:** No silent downloads in `search`/`index`; strict `SKELLYCODE_OFFLINE=1` / `HF_HUB_OFFLINE=1`; `.safetensors`-only with streaming SHA-256 verification and private mirror/CA/local-dir support.
   - **Path sandboxing & pre-read sensitive denylist:** Repeatable `--allowed-root` (`SKELLYCODE_ALLOWED_ROOTS`) canonical containment for MCP, safe `skelly_view` output paths (disabled in remote HTTP), `.skellyignore`, symlink containment, and pre-read exclusion of `.env`/`.env.*`, keys/certs (`*.pem`, `*.key`, `*.p12`, `id_rsa*`), `.netrc`, `.npmrc`, and credentials files.
@@ -20,7 +21,7 @@
   - Antigravity lifecycle hooks (`SessionStart` + `PostToolUse` across CLI and IDE file-edit tools) use cross-platform `std::fs::File::lock()`/`try_lock()` on `index.lock`, refresh all open code workspaces (offloading cold repos `> 600` files to background), and inject a compact `SessionStart` status cue with exact `project_root` and `[STALE]` note reminders.
   - Transactional `skellycode setup --auto` (or `<harness|all>`) wires MCP configs, `SKILL.md`, and always-on rules across **9 harnesses** (`antigravity`, `codex`, `claude`, `pi`, `vscode`/`copilot`, `cursor`, `windsurf`, `zed`, `continue`); `skellycode init` scaffolds portable `.mcp.json`, `AGENTS.md`, and optional `.cursor/mcp.json` + `.github/CODEOWNERS` in under 30 seconds.
 - **Cross-subsystem concept localization (`bridge`):** Connects distant concepts (e.g. `VehiclePhysics` ↔ `GrassBend.hlsl`) across code, event buses (`emit`/`subscribe`), env keys, and GPU shaders using hub-damped Dijkstra — or surfaces the **nearest shared architectural substrate** when wiring a brand-new feature.
-- **13 languages + config/infra + shaders:** Rust, Python, JavaScript, TypeScript, TSX, Bash, C, C++, C#, Go, Java, Ruby, PHP + native parsers for `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile`, and HLSL/GLSL/WGSL shaders.
+- **17 languages + enterprise builds + IDL contracts + shaders:** Rust, Python, JavaScript, TypeScript, TSX, Bash, C, C++, C#, Go, Java, Ruby, PHP, **Kotlin, Swift, Scala, SQL** + native parsers for `Cargo.toml`, `package.json`, TOML, JSON, YAML, Markdown, `Dockerfile`, HLSL/GLSL/WGSL shaders, **Bazel (`BUILD`/`*.bzl`), CMake, Maven (`pom.xml`), Gradle, Terraform/HCL**, and first-class **IDL bridge contracts** (`.proto`/gRPC, `.thrift`, `.graphql`, OpenAPI YAML/JSON).
 - **3-tier persistence & strict project isolation:**
   - Derived SQLite WAL caches live strictly outside Git in `~/.cache/skellycode/projects/<project-id>/worktrees/<wt-hash>/graph.db` (portable ID via normalized remote URL → non-shallow root commit → ULID, guarded by `statfs(2)` against NFS/SMB/FUSE).
   - **Tier 1 — Solo Local *(default)*:** `~/.local/share/skellycode/` (zero files added to repos).
@@ -48,9 +49,9 @@ flowchart TD
 
 ## Project Structure & Living Docs
 
-- `crates/skellycode-core`: Zero-subprocess Git identity, SQLite WAL+FTS5 store (schema v5, opt-in SQLCipher), tokenizer, 2-stage secret redaction, Unicode IDPI sanitizer + Spotlighting, owner-only `0700`/`0600` FS security helpers, 3-tier annotations, hardened Vault sync, and zero-egress cryptographically pinned Model2Vec+RRF embeddings.
-- `crates/skellycode-parse`: Iterative Tree-sitter polyglot parser (13 languages + config/infra/shaders, parser v7), workspace/ESM/JSONC/multi-`go.mod` import & call resolver, `.skellyignore` + symlink containment + pre-read sensitive denylist, and true 2-pass streaming incremental indexer.
-- `crates/skellycode-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem `bridge` with production-first anchor resolution.
+- `crates/skellycode-core`: Zero-subprocess Git identity + VFS/sparse detection (`EdenFS`/`CitC`/`GitSparseCheckout`), SQLite WAL+FTS5+Trigram store (schema v6, `ATTACH DATABASE` stacked snapshots + tombstones, opt-in SQLCipher), multi-repo `FederatedWorkspace`, tokenizer, 2-stage secret redaction, Unicode IDPI sanitizer + Spotlighting, owner-only `0700`/`0600` FS security helpers, 3-tier annotations, hardened Vault sync, and decoupled `Embedder` trait (`F32`/`F16` safetensors, `HttpLocalEmbedder`, `vectors.q8` `int8`/binary index, RRF).
+- `crates/skellycode-parse`: Iterative Tree-sitter polyglot parser (17 languages + enterprise builds + IDL contracts + shaders, parser v8), Protobuf SCIP ingestion (`Confidence::ExactScip`), workspace/ESM/JSONC/multi-`go.mod`/IDL resolver, VCS-driven VFS/sparse discovery, `.skellyignore` + symlink containment + pre-read sensitive denylist, and true 2-pass streaming incremental indexer.
+- `crates/skellycode-graph`: Compact CSR analytics (PageRank, $k$-core) and hub-damped cross-subsystem & multi-repo federated `bridge` (`find_bridge_federated`) with production-first anchor resolution.
 - `crates/skellycode-view` & `viewer/`: 4-stage deterministic architecture projection (SCC + transitive reduction + bounded HTML edge payload), vertical Mermaid renderer, and strict SHA-256 CSP offline ELK.js + SVG viewer (zero `new Function`).
 - `crates/skellycode-cli`: Unified CLI, sandboxed stdio & hardened Streamable HTTP MCP servers (Host/Origin 403, ephemeral loopback Bearer / OAuth 2.1 RS, session binding, body/rate limits, audit log), cross-platform `notify` debounced session cache, `std::fs::File::lock()` lifecycle hooks, transactional 9-harness `setup`/`--auto`/`init`/`restore`/`uninstall`, and read-only `doctor`.
 - `skills/skellycode/SKILL.md`, `devcontainer-feature/skellycode/`, `npm/`, & `server.json`: Canonical agent skill, Dev Container feature, zero-`postinstall` native npm `optionalDependencies` packages (`@skellycode/cli`), and Official MCP Registry manifest.
@@ -106,6 +107,13 @@ skellycode serve --http --port 7879 --allowed-root /path/to/repo --allow-host my
 # Explicit Tier 2 local CPU model prefetch (zero-egress by default; SHA-256 + commit SHA verified)
 skellycode models status
 skellycode models prefetch                 # or: --from-dir /offline/mirror/potion-base-8M
+
+# Institutional Scale: SCIP overlay, CI prebuilt snapshots & multi-repo federation
+skellycode ingest-scip index.scip
+skellycode snapshot export --out /ci/monorepo.db
+skellycode snapshot import /ci/monorepo.db --sha256 <digest>
+skellycode snapshot status
+skellycode bridge --workspace .skellycode/workspace.toml --from Checkout --to Charge
 ```
 
 ## Real Hardware Benchmarks (Intel i5-8250U, 7.5 GiB RAM, Linux NVMe)
