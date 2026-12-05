@@ -2,7 +2,7 @@
 set -euo pipefail
 
 VERSION="${VERSION:-latest}"
-REPO="${REPO:-MarMV/skellycode}"
+REPO="${REPO:-MarMv-nodev/SkellyCode}"
 VERIFY_COSIGN="${VERIFY_COSIGN:-false}"
 COSIGN_IDENTITY_REGEXP="${COSIGN_IDENTITY_REGEXP:-https://github.com/${REPO}/}"
 ARCH="$(uname -m)"

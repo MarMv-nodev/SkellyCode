@@ -5,7 +5,7 @@
   "description": "Adaptive-scale polyglot codebase graph & architectural navigation engine (6 orthogonal tools, local-first SQLite WAL/FTS5, Tree-sitter, zero-egress)",
   "version": "0.1.0",
   "repository": {
-    "url": "https://github.com/MarMV/skellycode",
+    "url": "https://github.com/MarMv-nodev/SkellyCode",
     "source": "github"
   },
   "packages": [
