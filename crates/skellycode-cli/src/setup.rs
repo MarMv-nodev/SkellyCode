@@ -913,4 +913,48 @@ mod tests {
         let co = fs::read_to_string(repo.join(".github/CODEOWNERS")).unwrap();
         assert!(co.contains("/.skellycode/") && co.contains("/AGENTS.md"));
     }
+
+    #[test]
+    fn distribution_manifests_and_mcp_registry_are_consistent_and_script_free() {
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+
+        // 1. Official MCP Registry `server.json`
+        let server: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(ws_root.join("server.json")).unwrap()).unwrap();
+        assert_eq!(server["version"].as_str(), Some(pkg_ver));
+        assert_eq!(server["packages"][0]["registryType"].as_str(), Some("npm"));
+        assert_eq!(server["packages"][0]["identifier"].as_str(), Some("@skellycode/cli"));
+        assert_eq!(server["packages"][0]["transport"]["type"].as_str(), Some("stdio"));
+
+        // 2. Native npm CLI package (`@skellycode/cli`) — zero install scripts, matching mcpName
+        let cli_pkg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(ws_root.join("npm/cli/package.json")).unwrap()).unwrap();
+        assert_eq!(cli_pkg["version"].as_str(), Some(pkg_ver));
+        assert_eq!(cli_pkg["mcpName"].as_str(), server["name"].as_str());
+        assert!(cli_pkg.get("scripts").is_none(), "npm/cli/package.json must not define postinstall/install scripts");
+
+        let opt_deps = cli_pkg["optionalDependencies"].as_object().unwrap();
+        assert_eq!(opt_deps.len(), 6);
+        for slug in [
+            "linux-x64-musl", "linux-arm64-musl", "darwin-arm64",
+            "darwin-x64", "win32-x64-msvc", "win32-arm64-msvc",
+        ] {
+            let pkg_name = format!("@skellycode/cli-{slug}");
+            assert_eq!(opt_deps.get(&pkg_name).and_then(|v| v.as_str()), Some(pkg_ver));
+            let plat: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(ws_root.join("npm/platforms").join(slug).join("package.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(plat["name"].as_str(), Some(pkg_name.as_str()));
+            assert_eq!(plat["version"].as_str(), Some(pkg_ver));
+            assert!(plat.get("scripts").is_none());
+        }
+
+        // 3. cargo-dist & cargo-binstall include `aarch64-pc-windows-msvc`
+        let root_toml = fs::read_to_string(ws_root.join("Cargo.toml")).unwrap();
+        assert!(root_toml.contains("aarch64-pc-windows-msvc"));
+        let cli_toml = fs::read_to_string(ws_root.join("crates/skellycode-cli/Cargo.toml")).unwrap();
+        assert!(cli_toml.contains("[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]"));
+    }
 }

@@ -1,0 +1,9 @@
+{
+  "name": "@skellycode/cli-linux-x64-musl",
+  "version": "0.1.0",
+  "description": "Prebuilt static Linux x64 (musl) binary for SkellyCode",
+  "license": "MIT OR Apache-2.0",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "files": ["bin/"]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "@skellycode/cli-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt macOS arm64 binary for SkellyCode",
+  "license": "MIT OR Apache-2.0",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "files": ["bin/"]
+}
