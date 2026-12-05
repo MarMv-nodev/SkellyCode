@@ -424,7 +424,7 @@ pub fn search_on(paths: &ProjectPaths, store: &mut SkellyStore, query: &str, sco
     let hits = if allow_file_vectors && should_activate_embeddings(tier, &cfg.embeddings) {
         match LocalEmbedder::load_cached_only_cached(DEFAULT_LOCAL_MODEL)? {
             Some(emb) => {
-                store.sync_semantic_card_embeddings(&emb)?;
+                store.sync_semantic_card_embeddings(emb.as_ref())?;
                 let wants_tests = query.to_ascii_lowercase().contains("test");
                 match emb.embed_batch(&[query.to_string()]).first() {
                     Some(q_vec) => {

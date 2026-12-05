@@ -4,7 +4,7 @@
 //! `skellycode models prefetch`, which verifies immutable commit SHA + streaming SHA-256 against
 //! a pinned manifest and allows only `tokenizer.json` and `*.safetensors` (no pickle/RCE formats).
 
-use crate::fs_sec::{create_dir_all_private, harden_file_mode_private};
+use crate::fs_sec::{atomic_write_private, create_dir_all_private, harden_file_mode_private};
 use crate::identity::base_cache_dir;
 use crate::model::{ScaleTier, SearchHit};
 use anyhow::{Context, Result, bail};
@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_LOCAL_MODEL: &str = "minishlab/potion-base-8M";
@@ -261,6 +261,319 @@ pub fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
+/// Pure-Rust IEEE-754 half-precision (`f16`) to `f32` converter (normal, subnormal, zero, Inf/NaN).
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+    let out_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut f = frac;
+            let mut e = 127u32 - 14;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x03ff;
+            sign | (e << 23) | (f << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+pub fn decode_f16_blob(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        .collect()
+}
+
+/// Symmetric absmax `f32` -> `i8` quantization (4x smaller than `f32`).
+pub fn quantize_f32_to_i8(v: &[f32]) -> (Vec<i8>, f32) {
+    let max_abs = v.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+    if max_abs <= 1e-12 {
+        return (vec![0i8; v.len()], 0.0);
+    }
+    let scale = max_abs / 127.0;
+    let inv = 1.0 / scale;
+    let codes = v
+        .iter()
+        .map(|&x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (codes, scale)
+}
+
+/// Fast dot product between an L2-normalized `f32` query and a quantized `i8` vector.
+#[inline]
+pub fn dot_f32_i8(q: &[f32], qv: &[i8], scale: f32) -> f32 {
+    if q.len() != qv.len() || scale <= 0.0 {
+        return 0.0;
+    }
+    let mut acc = 0.0f32;
+    for (&a, &b) in q.iter().zip(qv) {
+        acc += a * (b as f32);
+    }
+    acc * scale
+}
+
+/// 1-bit sign quantization packed into `u64` words (32x smaller than `f32`).
+pub fn quantize_f32_to_binary(v: &[f32]) -> Vec<u64> {
+    let words = v.len().div_ceil(64);
+    let mut out = vec![0u64; words];
+    for (i, &x) in v.iter().enumerate() {
+        if x >= 0.0 {
+            out[i / 64] |= 1u64 << (i % 64);
+        }
+    }
+    out
+}
+
+/// Cosine similarity approximation from Hamming distance on 1-bit binary-quantized vectors.
+pub fn binary_cosine_approx(a: &[u64], b: &[u64], dims: usize) -> f32 {
+    if dims == 0 || a.len() != b.len() {
+        return 0.0;
+    }
+    let hamming: u32 = a.iter().zip(b).map(|(&x, &y)| (x ^ y).count_ones()).sum();
+    1.0 - 2.0 * (hamming as f32 / dims as f32)
+}
+
+/// Pluggable embedding backend trait (local CPU safetensors, loopback Ollama/vLLM, or custom providers).
+pub trait Embedder: Send + Sync {
+    fn model_id(&self) -> &str;
+    fn dims(&self) -> usize;
+    fn embed_one(&self, text: &str) -> Vec<f32>;
+    fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        texts.iter().map(|t| self.embed_one(t)).collect()
+    }
+}
+
+/// Compact quantized `int8` sidecar vector index (`vectors.q8`, `0600`) for fast low-RAM semantic search.
+#[derive(Debug, Clone)]
+pub struct QuantizedVectorEntry {
+    pub entity_id: String,
+    pub path: String,
+    pub is_test: bool,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuantizedVectorIndex {
+    pub model_id: String,
+    pub dims: usize,
+    pub entries: Vec<QuantizedVectorEntry>,
+    pub codes: Vec<i8>,
+}
+
+const Q8_MAGIC: &[u8; 4] = b"SKQ8";
+const Q8_VERSION: u32 = 1;
+
+impl QuantizedVectorIndex {
+    pub fn new(model_id: impl Into<String>, dims: usize) -> Self {
+        Self { model_id: model_id.into(), dims, entries: Vec::new(), codes: Vec::new() }
+    }
+
+    pub fn push(&mut self, entity_id: String, path: String, is_test: bool, vec: &[f32]) {
+        if vec.len() != self.dims {
+            return;
+        }
+        let (q, scale) = quantize_f32_to_i8(vec);
+        self.entries.push(QuantizedVectorEntry { entity_id, path, is_test, scale });
+        self.codes.extend_from_slice(&q);
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        let mut buf = Vec::with_capacity(64 + self.codes.len() + self.entries.len() * 48);
+        buf.extend_from_slice(Q8_MAGIC);
+        buf.extend_from_slice(&Q8_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(self.dims as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        let mid = self.model_id.as_bytes();
+        buf.extend_from_slice(&(mid.len() as u32).to_le_bytes());
+        buf.extend_from_slice(mid);
+        for e in &self.entries {
+            let idb = e.entity_id.as_bytes();
+            let pb = e.path.as_bytes();
+            buf.extend_from_slice(&(idb.len() as u32).to_le_bytes());
+            buf.extend_from_slice(idb);
+            buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+            buf.extend_from_slice(pb);
+            buf.push(u8::from(e.is_test));
+            buf.extend_from_slice(&e.scale.to_le_bytes());
+        }
+        buf.extend(self.codes.iter().map(|&b| b as u8));
+        atomic_write_private(path, &buf)
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let raw = fs::read(path).with_context(|| format!("failed reading quantized vector index {}", path.display()))?;
+        let mut pos = 0usize;
+        let read_slice = |p: &mut usize, n: usize| -> Result<&[u8]> {
+            let end = p.checked_add(n).context("q8 index offset overflow")?;
+            let s = raw.get(*p..end).context("truncated q8 vector index")?;
+            *p = end;
+            Ok(s)
+        };
+        let magic = read_slice(&mut pos, 4)?;
+        if magic != Q8_MAGIC {
+            bail!("invalid quantized vector index magic");
+        }
+        let ver = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?);
+        if ver != Q8_VERSION {
+            bail!("unsupported quantized vector index version {ver}");
+        }
+        let dims = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
+        let count = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
+        let mid_len = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
+        let model_id = std::str::from_utf8(read_slice(&mut pos, mid_len)?)?.to_string();
+
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id_len = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
+            let entity_id = std::str::from_utf8(read_slice(&mut pos, id_len)?)?.to_string();
+            let p_len = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
+            let e_path = std::str::from_utf8(read_slice(&mut pos, p_len)?)?.to_string();
+            let is_test = read_slice(&mut pos, 1)?[0] != 0;
+            let scale = f32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?);
+            entries.push(QuantizedVectorEntry { entity_id, path: e_path, is_test, scale });
+        }
+        let codes_len = count.checked_mul(dims).context("q8 codes length overflow")?;
+        let code_bytes = read_slice(&mut pos, codes_len)?;
+        let codes: Vec<i8> = code_bytes.iter().map(|&b| b as i8).collect();
+        Ok(Self { model_id, dims, entries, codes })
+    }
+
+    pub fn search(&self, query_vec: &[f32], scope: Option<&str>, wants_tests: bool, limit: usize) -> Vec<(String, f32)> {
+        if query_vec.len() != self.dims || self.dims == 0 {
+            return Vec::new();
+        }
+        let mut q = query_vec.to_vec();
+        l2_normalize(&mut q);
+        let scope_prefix = scope.map(|s| s.trim_start_matches("./"));
+        let mut scored = Vec::with_capacity(self.entries.len().min(limit * 4));
+        for (i, e) in self.entries.iter().enumerate() {
+            if let Some(pref) = scope_prefix
+                && !e.path.starts_with(pref)
+            {
+                continue;
+            }
+            let slice = &self.codes[i * self.dims..(i + 1) * self.dims];
+            let mut sim = dot_f32_i8(&q, slice, e.scale);
+            if !wants_tests && e.is_test {
+                sim *= 0.35;
+            }
+            if sim > 0.08 {
+                scored.push((e.entity_id.clone(), sim));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(limit);
+        scored
+    }
+}
+
+/// Opt-in HTTP embedding provider (Ollama, vLLM, or OpenAI-compatible `/v1/embeddings`).
+/// Enforces zero-egress guardrails: fails closed in offline mode and restricts to loopback unless `allow_remote = true`.
+#[derive(Debug, Clone)]
+pub struct HttpLocalEmbedder {
+    endpoint: String,
+    model_id: String,
+    dims: usize,
+}
+
+impl HttpLocalEmbedder {
+    pub fn new(endpoint: &str, model_id: &str, dims: usize, allow_remote: bool) -> Result<Self> {
+        if is_offline_mode() {
+            bail!("offline mode enabled (SKELLYCODE_OFFLINE / HF_HUB_OFFLINE): refusing HTTP embedding provider");
+        }
+        let trimmed = endpoint.trim();
+        let low = trimmed.to_ascii_lowercase();
+        let is_loopback = low.starts_with("http://127.0.0.1:")
+            || low.starts_with("http://127.0.0.1/")
+            || low.starts_with("http://localhost:")
+            || low.starts_with("http://localhost/")
+            || low.starts_with("http://[::1]:");
+        if !is_loopback {
+            if !allow_remote {
+                bail!("HTTP embedder endpoint '{trimmed}' is non-loopback; pass allow_remote=true with https:// to opt in");
+            }
+            if !low.starts_with("https://") {
+                bail!("remote HTTP embedder endpoint '{trimmed}' must use https://");
+            }
+        }
+        Ok(Self { endpoint: trimmed.to_string(), model_id: model_id.to_string(), dims })
+    }
+}
+
+impl Embedder for HttpLocalEmbedder {
+    fn model_id(&self) -> &str { &self.model_id }
+    fn dims(&self) -> usize { self.dims }
+
+    fn embed_one(&self, text: &str) -> Vec<f32> {
+        self.embed_batch(&[text.to_string()])
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| vec![0.0; self.dims])
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        if texts.is_empty() || is_offline_mode() {
+            return vec![vec![0.0; self.dims]; texts.len()];
+        }
+        let payload = serde_json::json!({ "model": self.model_id, "input": texts }).to_string();
+        let Ok(mut child) = Command::new("curl")
+            .args(["-fsS", "--max-time", "10", "-H", "Content-Type: application/json", "-X", "POST", "--data-binary", "@-", &self.endpoint])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return vec![vec![0.0; self.dims]; texts.len()];
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        let Ok(out) = child.wait_with_output() else {
+            return vec![vec![0.0; self.dims]; texts.len()];
+        };
+        if !out.status.success() {
+            return vec![vec![0.0; self.dims]; texts.len()];
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return vec![vec![0.0; self.dims]; texts.len()];
+        };
+        let mut result = Vec::with_capacity(texts.len());
+        if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
+            for item in data {
+                if let Some(arr) = item.get("embedding").and_then(|v| v.as_array()) {
+                    let mut v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    l2_normalize(&mut v);
+                    result.push(v);
+                }
+            }
+        } else if let Some(embs) = val.get("embeddings").and_then(|v| v.as_array()) {
+            for item in embs {
+                if let Some(arr) = item.as_array() {
+                    let mut v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    l2_normalize(&mut v);
+                    result.push(v);
+                }
+            }
+        }
+        while result.len() < texts.len() {
+            result.push(vec![0.0; self.dims]);
+        }
+        result.truncate(texts.len());
+        result
+    }
+}
+
 pub fn l2_normalize(vec: &mut [f32]) {
     let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm > 1e-12 { for v in vec { *v /= norm; } }
@@ -439,7 +752,11 @@ impl LocalEmbedder {
         let hdr: serde_json::Value = serde_json::from_slice(&raw[8..data_start]).context("invalid safetensors JSON header")?;
         let emb = hdr.get("embeddings").context("safetensors missing `embeddings` tensor")?;
         let dtype = emb.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
-        if dtype != "F32" { bail!("unsupported embeddings dtype '{dtype}' (expected F32)"); }
+        let elem_bytes: usize = match dtype {
+            "F32" => 4,
+            "F16" => 2,
+            other => bail!("unsupported embeddings dtype '{other}' (expected F32 or F16)"),
+        };
         let shape = emb.get("shape").and_then(|v| v.as_array()).filter(|a| a.len() == 2).context("expected 2D embeddings tensor")?;
         let (vocab_size, dims) = (shape[0].as_u64().context("vocab_size")? as usize, shape[1].as_u64().context("dims")? as usize);
         let offs = emb.get("data_offsets").and_then(|v| v.as_array()).context("missing data_offsets")?;
@@ -447,10 +764,11 @@ impl LocalEmbedder {
         let start = data_start.checked_add(s).context("safetensors start offset overflow")?;
         let end = data_start.checked_add(e).context("safetensors end offset overflow")?;
         let slice = raw.get(start..end).context("safetensors data_offsets out of bounds")?;
-        let expected_len = vocab_size.checked_mul(dims).and_then(|n| n.checked_mul(4)).context("embeddings byte length overflow")?;
+        let expected_len = vocab_size.checked_mul(dims).and_then(|n| n.checked_mul(elem_bytes)).context("embeddings byte length overflow")?;
         if slice.len() != expected_len { bail!("embeddings byte length mismatch"); }
+        let weights = if dtype == "F16" { decode_f16_blob(slice) } else { decode_f32_blob(slice) };
 
-        Ok(Self { model_id: model_id.into(), vocab, subword_prefix, unk_id, dims, vocab_size, weights: decode_f32_blob(slice) })
+        Ok(Self { model_id: model_id.into(), vocab, subword_prefix, unk_id, dims, vocab_size, weights })
     }
 
     pub fn dims(&self) -> usize { self.dims }
@@ -495,6 +813,13 @@ impl LocalEmbedder {
     pub fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
         texts.iter().map(|t| self.embed_one(t)).collect()
     }
+}
+
+impl Embedder for LocalEmbedder {
+    fn model_id(&self) -> &str { &self.model_id }
+    fn dims(&self) -> usize { self.dims }
+    fn embed_one(&self, text: &str) -> Vec<f32> { LocalEmbedder::embed_one(self, text) }
+    fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> { LocalEmbedder::embed_batch(self, texts) }
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {
@@ -707,5 +1032,102 @@ mod tests {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
         }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let frac = ((bits >> 13) & 0x03ff) as u16;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exp as u16) << 10) | frac
+        }
+    }
+
+    #[test]
+    fn loads_f16_safetensors_and_implements_embedder_trait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tok = serde_json::json!({"model":{"type":"WordPiece","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"grass":1,"foliage":2,"vehicle":3}}});
+        atomic_write(&tmp.path().join("tokenizer.json"), tok.to_string().as_bytes()).unwrap();
+        let rows: [[f32; 4]; 4] = [[0., 0., 0., 1.], [0.95, 0.3, 0., 0.], [0.92, 0.38, 0., 0.], [0., 0., 1., 0.]];
+        let tensor: Vec<u8> = rows
+            .into_iter()
+            .flatten()
+            .flat_map(|x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let hdr = serde_json::json!({"embeddings":{"dtype":"F16","shape":[4,4],"data_offsets":[0,tensor.len()]}}).to_string();
+        let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(hdr.as_bytes());
+        bytes.extend_from_slice(&tensor);
+        atomic_write(&tmp.path().join("model.safetensors"), &bytes).unwrap();
+
+        let emb = LocalEmbedder::load_from_dir("test-f16", tmp.path()).unwrap();
+        let dyn_emb: &dyn Embedder = &emb;
+        assert_eq!(dyn_emb.model_id(), "test-f16");
+        assert_eq!(dyn_emb.dims(), 4);
+        let vg = dyn_emb.embed_one("grass");
+        let vf = dyn_emb.embed_one("foliage");
+        let vv = dyn_emb.embed_one("vehicle");
+        assert!(cosine_similarity(&vg, &vf) > 0.95);
+        assert!(cosine_similarity(&vg, &vv) < 0.1);
+    }
+
+    #[test]
+    fn quantized_int8_and_binary_vector_index_preserves_ranking_and_private_perms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v_a = [0.95f32, 0.30, 0.05, -0.05];
+        let v_b = [-0.10f32, 0.05, 0.98, 0.15];
+        let q = [0.94f32, 0.33, 0.02, -0.04];
+
+        let (qa, sa) = quantize_f32_to_i8(&v_a);
+        let (qb, sb) = quantize_f32_to_i8(&v_b);
+        assert!(dot_f32_i8(&q, &qa, sa) > dot_f32_i8(&q, &qb, sb) + 0.5);
+
+        let ba = quantize_f32_to_binary(&v_a);
+        let bb = quantize_f32_to_binary(&v_b);
+        let bq = quantize_f32_to_binary(&q);
+        assert!(binary_cosine_approx(&bq, &ba, 4) > binary_cosine_approx(&bq, &bb, 4));
+
+        let mut idx = QuantizedVectorIndex::new("mock-q8", 4);
+        idx.push("file:src/payments.rs".into(), "src/payments.rs".into(), false, &v_a);
+        idx.push("file:src/rendering.rs".into(), "src/rendering.rs".into(), false, &v_b);
+        let p = tmp.path().join("vectors.q8");
+        idx.save_to_file(&p).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "vectors.q8 must be owner-only 0600");
+        }
+
+        let loaded = QuantizedVectorIndex::load_from_file(&p).unwrap();
+        let hits = loaded.search(&q, None, false, 2);
+        assert_eq!(hits[0].0, "file:src/payments.rs");
+    }
+
+    #[test]
+    fn http_local_embedder_enforces_loopback_and_offline_guardrails() {
+        let _guard = EMB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+            std::env::remove_var("HF_HUB_OFFLINE");
+        }
+        // Loopback succeeds
+        assert!(HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false).is_ok());
+        // Remote HTTP rejected even with allow_remote=true
+        assert!(HttpLocalEmbedder::new("http://example.com/v1/embeddings", "nomic", 8, true).is_err());
+        // Remote HTTPS rejected unless allow_remote=true
+        assert!(HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, false).is_err());
+        assert!(HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, true).is_ok());
+
+        // Offline mode fails closed even for loopback
+        unsafe { std::env::set_var("SKELLYCODE_OFFLINE", "1"); }
+        assert!(HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false).is_err());
+        unsafe { std::env::remove_var("SKELLYCODE_OFFLINE"); }
     }
 }

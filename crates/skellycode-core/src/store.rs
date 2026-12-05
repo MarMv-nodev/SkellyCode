@@ -408,11 +408,13 @@ impl SkellyStore {
                 "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE path=?1) OR (dst_id IN (SELECT id FROM nodes WHERE path=?1) AND kind='configures' AND src_id LIKE 'chan:%')"
             )?;
             let mut del_fts = tx.prepare_cached("DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE path=?1)")?;
+            let mut del_tri = tx.prepare_cached("DELETE FROM search_trigram WHERE rowid IN (SELECT rowid FROM nodes WHERE path=?1)")?;
             let mut del_nodes = tx.prepare_cached("DELETE FROM nodes WHERE path=?1")?;
             let mut del_files = tx.prepare_cached("DELETE FROM files WHERE path=?1")?;
             for &p in existing_dirty {
                 del_edges.execute(params![p])?;
                 del_fts.execute(params![p])?;
+                del_tri.execute(params![p])?;
                 del_nodes.execute(params![p])?;
                 del_files.execute(params![p])?;
             }
@@ -435,6 +437,9 @@ impl SkellyStore {
             let mut fs = tx.prepare_cached(
                 "INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
             )?;
+            let mut ts = tx.prepare_cached(
+                "INSERT OR REPLACE INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)"
+            )?;
             let mut name_buf = String::with_capacity(128);
             for n in nodes {
                 let sn = short_sym_name(&n.name);
@@ -447,6 +452,7 @@ impl SkellyStore {
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                 let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
                 fs.execute(params![rowid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
+                ts.execute(params![rowid, n.id, n.name, n.path, n.signature])?;
             }
         }
         if !edges.is_empty() {
@@ -476,6 +482,9 @@ impl SkellyStore {
             let mut fs = tx.prepare_cached(
                 "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
             )?;
+            let mut ts = tx.prepare_cached(
+                "INSERT INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)"
+            )?;
             let mut seen_ids = HashSet::with_capacity(nodes.len());
             let mut name_buf = String::with_capacity(128);
             let mut rid = 1i64;
@@ -488,6 +497,7 @@ impl SkellyStore {
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                 let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
                 fs.execute(params![rid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
+                ts.execute(params![rid, n.id, n.name, n.path, n.signature])?;
                 rid += 1;
             }
         }
@@ -527,6 +537,9 @@ impl SkellyStore {
             let mut fs = tx.prepare_cached(
                 "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
             )?;
+            let mut ts = tx.prepare_cached(
+                "INSERT INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)"
+            )?;
             let mut seen_chunk_ids: HashSet<&str> = HashSet::with_capacity(nodes.len());
             let mut name_buf = String::with_capacity(128);
             for n in nodes {
@@ -541,6 +554,7 @@ impl SkellyStore {
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                 let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
                 fs.execute(params![rid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
+                ts.execute(params![rid, n.id, n.name, n.path, n.signature])?;
             }
         }
         if !edges.is_empty() {
@@ -848,6 +862,138 @@ impl SkellyStore {
         if hits.is_empty() || (!has_exact && prod_hits < limit.min(3)) {
             self.run_fts_pass(&or_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
         }
+        // Pass 3: FTS5 trigram substring fallback/boost for mid-token fragments, error codes, and punctuation literals.
+        if ql.chars().count() >= 3
+            && (hits.len() < limit.min(3)
+                || ql.chars().any(|c| matches!(c, '_' | ':' | '/' | '.' | '-')))
+        {
+            if let Ok(sub_hits) = self.search_substring(query, scope, kind, limit) {
+                for h in sub_hits {
+                    if seen.insert(h.id.clone()) {
+                        hits.push(h);
+                    }
+                }
+            }
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Literal substring search powered by SQLite FTS5 `trigram` (finds mid-identifier fragments and error literals).
+    pub fn search_substring(
+        &self,
+        needle: &str,
+        scope: Option<&str>,
+        kind: Option<NodeKind>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let trimmed = needle.trim();
+        if trimmed.chars().count() < 3 {
+            return Ok(Vec::new());
+        }
+        let fts_q = format!("\"{}\"", trimmed.replace('"', "\"\""));
+        let ql = trimmed.to_ascii_lowercase();
+        let kind_f = kind.map(|k| k.as_str());
+        let scope_f = scope.map(|s| format!("{}%", s.trim_start_matches("./")));
+        let cap = (limit.max(1) * 4).min(200) as i64;
+        let wants_tests = ql.contains("test");
+
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+
+        let score_row = |name: &str, path: &str, sig: &str, rank_score: f64, is_test: bool| -> f64 {
+            let nl = name.to_ascii_lowercase();
+            let sl = sig.to_ascii_lowercase();
+            let pl = path.to_ascii_lowercase();
+            let mut s = 2.0 + rank_score;
+            if nl == ql {
+                s += 8.0;
+            } else if nl.contains(&ql) {
+                s += 4.0;
+            } else if sl.contains(&ql) {
+                s += 3.0;
+            } else if pl.contains(&ql) {
+                s += 2.0;
+            }
+            if !wants_tests && is_test {
+                s *= 0.25;
+            }
+            s
+        };
+
+        let mut st = self.conn.prepare_cached(
+            "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, n.rank_score, n.is_test,
+                    a.summary, COALESCE(a.stale,0)
+             FROM (SELECT rowid FROM search_trigram WHERE search_trigram MATCH ?1 LIMIT ?4) t
+             INNER JOIN nodes n ON n.rowid = t.rowid
+             LEFT JOIN annotations_index a ON a.target_id = n.id
+             WHERE (?2 IS NULL OR n.kind = ?2)
+               AND (?3 IS NULL OR n.path LIKE ?3)",
+        )?;
+        for row in st.query_map(params![&fts_q, kind_f, scope_f.as_deref(), cap], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? as u32,
+                r.get::<_, i64>(5)? as u32,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, f64>(8)?,
+                r.get::<_, i64>(9)? != 0,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, i64>(11)? != 0,
+            ))
+        })? {
+            let (id, k, name, path, sl, el, sig, sub, rank, is_test, ann_s, ann_st) = row?;
+            if !seen.insert(id.clone()) { continue; }
+            let score = score_row(&name, &path, &sig, rank, is_test);
+            hits.push(SearchHit {
+                id, kind: k, name, path, start_line: sl, end_line: el, signature: sig,
+                score, subsystem: sub, annotation_summary: ann_s, annotation_stale: ann_st,
+            });
+        }
+
+        if self.base_snapshot_path.is_some() {
+            let mut bst = self.conn.prepare_cached(
+                "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, n.rank_score, n.is_test,
+                        a.summary, COALESCE(a.stale,0)
+                 FROM (SELECT rowid FROM base_snap.search_trigram WHERE search_trigram MATCH ?1 LIMIT ?4) t
+                 INNER JOIN base_snap.nodes n ON n.rowid = t.rowid
+                 LEFT JOIN main.annotations_index a ON a.target_id = n.id
+                 WHERE (?2 IS NULL OR n.kind = ?2)
+                   AND (?3 IS NULL OR n.path LIKE ?3)
+                   AND NOT EXISTS (SELECT 1 FROM main.tombstones tm WHERE tm.path = n.path)
+                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = n.path)",
+            )?;
+            for row in bst.query_map(params![&fts_q, kind_f, scope_f.as_deref(), cap], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? as u32,
+                    r.get::<_, i64>(5)? as u32,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, f64>(8)?,
+                    r.get::<_, i64>(9)? != 0,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, i64>(11)? != 0,
+                ))
+            })? {
+                let (id, k, name, path, sl, el, sig, sub, rank, is_test, ann_s, ann_st) = row?;
+                if !seen.insert(id.clone()) { continue; }
+                let score = score_row(&name, &path, &sig, rank, is_test);
+                hits.push(SearchHit {
+                    id, kind: k, name, path, start_line: sl, end_line: el, signature: sig,
+                    score, subsystem: sub, annotation_summary: ann_s, annotation_stale: ann_st,
+                });
+            }
+        }
+
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         Ok(hits)
@@ -1176,7 +1322,7 @@ impl SkellyStore {
 
     pub fn clear_indexed_graph(&mut self) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch("DELETE FROM edges; DELETE FROM nodes; DELETE FROM files; DELETE FROM search_fts WHERE rowid >= 0; DELETE FROM embeddings;")?;
+        tx.execute_batch("DELETE FROM edges; DELETE FROM nodes; DELETE FROM files; DELETE FROM search_fts WHERE rowid >= 0; DELETE FROM search_trigram WHERE rowid >= 0; DELETE FROM embeddings;")?;
         tx.commit()?;
         Ok(())
     }
@@ -1521,6 +1667,10 @@ impl SkellyStore {
                     if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                     let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
                     fts.execute(params![rowid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)",
+                        params![rowid, n.id, n.name, n.path, n.signature],
+                    )?;
                 }
             }
         }
@@ -1590,7 +1740,40 @@ impl SkellyStore {
         Ok(map)
     }
 
-    pub fn sync_semantic_card_embeddings(&mut self, embedder: &crate::embeddings::LocalEmbedder) -> Result<usize> {
+    pub fn vector_index_path(&self) -> PathBuf {
+        self.db_path.with_file_name("vectors.q8")
+    }
+
+    fn rebuild_quantized_vector_index(&self, model_id: &str, dims: usize) -> Result<()> {
+        let mut idx = crate::embeddings::QuantizedVectorIndex::new(model_id, dims);
+        let mut st = self.conn.prepare_cached(
+            "SELECT e.entity_id, n.path, n.is_test, e.vector
+             FROM embeddings e
+             INNER JOIN nodes n ON n.id = e.entity_id
+             WHERE e.model_id = ?1",
+        )?;
+        for r in st.query_map(params![model_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })? {
+            let (id, path, is_test, blob) = r?;
+            let vec = crate::embeddings::decode_f32_blob(&blob);
+            if vec.len() == dims {
+                idx.push(id, path, is_test, &vec);
+            }
+        }
+        if !idx.entries.is_empty() {
+            idx.save_to_file(&self.vector_index_path())?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_semantic_card_embeddings(&mut self, embedder: &dyn crate::embeddings::Embedder) -> Result<usize> {
+        let model_id = embedder.model_id();
         self.conn.execute("DELETE FROM embeddings WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = embeddings.entity_id AND n.kind = 'file')", [])?;
         let existing: HashMap<String, (String, String)> = self.conn.prepare("SELECT entity_id, model_id, content_hash FROM embeddings")?
             .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<std::result::Result<_, _>>()?;
@@ -1608,7 +1791,7 @@ impl SkellyStore {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
         {
             let (id, path, hash) = r?;
-            if existing.get(&id).is_some_and(|(m, h)| m == &embedder.model_id && h == &hash) { continue; }
+            if existing.get(&id).is_some_and(|(m, h)| m == model_id && h == &hash) { continue; }
             let syms = file_syms.get(&path).map(|v| v.join(" ")).unwrap_or_default();
             let ann_txt = anns.get(&id).map(|a| format!(" {} {}", a.summary, a.tags.join(" "))).unwrap_or_default();
             let card = tokenize_code(&format!("{path} {syms}{ann_txt}")).split_whitespace()
@@ -1616,7 +1799,6 @@ impl SkellyStore {
                 .collect::<Vec<_>>().join(" ");
             pending.push((id, hash, card));
         }
-        if pending.is_empty() { return Ok(0); }
         let mut total = 0usize;
         for chunk in pending.chunks(2000) {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
@@ -1625,16 +1807,27 @@ impl SkellyStore {
             {
                 let mut st = tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES (?1,?2,?3,?4,?5)")?;
                 for ((id, hash, _), vec) in chunk.iter().zip(vectors) {
-                    st.execute(params![id, embedder.model_id, hash, vec.len() as i64, crate::embeddings::encode_f32_blob(&vec)])?;
+                    st.execute(params![id, model_id, hash, vec.len() as i64, crate::embeddings::encode_f32_blob(&vec)])?;
                     total += 1;
                 }
             }
             tx.commit()?;
         }
+        if total > 0 || (!existing.is_empty() && !self.vector_index_path().is_file()) {
+            let _ = self.rebuild_quantized_vector_index(model_id, embedder.dims());
+        }
         Ok(total)
     }
 
     pub fn vector_search(&self, query_vec: &[f32], model_id: &str, scope: Option<&str>, wants_tests: bool, limit: usize) -> Result<Vec<(String, f32)>> {
+        let q8_path = self.vector_index_path();
+        if q8_path.is_file()
+            && let Ok(idx) = crate::embeddings::QuantizedVectorIndex::load_from_file(&q8_path)
+            && idx.model_id == model_id
+            && idx.dims == query_vec.len()
+        {
+            return Ok(idx.search(query_vec, scope, wants_tests, limit));
+        }
         let scope_f = scope.map(|s| format!("{}%", s.trim_start_matches("./")));
         let mut st = self.conn.prepare_cached(
             "SELECT e.entity_id, e.vector, n.is_test
@@ -2408,5 +2601,82 @@ mod tests {
         let store = SkellyStore::open(&db_path).unwrap();
         assert_eq!(store.file_count().unwrap(), 1, "v5->v6 upgrade must preserve existing files/nodes");
         assert!(store.resolve_entity_id("keep_fn").unwrap().is_some());
+    }
+
+    #[test]
+    fn trigram_substring_search_finds_error_literals_and_mid_identifier_fragments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("tri.db")).unwrap();
+        let files = vec![
+            mk_file("src/tls.rs", "rust", "h1"),
+            mk_file("src/net.rs", "rust", "h2"),
+        ];
+        let mut n1 = NodeRecord::simple("sym:src/tls.rs#parse_x509_certificate", NodeKind::Callable, "parse_x509_certificate", "src/tls.rs", "rust", "h1", 0.8, "src");
+        n1.signature = "pub fn parse_x509_certificate(der: &[u8]) -> Result<()>".into();
+        let mut n2 = NodeRecord::simple("sym:src/net.rs#handle_socket", NodeKind::Callable, "handle_socket", "src/net.rs", "rust", "h2", 0.8, "src");
+        n2.signature = "pub fn handle_socket() -> &'static str { ERR_CONN_RESET }".into();
+        let nodes = vec![
+            NodeRecord::simple("file:src/tls.rs", NodeKind::File, "tls.rs", "src/tls.rs", "rust", "h1", 0.5, "src"),
+            n1,
+            NodeRecord::simple("file:src/net.rs", NodeKind::File, "net.rs", "src/net.rs", "rust", "h2", 0.5, "src"),
+            n2,
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+
+        let sub1 = store.search_substring("CONN_RES", None, None, 5).unwrap();
+        assert!(sub1.iter().any(|h| h.name == "handle_socket"), "expected trigram hit for CONN_RES, got: {sub1:?}");
+        let sub2 = store.search("CONN_RES", None, None, 5).unwrap();
+        assert!(sub2.iter().any(|h| h.name == "handle_socket"), "expected unified search hit for CONN_RES, got: {sub2:?}");
+        let sub3 = store.search("x509_cert", None, None, 5).unwrap();
+        assert!(sub3.iter().any(|h| h.name == "parse_x509_certificate"), "expected unified search hit for x509_cert, got: {sub3:?}");
+    }
+
+    #[test]
+    fn sync_embeddings_writes_quantized_q8_sidecar_and_serves_vector_search() {
+        struct MockEmbedder;
+        impl crate::embeddings::Embedder for MockEmbedder {
+            fn model_id(&self) -> &str { "mock-emb-v1" }
+            fn dims(&self) -> usize { 4 }
+            fn embed_one(&self, text: &str) -> Vec<f32> {
+                let mut v = if text.to_ascii_lowercase().contains("payment") {
+                    vec![0.95, 0.30, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 0.95, 0.30]
+                };
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("vec.db")).unwrap();
+        let files = vec![
+            mk_file("src/payments.rs", "rust", "h1"),
+            mk_file("src/graphics.rs", "rust", "h2"),
+        ];
+        let nodes = vec![
+            NodeRecord::simple("file:src/payments.rs", NodeKind::File, "payments.rs", "src/payments.rs", "rust", "h1", 0.8, "src"),
+            NodeRecord::simple("file:src/graphics.rs", NodeKind::File, "graphics.rs", "src/graphics.rs", "rust", "h2", 0.8, "src"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+
+        let emb = MockEmbedder;
+        let synced = store.sync_semantic_card_embeddings(&emb).unwrap();
+        assert_eq!(synced, 2);
+        let q8_path = store.vector_index_path();
+        assert!(q8_path.is_file(), "expected vectors.q8 sidecar at {}", q8_path.display());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&q8_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let q = crate::embeddings::Embedder::embed_one(&emb, "payment");
+        let ranked = store.vector_search(&q, "mock-emb-v1", None, false, 2).unwrap();
+        assert_eq!(ranked[0].0, "file:src/payments.rs");
     }
 }
