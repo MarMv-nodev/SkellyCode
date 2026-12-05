@@ -39,90 +39,35 @@
 
 ---
 
-## 2. Pendientes exactos — Fase 4 (P2: Supply Chain, Gobernanza de Equipos y Benchmarks A/B)
+## 2. Fase 4 (P2: Supply Chain, Gobernanza de Equipos y Benchmarks A/B)
 
 > **Regla general:** consultar los invariantes de [`docs/CONTEXTO.md`](CONTEXTO.md#invariantes-inviolables-no-romper) antes de editar código. Ejecutar en el orden listado abajo (`4.1` → `4.2` → `4.3` → opcional `4.4`), aplicando **TDD estricto** (test rojo → implementación mínima → refactor) y manteniendo 0 warnings.
 
-### [ ] Hito 4.1 — Pipeline CI de Supply Chain y Gobernanza de Dependencias
+### [x] Hito 4.1 — Pipeline CI de Supply Chain y Gobernanza de Dependencias (`8611bf8`, `b7e60aa`)
 
 - **Objetivo:** blindar la compilación multiplataforma, la auditoría de dependencias/licencias y los artefactos de release reproducibles compatibles con `devcontainer-feature/skellycode/install.sh`.
 - **Archivos involucrados:**
-  - Crear `deny.toml` en raíz.
-  - Crear `.github/workflows/ci.yml`.
-  - Crear `.github/workflows/release.yml`.
-  - Alinear `repository` (y URLs de metadatos si aplica) en `Cargo.toml` línea 16 de `https://github.com/MarMV/skellycode` a `https://github.com/MarMv-nodev/SkellyCode`.
-- **Requisitos técnicos:**
-  1. **`deny.toml`:** política `cargo-deny` (formato v2) bloqueando CVEs/vulnerabilidades conocidas (`advisories`), fuentes desconocidas (`sources`) y permitiendo únicamente licencias OSI permisivas compatibles (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0` solo si alguna dependencia transitiva la requiere — verificar contra `Cargo.lock` real).
-  2. **`.github/workflows/ci.yml`:**
-     - Disparadores: `push` a `main` y `pull_request`. Permisos mínimos (`contents: read`).
-     - Matriz multiplataforma: `ubuntu-latest`, `macos-latest`, `windows-latest` con Rust fijado vía `rust-toolchain.toml` (`1.91`).
-     - Pasos por plataforma: `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, validación de `npm/cli/bin/skellycode.js` (`node --check`).
-     - Job de seguridad (`ubuntu-latest`): `cargo-audit` y `cargo-deny check`.
-     - Fijar acciones externas por SHA o versión mayor estable siguiendo buenas prácticas de supply chain.
-  3. **`.github/workflows/release.yml`:**
-     - Disparador: tags `v*` (y `workflow_dispatch` para pruebas). Permisos explícitos (`contents: write`, `id-token: write`, `attestations: write`).
-     - Compilación multiplataforma (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) usando `cargo-auditable` (`cargo auditable build --release --locked`) y flags de reproducibilidad (`RUSTFLAGS="--remap-path-prefix=$PWD=."`).
-     - Generación de `SHA256SUMS` con nombres de archivo compatibles con `devcontainer-feature/skellycode/install.sh`.
-     - Generación de **SBOM** (CycloneDX y/o SPDX) con `cargo-cyclonedx` o `anchore/sbom-action`.
-     - **GitHub Artifact Attestations** (`actions/attest-build-provenance`, SLSA Build Level 3) y firma keyless **Sigstore Cosign** (`cosign sign-blob` generando `.sig` / `.pem` o bundle verificable por `install.sh`).
-- **Criterios de aceptación:**
-  - YAML válidos y coherentes con `rust-toolchain.toml`, `Cargo.toml` y `devcontainer-feature/skellycode/install.sh`.
-  - Si `cargo clippy` detecta cualquier warning existente en el workspace, corregirlo limpiamente sin debilitar lints ni romper los 111 tests.
-  - `Cargo.toml` apunta al repositorio real `https://github.com/MarMv-nodev/SkellyCode`.
+  - `deny.toml` en raíz (formato `cargo-deny` v2 verificado contra `Cargo.lock`).
+  - `docs/ci-workflows/ci.yml` y `docs/ci-workflows/release.yml` (listos para mover con `mkdir -p .github/workflows && git mv docs/ci-workflows/*.yml .github/workflows/` en local porque el token OAuth MCP no tiene scope `workflow`).
+  - `Cargo.toml`, `server.json` y `devcontainer-feature/skellycode/install.sh` alineados a `https://github.com/MarMv-nodev/SkellyCode`.
 
-### [ ] Hito 4.2 — CI Drift Check para equipos (`skellycode check`)
+### [x] Hito 4.2 — CI Drift Check para equipos (`skellycode check`) (`3d79cfd`)
 
 - **Objetivo:** permitir que equipos en PRs auditen automáticamente el *drift* de notas de dominio y referencias rotas **únicamente en los módulos/archivos tocados por el diff**, sin exigir re-anotar todo el repo ni frenar PRs por defecto.
 - **Archivos involucrados:**
-  - `crates/skellycode-core/src/notes.rs` y/o `crates/skellycode-core/src/store.rs` (helpers puros de extracción de referencias citadas en notas y verificación contra nodos existentes).
-  - `crates/skellycode-cli/src/main.rs` (subcomando `Check`).
-  - `crates/skellycode-cli/src/ops.rs` (implementación de `cmd_check`, resolución de `git diff --name-only <range>`, filtrado por rutas tocadas y formateo humano + `--json`).
-- **Requisitos técnicos:**
-  1. **Interfaz CLI:**
-     ```text
-     skellycode check [--root <DIR>] [--ci] [--diff <BASE..HEAD>] [--strict] [--json] [--core-path <PREFIX>]...
-     ```
-     - `--diff <range>`: por defecto autodetecta archivos modificados vía `git diff --name-only <range>` (si se omite en `--ci`, usar `HEAD~1..HEAD` o fallback al diff del working tree si el repo tiene 1 solo commit). Validar que `<range>` no comience con `-` (prevenir inyección de opciones en `git`, igual que `vault.rs`).
-     - `--core-path <PREFIX>` (repetible): cuando se usa con `--strict`, falla solo si el drift/referencia rota afecta a rutas bajo esos prefijos (útil para exigir rigor solo en directorios críticos).
-  2. **Qué audita (acotado al diff):**
-     - Mapea los archivos tocados en el diff a sus nodos `file:*` y sus directorios ancestros `dir:*`.
-     - Detecta notas de dominio `[STALE]` (`is_stale = true`) cuyo `target_id` coincida con esos archivos o directorios ancestros.
-     - Analiza el texto de las notas relevantes (especialmente `.skellycode/domains/*.md`) buscando referencias explícitas a rutas de archivo o símbolos (p. ej. `file:...`, `sym:...`, `dir:...`, o rutas en backticks `` `crates/.../foo.rs` `` / símbolos `foo::bar`) y verifica contra SQLite (`nodes` / `base_snap`) si siguen existiendo; reporta las referencias rotas como `broken_references`.
-     - Aplica sanitización/redacción en salida (nunca filtrar secretos).
-  3. **Modos y códigos de salida:**
-     - **Advisory por defecto:** imprime reporte compacto (o JSON estructurado con `--json`) y devuelve **exit code `0`** incluso si hay hallazgos.
-     - **`--strict`:** devuelve **exit code distinto de `0`** si hay al menos una nota `[STALE]` o referencia rota dentro del alcance (`--core-path` si se pasó, o todo el diff si no).
-  4. **Invariante MCP:** `check` es un subcomando **solo CLI** (NO añadir una 7ª herramienta MCP; preservar el invariante de 6 herramientas estáticas).
-- **Criterios de aceptación (TDD):**
-  - Tests unitarios/integración en `skellycode-core` y `skellycode-cli` cubriendo:
-    1. Repo con diff que edita un archivo bajo un directorio anotado → detecta nota `[STALE]` solo en el módulo tocado e ignora módulos no tocados.
-    2. Nota en `.skellycode/domains/` citando un archivo/símbolo eliminado o renombrado → detecta `broken_references`.
-    3. Modo advisory retorna `Ok`/exit `0`; modo `--strict` falla con error/exit non-zero; `--strict --core-path src/core` ignora drift fuera de `src/core`.
-    4. Rechazo de `--diff` malicioso que empiece con `-` (ej. `--exec=...`).
-    5. Salida `--json` válida y estable.
+  - `crates/skellycode-core/src/drift.rs` y `crates/skellycode-core/src/lib.rs` (`extract_note_references`, `target_ids_for_touched_paths`, `reference_exists` + 3 tests unitarios).
+  - `crates/skellycode-cli/src/check.rs` y `crates/skellycode-cli/src/main.rs` (subcomando CLI-only `Check`, validación anti-inyección en `--diff`, `--ci`, `--strict`, `--core-path`, `--json` + 5 tests TDD paralelos sin `unsafe`).
 
-### [ ] Hito 4.3 — Harness de Evaluación A/B Reproducible (`benchmarks/`)
+### [x] Hito 4.3 — Harness de Evaluación A/B Reproducible (`benchmarks/`) (`9b81d36`)
 
 - **Objetivo:** ofrecer un *harness* reproducible y versionado en `benchmarks/` para medir cuantitativamente el impacto de SkellyCode frente a un baseline sin SkellyCode (**Control**: solo `grep`/`glob`/`read` vs **Treatment**: `+SkellyCode` CLI/MCP).
 - **Archivos involucrados:**
-  - `benchmarks/README.md` (protocolo metodológico, cómo correr smoke offline y benchmarks reales).
-  - `benchmarks/ab_harness.py` (o módulo Python 3 stdlib sin dependencias pesadas) + `benchmarks/suites/` (definiciones declarativas de suites: `swebench_multilingual.json`, `featurebench.json`, `large_repos.json` para repos `>10k` archivos).
-  - `benchmarks/tests/test_ab_harness.py` (tests unitarios ejecutables 100% offline con `python3 -m unittest`).
-- **Requisitos técnicos:**
-  1. **Arquitectura reproducible:**
-     - Ejecuta pares `(Control, Treatment)` por tarea con semilla/configuración fija, registra trazas estructuradas en JSONL y genera un reporte comparativo JSON + Markdown.
-     - **Métricas obligatorias:** `pass_at_1` (tasa de resolución), `input_tokens_per_resolved_task` (media y mediana), `estimated_cost_usd`, `agent_turns` y `total_latency_s`, más deltas porcentuales `Treatment vs Control`.
-     - **Modo `--dry-run` / ejecutor mock offline:** permite validar todo el pipeline de agregación, métricas y renderizado de reportes sin requerir API keys ni red.
-     - **Adaptador CLI/MCP pluggable:** interfaz limpia para conectar agentes reales (`claude`, `codex`, `antigravity` o comando externo configurable) pasando `SKELLYCODE_OFFLINE=1` y cachés temporales aislados.
-- **Criterios de aceptación:**
-  - `python3 -m unittest discover -s benchmarks/tests -v` pasa al 100% offline.
-  - `python3 benchmarks/ab_harness.py --dry-run --suite benchmarks/suites/large_repos.json --out <tmp>` produce JSON y Markdown válidos con todas las métricas obligatorias.
-  - Ningún script del harness requiere secretos hardcodeados ni escribe dentro del repo sin `--out` explícito.
+  - `benchmarks/README.md`, `benchmarks/ab_harness.py`, `benchmarks/suites/{swebench_multilingual,featurebench,large_repos}.json` y `benchmarks/tests/test_ab_harness.py` (5/5 tests offline en verde + smoke `--dry-run` verificado).
 
 ### [ ] Backlog post-Fase 4 — Evolución de embeddings (`embeddings_model` y `SkellyEmbed`)
 
 *(Ejecutar solo después de completar Hitos 4.1–4.3, o dejar listo como siguiente iteración).*
-1. Añadir campo configurable `embeddings_model: Option<String>` en `ProjectConfig` (`crates/skellycode-core/src/notes.rs`, default `DEFAULT_LOCAL_MODEL`) y conectarlo en `embeddings.rs` / `ops.rs` aprovechando el decodificador `F16` ya implementado para soportar `minishlab/potion-code-16M-v2` (31 MB `F16`, CoIR 43.36 híbrido) manteniendo el pinneado SHA-256 fail-closed.
+1. Añadir campo configurable `embeddings_model: Option<String>` en `ProjectConfig` (`crates/skellycode-core/src/notes.rs`, default `DEFAULT_LOCAL_MODEL`) y conectarlo en `embeddings.rs` / `ops.rs` aprovechando el decodificador `F16` ya implementado para soportar `minishlab/potion-code-16M-v2` (31 MB `F16`, CoIR 43.36 híbrido) manteniendo el pinneado SHA-256 fail-closed (requiere pinnear su commit SHA y SHA-256 reales).
 2. Diseñar, destilar y entrenar **`SkellyEmbed`** (`model2vec` + `tokenlearn` a partir de `google/embeddinggemma-2` o base multilingüe ES+EN+Código en ~32–50 MB `F16`) con soporte opcional Unigram, validado con benchmark bilingüe español ↔ código.
 
 ---
@@ -165,6 +110,6 @@ Si continúas este repositorio de forma autónoma (p. ej. desde Gemini conectado
 
 ## 4. Criterios de verificación y mantenimiento
 
-- **Tests:** ejecutar `cargo test --workspace` (base actual: **111 tests**, creciendo con cada hito de Fase 4) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
+- **Tests:** ejecutar `cargo test --workspace` (base anterior: **111 tests**, +8 nuevos tests en Hito 4.2 = **119 tests Rust** + **5 tests Python** en `benchmarks/tests`) con 0 warnings; aplicar TDD estricto en seguridad, bugs, parsers, resolución y persistencia.
 - **Verificación aislada:** probar el binario release con `SKELLYCODE_CACHE_DIR` y `SKELLYCODE_DATA_DIR` temporales antes de modificar rutas en `~`, limpiando temporales al terminar.
 - **Docs vivas:** mantener sincronizados `README.md`, `docs/CONTEXTO.md` y `docs/PLAN.md` tras cada hito o decisión arquitectónica relevante.
