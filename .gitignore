@@ -1,0 +1,42 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Viewer frontend build artifacts
+/viewer/node_modules/
+/viewer/dist/
+npm-debug.log*
+
+# Python bytecode (benchmarks harness)
+__pycache__/
+*.py[cod]
+
+# Local runtime state / generated views / caches
+/.skellycode-local/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+view.html
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Internal agent living docs (local only)
+/docs/CONTEXTO.md
+/docs/PLAN.md

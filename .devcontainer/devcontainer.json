@@ -1,0 +1,8 @@
+{
+  "name": "SkellyCode Dev",
+  "image": "mcr.microsoft.com/devcontainers/rust:1",
+  "mounts": [
+    "source=skellycode-cache-${devcontainerId},target=/home/vscode/.cache/skellycode,type=volume"
+  ],
+  "updateContentCommand": "cargo build --release -p skellycode-cli && ./target/release/skellycode index || true"
+}

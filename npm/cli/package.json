@@ -1,0 +1,29 @@
+{
+  "name": "@skellycode/cli",
+  "version": "0.1.0",
+  "description": "Adaptive-scale polyglot codebase graph & architectural navigation engine for AI coding agents",
+  "mcpName": "io.github.marmv/skellycode",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MarMV/skellycode.git"
+  },
+  "bin": {
+    "skellycode": "bin/skellycode.js"
+  },
+  "files": [
+    "bin/skellycode.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@skellycode/cli-linux-x64-musl": "0.1.0",
+    "@skellycode/cli-linux-arm64-musl": "0.1.0",
+    "@skellycode/cli-darwin-arm64": "0.1.0",
+    "@skellycode/cli-darwin-x64": "0.1.0",
+    "@skellycode/cli-win32-x64-msvc": "0.1.0",
+    "@skellycode/cli-win32-arm64-msvc": "0.1.0"
+  }
+}

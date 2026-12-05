@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for dry-run dispatch (e.g. v0.1.0-rc1)"
+        required: false
+        default: "v0.0.0-dryrun"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: skellycode
+            musl: true
+            cc_env_key: CC_x86_64_unknown_linux_musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            bin: skellycode
+            musl: true
+            cc_env_key: CC_aarch64_unknown_linux_musl
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: skellycode
+            musl: false
+            cc_env_key: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: skellycode
+            musl: false
+            cc_env_key: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: skellycode
+            musl: false
+            cc_env_key: ""
+          - os: macos-15
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: skellycode
+            musl: false
+            cc_env_key: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: skellycode.exe
+            musl: false
+            cc_env_key: ""
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            bin: skellycode.exe
+            musl: false
+            cc_env_key: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl-tools (Linux musl targets)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "${{ matrix.cc_env_key }}=musl-gcc" >> "$GITHUB_ENV"
+
+      - name: Install cargo-auditable
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-auditable
+
+      - name: Build auditable release binary (Unix)
+        if: runner.os != 'Windows'
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=.
+        run: |
+          cargo auditable build --release --locked -p skellycode-cli --target ${{ matrix.target }}
+
+      - name: Build auditable release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=.
+        run: |
+          cargo auditable build --release --locked -p skellycode-cli --target ${{ matrix.target }}
+
+      - name: Package release archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        run: |
+          mkdir -p dist
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          ARCHIVE="dist/skellycode-${{ matrix.target }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C "$(dirname "${BIN}")" "$(basename "${BIN}")"
+
+      - name: Package release archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          $archive = "dist/skellycode-${{ matrix.target }}.zip"
+          Compress-Archive -Path $bin -DestinationPath $archive -Force
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/skellycode-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, SBOM, SLSA Provenance & Cosign
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          LC_ALL=C sha256sum skellycode-*.tar.gz skellycode-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: release-assets/skellycode.cdx.json
+          upload-artifact: false
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: release-assets/skellycode.spdx.json
+          upload-artifact: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS keyless with Sigstore Cosign (bundle compatible with install.sh)
+        working-directory: release-assets
+        run: |
+          cosign sign-blob --yes --bundle SHA256SUMS.bundle SHA256SUMS
+
+      - name: Generate GitHub Artifact Attestations (SLSA Build Level 3)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/skellycode-*.tar.gz
+            release-assets/skellycode-*.zip
+            release-assets/SHA256SUMS
+
+      - name: Upload assembled release bundle (dry-run inspection)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-dryrun
+          path: release-assets/
+
+      - name: Publish GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" release-assets/* \
+            --title "SkellyCode ${TAG}" \
+            --generate-notes

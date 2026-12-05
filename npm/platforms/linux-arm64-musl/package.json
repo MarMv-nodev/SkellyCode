@@ -1,0 +1,9 @@
+{
+  "name": "@skellycode/cli-linux-arm64-musl",
+  "version": "0.1.0",
+  "description": "Prebuilt static Linux arm64 (musl) binary for SkellyCode",
+  "license": "Apache-2.0",
+  "os": ["linux"],
+  "cpu": ["arm64"],
+  "files": ["bin/"]
+}

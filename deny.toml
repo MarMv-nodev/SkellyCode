@@ -1,0 +1,60 @@
+# cargo-deny configuration (format v2)
+# Enforces supply-chain governance: blocks known CVEs, unknown registries/git sources,
+# and restricts dependencies to OSI-approved permissive licenses (+ MPL-2.0 required by
+# transitive `option-ext` via `directories`, verified against Cargo.lock).
+
+[graph]
+all-features = false
+no-default-features = false
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = [
+    # Non-CVE unmaintained notices in transitive dependencies with no drop-in upstream replacement yet.
+    # All security vulnerability CVEs remain strictly denied.
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml_ng (YAML config/Continue parsing); no CVE" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono pulled transitively by rmcp 3.12 and schemars 1.2; no CVE" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    # Required by transitive dependency `option-ext` (via `directories` -> `dirs-sys`).
+    "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

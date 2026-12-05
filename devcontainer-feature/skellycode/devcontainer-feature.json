@@ -1,0 +1,25 @@
+{
+  "id": "skellycode",
+  "version": "0.1.0",
+  "name": "SkellyCode",
+  "description": "Installs the prebuilt static SkellyCode binary for fast agent codebase navigation inside Dev Containers and GitHub Codespaces.",
+  "options": {
+    "version": {
+      "type": "string",
+      "default": "latest",
+      "description": "Release tag to install (e.g. latest or v0.1.0)."
+    },
+    "repo": {
+      "type": "string",
+      "default": "MarMV/skellycode",
+      "description": "GitHub owner/repo hosting SkellyCode releases."
+    }
+  },
+  "mounts": [
+    {
+      "source": "skellycode-cache-${devcontainerId}",
+      "target": "/home/vscode/.cache/skellycode",
+      "type": "volume"
+    }
+  ]
+}

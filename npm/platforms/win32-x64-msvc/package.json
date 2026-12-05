@@ -1,0 +1,9 @@
+{
+  "name": "@skellycode/cli-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "Prebuilt Windows x64 (MSVC) binary for SkellyCode",
+  "license": "Apache-2.0",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "files": ["bin/"]
+}

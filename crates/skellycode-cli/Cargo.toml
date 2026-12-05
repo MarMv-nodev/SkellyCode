@@ -1,0 +1,57 @@
+[package]
+name = "skellycode-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Adaptive-scale polyglot codebase graph & architectural navigation engine for AI coding agents"
+
+[[bin]]
+name = "skellycode"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/skellycode-{ target }{ archive-suffix }"
+bin-dir = "skellycode{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[features]
+default = []
+encrypted-db = ["skellycode-core/encrypted-db"]
+encrypted-db-system-openssl = ["skellycode-core/encrypted-db-system-openssl"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+clap.workspace = true
+constant_time_eq.workspace = true
+skellycode-core = { version = "0.1.0", path = "../skellycode-core" }
+skellycode-graph = { version = "0.1.0", path = "../skellycode-graph" }
+skellycode-parse = { version = "0.1.0", path = "../skellycode-parse" }
+skellycode-view = { version = "0.1.0", path = "../skellycode-view" }
+directories.workspace = true
+dunce.workspace = true
+jsonwebtoken.workspace = true
+notify-debouncer-mini.workspace = true
+rand.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
