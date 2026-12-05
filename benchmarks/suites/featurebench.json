@@ -1,0 +1,42 @@
+{
+  "suite_id": "featurebench",
+  "description": "Cross-subsystem feature wiring and architectural bridge tasks requiring multi-module navigation.",
+  "tasks": [
+    {
+      "task_id": "feature-bridge-01",
+      "repo": "godotengine/godot",
+      "language": "cpp",
+      "approx_files": 4623,
+      "category": "cross_subsystem",
+      "prompt": "Connect VehiclePhysics wheel contact forces to the grass bending uniform channel in the rendering shader pipeline.",
+      "expected_symbols": ["RenderingServer", "PhysicsServer3D"]
+    },
+    {
+      "task_id": "feature-idl-02",
+      "repo": "envoyproxy/envoy",
+      "language": "cpp",
+      "approx_files": 5100,
+      "category": "idl_bridge",
+      "prompt": "Wire a new rate-limit header option from the Protobuf xDS config schema through the HTTP filter factory.",
+      "expected_symbols": ["RateLimitFilter"]
+    },
+    {
+      "task_id": "feature-auth-03",
+      "repo": "supabase/supabase",
+      "language": "typescript",
+      "approx_files": 3400,
+      "category": "cross_subsystem",
+      "prompt": "Trace OAuth scope enforcement from the edge middleware into the Studio API client and server route guards.",
+      "expected_symbols": ["verifyJwt"]
+    },
+    {
+      "task_id": "feature-cli-04",
+      "repo": "astral-sh/ruff",
+      "language": "rust",
+      "approx_files": 2600,
+      "category": "architecture",
+      "prompt": "Add a new diagnostic rule flag from CLI argument parsing through workspace settings down to the AST linter pass.",
+      "expected_symbols": ["LinterSettings"]
+    }
+  ]
+}

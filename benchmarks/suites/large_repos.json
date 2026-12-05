@@ -1,0 +1,42 @@
+{
+  "suite_id": "large_repos",
+  "description": "Institutional-scale repositories (>10k files) measuring token savings and latency under Tier 2 indexing.",
+  "tasks": [
+    {
+      "task_id": "large-vscode-01",
+      "repo": "microsoft/vscode",
+      "language": "typescript",
+      "approx_files": 19500,
+      "category": "large_monorepo",
+      "prompt": "Locate how extension host language server capabilities propagate from workbench contribution registration to the editor quick-fix menu.",
+      "expected_symbols": ["ExtHostLanguageFeatures"]
+    },
+    {
+      "task_id": "large-k8s-02",
+      "repo": "kubernetes/kubernetes",
+      "language": "go",
+      "approx_files": 22522,
+      "category": "large_monorepo",
+      "prompt": "Bridge Pod topology spread constraints from API validation through scheduler scoring plugins.",
+      "expected_symbols": ["PodTopologySpread"]
+    },
+    {
+      "task_id": "large-rust-03",
+      "repo": "rust-lang/rust",
+      "language": "rust",
+      "approx_files": 41833,
+      "category": "large_monorepo",
+      "prompt": "Trace MIR borrow-checker diagnostic emission from region inference error reporting to span suggestion formatting.",
+      "expected_symbols": ["MirBorrowckCtxt"]
+    },
+    {
+      "task_id": "large-chromium-04",
+      "repo": "chromium/chromium",
+      "language": "cpp",
+      "approx_files": 180000,
+      "category": "institutional_scale",
+      "prompt": "Identify the Mojo IPC contract bridging renderer frame navigation requests to browser-side CSP enforcement.",
+      "expected_symbols": ["NavigationRequest"]
+    }
+  ]
+}

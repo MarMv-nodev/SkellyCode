@@ -1,0 +1,51 @@
+{
+  "suite_id": "swebench_multilingual",
+  "description": "Multilingual bug localization and fix tasks spanning Rust, TypeScript, Python, Go, and Java.",
+  "tasks": [
+    {
+      "task_id": "swebench-rust-01",
+      "repo": "rust-lang/cargo",
+      "language": "rust",
+      "approx_files": 2400,
+      "category": "bugfix",
+      "prompt": "Locate workspace feature resolution logic where dev-dependencies leak into release graphs and isolate the root function.",
+      "expected_symbols": ["resolve_features"]
+    },
+    {
+      "task_id": "swebench-ts-02",
+      "repo": "microsoft/TypeScript",
+      "language": "typescript",
+      "approx_files": 4200,
+      "category": "bugfix",
+      "prompt": "Trace NodeNext ESM `.js` import resolution fallback to `.ts` declarations across module resolver entrypoints.",
+      "expected_symbols": ["resolveModuleName"]
+    },
+    {
+      "task_id": "swebench-py-03",
+      "repo": "django/django",
+      "language": "python",
+      "approx_files": 2900,
+      "category": "bugfix",
+      "prompt": "Find how queryset annotations interact with distinct() SQL compilation in the ORM compiler.",
+      "expected_symbols": ["SQLCompiler.as_sql"]
+    },
+    {
+      "task_id": "swebench-go-04",
+      "repo": "prometheus/prometheus",
+      "language": "go",
+      "approx_files": 1800,
+      "category": "bugfix",
+      "prompt": "Trace TSDB compaction head chunk eviction and identify callers holding active block readers.",
+      "expected_symbols": ["DB.compact"]
+    },
+    {
+      "task_id": "swebench-java-05",
+      "repo": "spring-projects/spring-framework",
+      "language": "java",
+      "approx_files": 5800,
+      "category": "bugfix",
+      "prompt": "Locate bean post-processor ordering when `@Transactional` proxies wrap circular dependencies.",
+      "expected_symbols": ["AbstractAutoProxyCreator"]
+    }
+  ]
+}
