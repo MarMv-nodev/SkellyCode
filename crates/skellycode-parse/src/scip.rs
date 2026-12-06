@@ -111,7 +111,10 @@ pub struct ScipIngestStats {
 }
 
 fn normalize_rel(p: &str) -> String {
-    p.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_string()
+    p.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
 }
 
 fn is_local_scip_symbol(sym: &str) -> bool {
@@ -138,7 +141,11 @@ pub fn scip_symbol_short_name(symbol: &str) -> String {
         1 => parts[0].to_string(),
         n => {
             let last = parts[n - 1];
-            if last.contains("::") { last.to_string() } else { format!("{}::{last}", parts[n - 2]) }
+            if last.contains("::") {
+                last.to_string()
+            } else {
+                format!("{}::{last}", parts[n - 2])
+            }
         }
     };
     sanitize_inline_untrusted(&tail)
@@ -182,7 +189,14 @@ fn clean_scip_sig(info: &ScipSymbolInformation) -> String {
         .as_ref()
         .map(|d| d.text.as_str())
         .unwrap_or("");
-    let line: String = raw.lines().next().unwrap_or("").trim().chars().take(4096).collect();
+    let line: String = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(4096)
+        .collect();
     let redacted = sanitize_untrusted_text(&redact_sensitive(&line));
     redacted.chars().take(120).collect()
 }
@@ -190,7 +204,11 @@ fn clean_scip_sig(info: &ScipSymbolInformation) -> String {
 fn external_node_id(scip_sym: &str) -> String {
     let short = scip_symbol_short_name(scip_sym);
     let h = blake3::hash(scip_sym.as_bytes()).to_hex();
-    let safe_short: String = short.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '-')).take(48).collect();
+    let safe_short: String = short
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+        .take(48)
+        .collect();
     if safe_short.is_empty() {
         format!("ext:scip:{}", &h[..12])
     } else {
@@ -213,9 +231,15 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
     // Pass 1a: map all definitions in documents to existing Tree-sitter nodes (or synthesize clean nodes).
     for doc in &index.documents {
         let rel = normalize_rel(&doc.relative_path);
-        if rel.is_empty() { continue; }
+        if rel.is_empty() {
+            continue;
+        }
         let subsystem = subsystem_of(&rel, false);
-        let lang = if doc.language.is_empty() { "scip".to_string() } else { doc.language.to_ascii_lowercase() };
+        let lang = if doc.language.is_empty() {
+            "scip".to_string()
+        } else {
+            doc.language.to_ascii_lowercase()
+        };
         let sym_info_map: HashMap<&str, &ScipSymbolInformation> =
             doc.symbols.iter().map(|s| (s.symbol.as_str(), s)).collect();
         let existing_syms = existing_by_path.get(&rel);
@@ -237,9 +261,14 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
             let matched = existing_syms.and_then(|list| {
                 let syms = || list.iter().filter(|(id, _, _, _)| !id.starts_with("file:"));
                 syms()
-                    .find(|(_, n, esl, _)| *esl == sl && (n == &short || n.rsplit("::").next() == Some(leaf)))
+                    .find(|(_, n, esl, _)| {
+                        *esl == sl && (n == &short || n.rsplit("::").next() == Some(leaf))
+                    })
                     .or_else(|| syms().find(|(_, _, esl, _)| *esl == sl))
-                    .or_else(|| syms().find(|(_, n, _, _)| n == &short || n.rsplit("::").next() == Some(leaf)))
+                    .or_else(|| {
+                        syms()
+                            .find(|(_, n, _, _)| n == &short || n.rsplit("::").next() == Some(leaf))
+                    })
                     .map(|(id, _, _, _)| id.clone())
             });
 
@@ -249,8 +278,18 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
                 let id = format!("sym:{rel}#{short}");
                 if seen_new_nodes.insert(id.clone()) {
                     let nk = infer_scip_node_kind(&occ.symbol, info.map(|i| i.kind).unwrap_or(0));
-                    let is_test = (occ.symbol_roles & ROLE_TEST) != 0 || is_test_entity(&rel, nk.as_str(), &short);
-                    let mut rec = NodeRecord::simple(&id, nk, &short, &rel, &lang, "", if is_test { 0.25 } else { 0.65 }, &subsystem);
+                    let is_test = (occ.symbol_roles & ROLE_TEST) != 0
+                        || is_test_entity(&rel, nk.as_str(), &short);
+                    let mut rec = NodeRecord::simple(
+                        &id,
+                        nk,
+                        &short,
+                        &rel,
+                        &lang,
+                        "",
+                        if is_test { 0.25 } else { 0.65 },
+                        &subsystem,
+                    );
                     rec.start_line = sl;
                     rec.end_line = el;
                     rec.is_test = is_test;
@@ -263,8 +302,13 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
                 id
             };
 
-            sym_to_node_id.entry(occ.symbol.clone()).or_insert_with(|| node_id.clone());
-            doc_def_spans.entry(rel.clone()).or_default().push((sl, el, node_id));
+            sym_to_node_id
+                .entry(occ.symbol.clone())
+                .or_insert_with(|| node_id.clone());
+            doc_def_spans
+                .entry(rel.clone())
+                .or_default()
+                .push((sl, el, node_id));
         }
 
         // Also register any document symbols declared only in `doc.symbols`.
@@ -278,12 +322,17 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
                 scip_symbol_short_name(&info.symbol)
             };
             let id = existing_syms
-                .and_then(|list| list.iter().find(|(_, n, _, _)| n == &short).map(|(id, _, _, _)| id.clone()))
+                .and_then(|list| {
+                    list.iter()
+                        .find(|(_, n, _, _)| n == &short)
+                        .map(|(id, _, _, _)| id.clone())
+                })
                 .unwrap_or_else(|| {
                     let nid = format!("sym:{rel}#{short}");
                     if seen_new_nodes.insert(nid.clone()) {
                         let nk = infer_scip_node_kind(&info.symbol, info.kind);
-                        let mut rec = NodeRecord::simple(&nid, nk, &short, &rel, &lang, "", 0.65, &subsystem);
+                        let mut rec =
+                            NodeRecord::simple(&nid, nk, &short, &rel, &lang, "", 0.65, &subsystem);
                         rec.signature = clean_scip_sig(info);
                         rec.doc = clean_scip_doc(&info.documentation);
                         new_nodes.push(rec);
@@ -308,7 +357,16 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
         };
         if seen_new_nodes.insert(id.clone()) {
             let nk = infer_scip_node_kind(&ext.symbol, ext.kind);
-            let mut rec = NodeRecord::simple(&id, nk, &short, "external/scip", "scip", "", 0.5, "external/scip");
+            let mut rec = NodeRecord::simple(
+                &id,
+                nk,
+                &short,
+                "external/scip",
+                "scip",
+                "",
+                0.5,
+                "external/scip",
+            );
             rec.signature = clean_scip_sig(ext);
             rec.doc = clean_scip_doc(&ext.documentation);
             new_nodes.push(rec);
@@ -328,20 +386,31 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
 
     for doc in &index.documents {
         let rel = normalize_rel(&doc.relative_path);
-        if rel.is_empty() { continue; }
+        if rel.is_empty() {
+            continue;
+        }
         let file_id = format!("file:{rel}");
 
         // Relationships (Implements / Extends)
         for info in &doc.symbols {
-            let Some(src_id) = sym_to_node_id.get(&info.symbol).cloned() else { continue };
+            let Some(src_id) = sym_to_node_id.get(&info.symbol).cloned() else {
+                continue;
+            };
             for rel_edge in &info.relationships {
-                if is_local_scip_symbol(&rel_edge.symbol) { continue; }
+                if is_local_scip_symbol(&rel_edge.symbol) {
+                    continue;
+                }
                 let dst_id = sym_to_node_id
                     .get(&rel_edge.symbol)
                     .cloned()
                     .unwrap_or_else(|| external_node_id(&rel_edge.symbol));
                 if rel_edge.is_implementation {
-                    push_edge(src_id.clone(), dst_id.clone(), EdgeKind::Implements, "scip:implements");
+                    push_edge(
+                        src_id.clone(),
+                        dst_id.clone(),
+                        EdgeKind::Implements,
+                        "scip:implements",
+                    );
                 }
                 if rel_edge.is_type_definition || rel_edge.is_definition {
                     push_edge(src_id.clone(), dst_id, EdgeKind::Extends, "scip:type_def");
@@ -356,7 +425,9 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
             if (occ.symbol_roles & ROLE_DEFINITION) != 0 || is_local_scip_symbol(&occ.symbol) {
                 continue;
             }
-            let Some(dst_id) = sym_to_node_id.get(&occ.symbol).cloned() else { continue };
+            let Some(dst_id) = sym_to_node_id.get(&occ.symbol).cloned() else {
+                continue;
+            };
             let line = occ_start_line(occ);
             let src_id = spans
                 .and_then(|list| {
@@ -368,7 +439,9 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
                 .or_else(|| {
                     ts_spans.and_then(|list| {
                         list.iter()
-                            .filter(|(id, _, sl, el)| !id.starts_with("file:") && line >= *sl && line <= *el)
+                            .filter(|(id, _, sl, el)| {
+                                !id.starts_with("file:") && line >= *sl && line <= *el
+                            })
                             .min_by_key(|(_, _, sl, el)| el.saturating_sub(*sl))
                             .map(|(id, _, _, _)| id.clone())
                     })
@@ -417,7 +490,11 @@ mod tests {
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::write(repo.join("src/service.rs"), "pub trait PaymentGateway {}\npub struct StripeGateway {}\npub fn charge_card() { let _ = 1; }\n").unwrap();
-        fs::write(repo.join("src/checkout.rs"), "pub fn run_checkout() {\n    let _ = 2;\n}\n").unwrap();
+        fs::write(
+            repo.join("src/checkout.rs"),
+            "pub fn run_checkout() {\n    let _ = 2;\n}\n",
+        )
+        .unwrap();
 
         let id = resolve_project_identity(&repo).unwrap();
         let paths = resolve_project_paths(&id).unwrap();
@@ -425,25 +502,51 @@ mod tests {
         index_repository(&id, &paths, &mut store).unwrap();
 
         let scip = ScipIndex {
-            metadata: Some(ScipMetadata { version: 0, project_root: "file:///repo".into() }),
+            metadata: Some(ScipMetadata {
+                version: 0,
+                project_root: "file:///repo".into(),
+            }),
             documents: vec![
                 ScipDocument {
                     relative_path: "src/service.rs".into(),
                     language: "rust".into(),
                     text: String::new(),
                     occurrences: vec![
-                        ScipOccurrence { range: vec![0, 10, 24], symbol: "rust-analyzer cargo app 0.1.0 service/PaymentGateway#".into(), symbol_roles: ROLE_DEFINITION, enclosing_range: vec![0, 0, 0, 27] },
-                        ScipOccurrence { range: vec![1, 11, 24], symbol: "rust-analyzer cargo app 0.1.0 service/StripeGateway#".into(), symbol_roles: ROLE_DEFINITION, enclosing_range: vec![1, 0, 1, 27] },
-                        ScipOccurrence { range: vec![2, 7, 18], symbol: "rust-analyzer cargo app 0.1.0 service/charge_card().".into(), symbol_roles: ROLE_DEFINITION, enclosing_range: vec![2, 0, 2, 35] },
+                        ScipOccurrence {
+                            range: vec![0, 10, 24],
+                            symbol: "rust-analyzer cargo app 0.1.0 service/PaymentGateway#".into(),
+                            symbol_roles: ROLE_DEFINITION,
+                            enclosing_range: vec![0, 0, 0, 27],
+                        },
+                        ScipOccurrence {
+                            range: vec![1, 11, 24],
+                            symbol: "rust-analyzer cargo app 0.1.0 service/StripeGateway#".into(),
+                            symbol_roles: ROLE_DEFINITION,
+                            enclosing_range: vec![1, 0, 1, 27],
+                        },
+                        ScipOccurrence {
+                            range: vec![2, 7, 18],
+                            symbol: "rust-analyzer cargo app 0.1.0 service/charge_card().".into(),
+                            symbol_roles: ROLE_DEFINITION,
+                            enclosing_range: vec![2, 0, 2, 35],
+                        },
                     ],
                     symbols: vec![ScipSymbolInformation {
                         symbol: "rust-analyzer cargo app 0.1.0 service/StripeGateway#".into(),
-                        documentation: vec!["Stripe impl \u{202E}sk_live_1234567890abcdefghijklmnop".into()],
+                        documentation: vec![
+                            "Stripe impl \u{202E}sk_live_1234567890abcdefghijklmnop".into(),
+                        ],
                         relationships: vec![ScipRelationship {
                             symbol: "rust-analyzer cargo app 0.1.0 service/PaymentGateway#".into(),
-                            is_reference: false, is_implementation: true, is_type_definition: false, is_definition: false,
+                            is_reference: false,
+                            is_implementation: true,
+                            is_type_definition: false,
+                            is_definition: false,
                         }],
-                        kind: 7, display_name: "StripeGateway".into(), signature_documentation: None, enclosing_symbol: String::new(),
+                        kind: 7,
+                        display_name: "StripeGateway".into(),
+                        signature_documentation: None,
+                        enclosing_symbol: String::new(),
                     }],
                 },
                 ScipDocument {
@@ -451,20 +554,44 @@ mod tests {
                     language: "rust".into(),
                     text: String::new(),
                     occurrences: vec![
-                        ScipOccurrence { range: vec![0, 7, 19], symbol: "rust-analyzer cargo app 0.1.0 checkout/run_checkout().".into(), symbol_roles: ROLE_DEFINITION, enclosing_range: vec![0, 0, 2, 1] },
+                        ScipOccurrence {
+                            range: vec![0, 7, 19],
+                            symbol: "rust-analyzer cargo app 0.1.0 checkout/run_checkout().".into(),
+                            symbol_roles: ROLE_DEFINITION,
+                            enclosing_range: vec![0, 0, 2, 1],
+                        },
                         // Exact call from run_checkout (line 2 -> 0-indexed 1) to charge_card
-                        ScipOccurrence { range: vec![1, 4, 15], symbol: "rust-analyzer cargo app 0.1.0 service/charge_card().".into(), symbol_roles: 0, enclosing_range: vec![] },
+                        ScipOccurrence {
+                            range: vec![1, 4, 15],
+                            symbol: "rust-analyzer cargo app 0.1.0 service/charge_card().".into(),
+                            symbol_roles: 0,
+                            enclosing_range: vec![],
+                        },
                         // Reference to external SDK symbol
-                        ScipOccurrence { range: vec![1, 16, 22], symbol: "rust-analyzer cargo stripe-sdk 1.0.0 client/ChargeApi#submit().".into(), symbol_roles: 0, enclosing_range: vec![] },
+                        ScipOccurrence {
+                            range: vec![1, 16, 22],
+                            symbol:
+                                "rust-analyzer cargo stripe-sdk 1.0.0 client/ChargeApi#submit()."
+                                    .into(),
+                            symbol_roles: 0,
+                            enclosing_range: vec![],
+                        },
                         // Local symbol must be ignored
-                        ScipOccurrence { range: vec![1, 8, 9], symbol: "local 0".into(), symbol_roles: ROLE_DEFINITION, enclosing_range: vec![] },
+                        ScipOccurrence {
+                            range: vec![1, 8, 9],
+                            symbol: "local 0".into(),
+                            symbol_roles: ROLE_DEFINITION,
+                            enclosing_range: vec![],
+                        },
                     ],
                     symbols: vec![],
                 },
             ],
             external_symbols: vec![ScipSymbolInformation {
                 symbol: "rust-analyzer cargo stripe-sdk 1.0.0 client/ChargeApi#submit().".into(),
-                documentation: vec!["Submit payment with \u{202E}ghp_1234567890abcdefghijklmnopqrstuvwxyz".into()],
+                documentation: vec![
+                    "Submit payment with \u{202E}ghp_1234567890abcdefghijklmnopqrstuvwxyz".into(),
+                ],
                 relationships: vec![],
                 kind: 26,
                 display_name: "ChargeApi::submit".into(),
@@ -477,22 +604,58 @@ mod tests {
         let stats = ingest_scip_bytes(&bytes, &mut store).unwrap();
         assert_eq!(stats.documents, 2);
         assert_eq!(stats.external_symbols, 1);
-        assert!(stats.edges_upserted >= 3, "expected >=3 exact_scip edges, got {stats:?}");
+        assert!(
+            stats.edges_upserted >= 3,
+            "expected >=3 exact_scip edges, got {stats:?}"
+        );
 
         // Verify exact_scip edge from run_checkout -> charge_card and external ChargeApi::submit
-        let trav = store.traverse("run_checkout", TraverseDirection::Outgoing, None, 1, 20).unwrap().unwrap();
-        assert!(trav.items.iter().any(|i| i.name == "charge_card" && i.confidence == "exact_scip"), "got: {:?}", trav.items);
-        assert!(trav.items.iter().any(|i| i.name == "ChargeApi::submit" && i.confidence == "exact_scip"), "got: {:?}", trav.items);
+        let trav = store
+            .traverse("run_checkout", TraverseDirection::Outgoing, None, 1, 20)
+            .unwrap()
+            .unwrap();
+        assert!(
+            trav.items
+                .iter()
+                .any(|i| i.name == "charge_card" && i.confidence == "exact_scip"),
+            "got: {:?}",
+            trav.items
+        );
+        assert!(
+            trav.items
+                .iter()
+                .any(|i| i.name == "ChargeApi::submit" && i.confidence == "exact_scip"),
+            "got: {:?}",
+            trav.items
+        );
 
         // Verify Implements edge StripeGateway -> PaymentGateway
-        let impl_trav = store.traverse("StripeGateway", TraverseDirection::Outgoing, Some(&[EdgeKind::Implements]), 1, 10).unwrap().unwrap();
-        assert!(impl_trav.items.iter().any(|i| i.name == "PaymentGateway" && i.confidence == "exact_scip"));
+        let impl_trav = store
+            .traverse(
+                "StripeGateway",
+                TraverseDirection::Outgoing,
+                Some(&[EdgeKind::Implements]),
+                1,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            impl_trav
+                .items
+                .iter()
+                .any(|i| i.name == "PaymentGateway" && i.confidence == "exact_scip")
+        );
 
         // Verify secrets & BiDi controls in SCIP docs were redacted/stripped
         let hits = store.search("ChargeApi", None, None, 5).unwrap();
         assert!(!hits.is_empty());
         let (nodes, _) = store.export_graph_snapshot().unwrap();
-        assert!(!nodes.iter().any(|n| n.signature.contains("ghp_") || n.name.contains('\u{202E}')));
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| n.signature.contains("ghp_") || n.name.contains('\u{202E}'))
+        );
 
         // Corrupt protobuf must fail closed
         assert!(ingest_scip_bytes(&[0xff, 0xff, 0xff, 0xff, 0xff], &mut store).is_err());

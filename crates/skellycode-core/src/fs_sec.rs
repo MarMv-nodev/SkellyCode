@@ -19,21 +19,29 @@ pub fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         if let Ok(meta) = fs::symlink_metadata(dir) {
             if meta.file_type().is_symlink() {
-                bail!("refusing to use symlink as private directory: {}", dir.display());
+                bail!(
+                    "refusing to use symlink as private directory: {}",
+                    dir.display()
+                );
             }
             if !meta.is_dir() {
-                bail!("expected directory at {}, found non-directory", dir.display());
+                bail!(
+                    "expected directory at {}, found non-directory",
+                    dir.display()
+                );
             }
             let euid = current_euid();
             if meta.uid() != euid {
                 bail!(
                     "refusing to use directory {} owned by uid {} (expected uid {euid})",
-                    dir.display(), meta.uid()
+                    dir.display(),
+                    meta.uid()
                 );
             }
             if (meta.mode() & 0o077) != 0 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                    .with_context(|| format!("failed setting 0700 permissions on {}", dir.display()))?;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                    format!("failed setting 0700 permissions on {}", dir.display())
+                })?;
             }
             return Ok(());
         }
@@ -41,17 +49,29 @@ pub fn ensure_private_owned_dir(dir: &Path) -> Result<()> {
             && !parent.as_os_str().is_empty()
             && !parent.exists()
         {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)
-                .with_context(|| format!("failed creating parent directory {}", parent.display()))?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| {
+                    format!("failed creating parent directory {}", parent.display())
+                })?;
         }
         match fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("failed creating private directory {}", dir.display())),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed creating private directory {}", dir.display())
+                });
+            }
         }
         let meta = fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != current_euid() {
-            bail!("private directory verification failed for {}", dir.display());
+            bail!(
+                "private directory verification failed for {}",
+                dir.display()
+            );
         }
         if (meta.mode() & 0o077) != 0 {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -105,12 +125,18 @@ pub fn read_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("failed stating {}", path.display()))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
-            bail!("refusing to read non-regular or symlink file: {}", path.display());
+            bail!(
+                "refusing to read non-regular or symlink file: {}",
+                path.display()
+            );
         }
     }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("failed opening {} without following symlinks", path.display()))?;
+    let file = opts.open(path).with_context(|| {
+        format!(
+            "failed opening {} without following symlinks",
+            path.display()
+        )
+    })?;
     let meta = file
         .metadata()
         .with_context(|| format!("failed fstat on {}", path.display()))?;
@@ -185,7 +211,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("failed renaming temp file into {}", path.display()));
+        return Err(e)
+            .with_context(|| format!("failed renaming temp file into {}", path.display()));
     }
     Ok(())
 }
@@ -201,7 +228,9 @@ pub fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     let existing_mode = {
         use std::os::unix::fs::PermissionsExt;
-        fs::symlink_metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
     };
     #[cfg(unix)]
     let mode = existing_mode.unwrap_or(0o600);
@@ -227,7 +256,8 @@ pub fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> Result<()> {
         drop(file);
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed renaming temp file into {}", path.display()));
+            return Err(e)
+                .with_context(|| format!("failed renaming temp file into {}", path.display()));
         }
         Ok(())
     }
@@ -280,11 +310,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let priv_dir = tmp.path().join("priv_dir");
         create_dir_all_private(&priv_dir).unwrap();
-        assert_eq!(fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
 
         let f = priv_dir.join("secret.txt");
         atomic_write_private(&f, b"top-secret").unwrap();
-        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let link = tmp.path().join("link_dir");
         std::os::unix::fs::symlink(&priv_dir, &link).unwrap();
@@ -297,6 +333,9 @@ mod tests {
         assert!(read_bounded_no_follow(&f, 4).is_err());
 
         atomic_write_preserving_mode(&f, b"updated").unwrap();
-        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

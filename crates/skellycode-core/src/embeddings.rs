@@ -53,7 +53,10 @@ pub fn builtin_pinned_models() -> Vec<PinnedModelSpec> {
 
 /// Returns the first official built-in pinned model ID, if any.
 pub fn default_local_model_id() -> Option<String> {
-    builtin_pinned_models().into_iter().next().map(|s| s.model_id)
+    builtin_pinned_models()
+        .into_iter()
+        .next()
+        .map(|s| s.model_id)
 }
 
 /// Returns the explicitly configured local semantic model ID (`SKELLYCODE_MODEL_ID`), if any.
@@ -92,11 +95,14 @@ pub fn lookup_pinned_model(model_id: &str) -> Result<Option<PinnedModelSpec>> {
     if let Ok(manifest_path) = std::env::var("SKELLYCODE_MODEL_MANIFEST") {
         let trimmed = manifest_path.trim();
         if !trimmed.is_empty() {
-            let raw = fs::read_to_string(trimmed)
-                .with_context(|| format!("failed reading SKELLYCODE_MODEL_MANIFEST at {trimmed}"))?;
+            let raw = fs::read_to_string(trimmed).with_context(|| {
+                format!("failed reading SKELLYCODE_MODEL_MANIFEST at {trimmed}")
+            })?;
             let specs: Vec<PinnedModelSpec> = if trimmed.ends_with(".toml") {
                 #[derive(Deserialize)]
-                struct TomlManifest { models: Vec<PinnedModelSpec> }
+                struct TomlManifest {
+                    models: Vec<PinnedModelSpec>,
+                }
                 toml::from_str::<TomlManifest>(&raw)
                     .with_context(|| format!("invalid TOML model manifest at {trimmed}"))?
                     .models
@@ -109,12 +115,17 @@ pub fn lookup_pinned_model(model_id: &str) -> Result<Option<PinnedModelSpec>> {
             }
         }
     }
-    Ok(builtin_pinned_models().into_iter().find(|s| s.model_id == model_id))
+    Ok(builtin_pinned_models()
+        .into_iter()
+        .find(|s| s.model_id == model_id))
 }
 
 fn env_is_truthy(key: &str) -> bool {
     std::env::var(key).ok().is_some_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
     })
 }
 
@@ -130,19 +141,31 @@ pub fn validate_artifact_filename(name: &str) -> Result<()> {
     if t == "tokenizer.json" || t.ends_with(".safetensors") {
         return Ok(());
     }
-    bail!("disallowed model artifact format '{name}': only tokenizer.json and *.safetensors are permitted (pickle/executable formats rejected)");
+    bail!(
+        "disallowed model artifact format '{name}': only tokenizer.json and *.safetensors are permitted (pickle/executable formats rejected)"
+    );
 }
 
 fn ensure_no_disallowed_model_files(dir: &Path) -> Result<()> {
-    let Ok(rd) = fs::read_dir(dir) else { return Ok(()); };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
     for entry in rd.flatten() {
         let p = entry.path();
         let meta = fs::symlink_metadata(&p)?;
         if meta.file_type().is_symlink() {
-            bail!("disallowed symlink '{}' found in model directory {}", entry.file_name().to_string_lossy(), dir.display());
+            bail!(
+                "disallowed symlink '{}' found in model directory {}",
+                entry.file_name().to_string_lossy(),
+                dir.display()
+            );
         }
         if !meta.is_file() {
-            bail!("disallowed non-file entry '{}' found in model directory {}", entry.file_name().to_string_lossy(), dir.display());
+            bail!(
+                "disallowed non-file entry '{}' found in model directory {}",
+                entry.file_name().to_string_lossy(),
+                dir.display()
+            );
         }
         let fname = entry.file_name();
         let low = fname.to_string_lossy().to_ascii_lowercase();
@@ -163,12 +186,15 @@ fn ensure_no_disallowed_model_files(dir: &Path) -> Result<()> {
 }
 
 pub fn sha256_file_streaming(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("failed opening {} for SHA-256 verification", path.display()))?;
+    let mut file = File::open(path)
+        .with_context(|| format!("failed opening {} for SHA-256 verification", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
@@ -191,7 +217,10 @@ pub fn verify_model_dir_against_spec(dir: &Path, spec: &PinnedModelSpec) -> Resu
         if let Some(expected_sz) = art.size_bytes {
             let actual_sz = fs::metadata(&p)?.len();
             if actual_sz != expected_sz {
-                bail!("size mismatch for {}: expected {expected_sz} bytes, got {actual_sz} bytes", p.display());
+                bail!(
+                    "size mismatch for {}: expected {expected_sz} bytes, got {actual_sz} bytes",
+                    p.display()
+                );
             }
         }
         let actual_sha = sha256_file_streaming(&p)?;
@@ -199,7 +228,9 @@ pub fn verify_model_dir_against_spec(dir: &Path, spec: &PinnedModelSpec) -> Resu
         if !constant_time_eq::constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
             bail!(
                 "SHA-256 verification failed for {} (expected {}, got {})",
-                p.display(), expected_sha, actual_sha
+                p.display(),
+                expected_sha,
+                actual_sha
             );
         }
     }
@@ -207,7 +238,16 @@ pub fn verify_model_dir_against_spec(dir: &Path, spec: &PinnedModelSpec) -> Resu
 }
 
 fn model_slug(model_id: &str) -> String {
-    model_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect()
+    model_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 pub fn resolve_model_dir(model_id: &str) -> Result<PathBuf> {
@@ -238,7 +278,9 @@ fn is_strict_loopback_http_url(trimmed: &str) -> bool {
         return false;
     }
     let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((h, tail)) = after_open.split_once(']') else { return false; };
+        let Some((h, tail)) = after_open.split_once(']') else {
+            return false;
+        };
         if tail.is_empty() {
             (h, None)
         } else if let Some(p) = tail.strip_prefix(':') {
@@ -256,7 +298,10 @@ fn is_strict_loopback_http_url(trimmed: &str) -> bool {
     {
         return false;
     }
-    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
 }
 
 fn validate_model_base_url(raw: &str) -> Result<String> {
@@ -268,13 +313,19 @@ fn validate_model_base_url(raw: &str) -> Result<String> {
         || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        bail!("unsafe model base URL '{}': invalid characters or userinfo", crate::identity::strip_url_credentials(raw));
+        bail!(
+            "unsafe model base URL '{}': invalid characters or userinfo",
+            crate::identity::strip_url_credentials(raw)
+        );
     }
     let low = trimmed.to_ascii_lowercase();
     if low.starts_with("https://") || is_strict_loopback_http_url(trimmed) {
         return Ok(trimmed.to_string());
     }
-    bail!("unsafe model base URL '{}': only https:// (or loopback http:// for local mirrors/tests) is allowed", crate::identity::strip_url_credentials(raw));
+    bail!(
+        "unsafe model base URL '{}': only https:// (or loopback http:// for local mirrors/tests) is allowed",
+        crate::identity::strip_url_credentials(raw)
+    );
 }
 
 fn validate_model_id_and_sha(model_id: &str, commit_sha: &str) -> Result<()> {
@@ -282,7 +333,8 @@ fn validate_model_id_and_sha(model_id: &str, commit_sha: &str) -> Result<()> {
         !s.is_empty()
             && s != "."
             && s != ".."
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
     let parts: Vec<&str> = model_id.split('/').collect();
     if !(1..=2).contains(&parts.len()) || !parts.iter().all(|p| valid_seg(p)) {
@@ -295,35 +347,69 @@ fn validate_model_id_and_sha(model_id: &str, commit_sha: &str) -> Result<()> {
 }
 
 fn download_and_verify_atomic(
-    url: &str, dest: &Path, expected_sha256: &str, expected_size: Option<u64>, ca_bundle: Option<&Path>,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+    ca_bundle: Option<&Path>,
 ) -> Result<()> {
-    if let Some(p) = dest.parent() { create_dir_all_private(p)?; }
-    let fname = dest.file_name().and_then(|n| n.to_str()).unwrap_or("artifact");
+    if let Some(p) = dest.parent() {
+        create_dir_all_private(p)?;
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
     let tmp = dest.with_file_name(format!(".{fname}.{}.download.tmp", ulid::Ulid::generate()));
     let _ = fs::remove_file(&tmp);
 
     let safe_url_label = crate::identity::strip_url_credentials(url);
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "300"]);
+    cmd.args([
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "300",
+    ]);
     if url.to_ascii_lowercase().starts_with("https://") {
-        cmd.args(["--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https"]);
+        cmd.args([
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+        ]);
     } else {
         cmd.args(["--max-redirs", "0", "--proto", "=http"]);
     }
     if let Some(ca) = ca_bundle {
         cmd.arg("--cacert").arg(ca);
     }
-    let out = cmd.arg("-o").arg(&tmp).arg("--").arg(url)
-        .output().context("failed to execute `curl` to download embedding model")?;
+    let out = cmd
+        .arg("-o")
+        .arg(&tmp)
+        .arg("--")
+        .arg(url)
+        .output()
+        .context("failed to execute `curl` to download embedding model")?;
     if !out.status.success() {
         let _ = fs::remove_file(&tmp);
-        bail!("failed downloading {safe_url_label}: {}", crate::redact::redact_sensitive(String::from_utf8_lossy(&out.stderr).trim()));
+        bail!(
+            "failed downloading {safe_url_label}: {}",
+            crate::redact::redact_sensitive(String::from_utf8_lossy(&out.stderr).trim())
+        );
     }
     if let Some(exp_sz) = expected_size {
         let got_sz = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         if got_sz != exp_sz {
             let _ = fs::remove_file(&tmp);
-            bail!("downloaded size mismatch for {safe_url_label}: expected {exp_sz} bytes, got {got_sz} bytes");
+            bail!(
+                "downloaded size mismatch for {safe_url_label}: expected {exp_sz} bytes, got {got_sz} bytes"
+            );
         }
     }
     let got_sha = match sha256_file_streaming(&tmp) {
@@ -336,7 +422,9 @@ fn download_and_verify_atomic(
     let exp_sha = expected_sha256.trim().to_ascii_lowercase();
     if !constant_time_eq::constant_time_eq(got_sha.as_bytes(), exp_sha.as_bytes()) {
         let _ = fs::remove_file(&tmp);
-        bail!("SHA-256 verification failed for {safe_url_label}: expected {exp_sha}, got {got_sha}");
+        bail!(
+            "SHA-256 verification failed for {safe_url_label}: expected {exp_sha}, got {got_sha}"
+        );
     }
     harden_file_mode_private(&tmp);
     fs::rename(&tmp, dest)?;
@@ -351,14 +439,21 @@ pub fn should_activate_embeddings(tier: ScaleTier, policy: &str) -> bool {
     }
 }
 
-pub fn models_cache_dir() -> Result<PathBuf> { Ok(base_cache_dir()?.join("models")) }
+pub fn models_cache_dir() -> Result<PathBuf> {
+    Ok(base_cache_dir()?.join("models"))
+}
 
 pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
     vec.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 pub fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
-    bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
 }
 
 /// Pure-Rust IEEE-754 half-precision (`f16`) to `f32` converter (normal, subnormal, zero, Inf/NaN).
@@ -478,7 +573,12 @@ const Q8_VERSION: u32 = 1;
 
 impl QuantizedVectorIndex {
     pub fn new(model_id: impl Into<String>, dims: usize) -> Self {
-        Self { model_id: model_id.into(), dims, entries: Vec::new(), codes: Vec::new() }
+        Self {
+            model_id: model_id.into(),
+            dims,
+            entries: Vec::new(),
+            codes: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, entity_id: String, path: String, is_test: bool, vec: &[f32]) {
@@ -486,7 +586,12 @@ impl QuantizedVectorIndex {
             return;
         }
         let (q, scale) = quantize_f32_to_i8(vec);
-        self.entries.push(QuantizedVectorEntry { entity_id, path, is_test, scale });
+        self.entries.push(QuantizedVectorEntry {
+            entity_id,
+            path,
+            is_test,
+            scale,
+        });
         self.codes.extend_from_slice(&q);
     }
 
@@ -515,7 +620,8 @@ impl QuantizedVectorIndex {
 
     /// Reads only the header `(model_id, dims, count)` from `vectors.q8` without deserializing entries or codes.
     pub fn read_header(path: &Path) -> Result<(String, usize, usize)> {
-        let mut f = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
+        let mut f =
+            File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
         let mut hdr = [0u8; 20];
         f.read_exact(&mut hdr).context("truncated q8 header")?;
         if &hdr[0..4] != Q8_MAGIC {
@@ -575,12 +681,24 @@ impl QuantizedVectorIndex {
             let e_path = std::str::from_utf8(read_slice(&mut pos, p_len)?)?.to_string();
             let is_test = read_slice(&mut pos, 1)?[0] != 0;
             let scale = f32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?);
-            entries.push(QuantizedVectorEntry { entity_id, path: e_path, is_test, scale });
+            entries.push(QuantizedVectorEntry {
+                entity_id,
+                path: e_path,
+                is_test,
+                scale,
+            });
         }
-        let codes_len = count.checked_mul(dims).context("q8 codes length overflow")?;
+        let codes_len = count
+            .checked_mul(dims)
+            .context("q8 codes length overflow")?;
         let code_bytes = read_slice(&mut pos, codes_len)?;
         let codes: Vec<i8> = code_bytes.iter().map(|&b| b as i8).collect();
-        Ok(Self { model_id, dims, entries, codes })
+        Ok(Self {
+            model_id,
+            dims,
+            entries,
+            codes,
+        })
     }
 
     /// Process-wide cached loader keyed by `(path, mtime_nanos, len)` (bounded to 4 entries).
@@ -589,7 +707,9 @@ impl QuantizedVectorIndex {
         type CacheEntry = (CacheKey, Arc<QuantizedVectorIndex>);
         static Q8_CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
         let meta = fs::symlink_metadata(path)?;
-        let mtime = meta.modified().ok()
+        let mtime = meta
+            .modified()
+            .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
@@ -611,7 +731,13 @@ impl QuantizedVectorIndex {
         Ok(loaded)
     }
 
-    pub fn search(&self, query_vec: &[f32], scope: Option<&str>, wants_tests: bool, limit: usize) -> Vec<(String, f32)> {
+    pub fn search(
+        &self,
+        query_vec: &[f32],
+        scope: Option<&str>,
+        wants_tests: bool,
+        limit: usize,
+    ) -> Vec<(String, f32)> {
         if query_vec.len() != self.dims || self.dims == 0 || limit == 0 {
             return Vec::new();
         }
@@ -651,7 +777,9 @@ impl QuantizedVectorIndex {
         if top.len() < limit {
             top.sort_by(|a, b| b.1.total_cmp(&a.1));
         }
-        top.into_iter().map(|(i, sim)| (self.entries[i].entity_id.clone(), sim)).collect()
+        top.into_iter()
+            .map(|(i, sim)| (self.entries[i].entity_id.clone(), sim))
+            .collect()
     }
 }
 
@@ -667,7 +795,9 @@ pub struct HttpLocalEmbedder {
 impl HttpLocalEmbedder {
     pub fn new(endpoint: &str, model_id: &str, dims: usize, allow_remote: bool) -> Result<Self> {
         if is_offline_mode() {
-            bail!("offline mode enabled (SKELLYCODE_OFFLINE / HF_HUB_OFFLINE): refusing HTTP embedding provider");
+            bail!(
+                "offline mode enabled (SKELLYCODE_OFFLINE / HF_HUB_OFFLINE): refusing HTTP embedding provider"
+            );
         }
         let trimmed = endpoint.trim();
         if trimmed.contains('@')
@@ -680,19 +810,29 @@ impl HttpLocalEmbedder {
         let is_loopback = is_strict_loopback_http_url(trimmed);
         if !is_loopback {
             if !allow_remote {
-                bail!("HTTP embedder endpoint '{trimmed}' is non-loopback; pass allow_remote=true with https:// to opt in");
+                bail!(
+                    "HTTP embedder endpoint '{trimmed}' is non-loopback; pass allow_remote=true with https:// to opt in"
+                );
             }
             if !low.starts_with("https://") {
                 bail!("remote HTTP embedder endpoint '{trimmed}' must use https://");
             }
         }
-        Ok(Self { endpoint: trimmed.to_string(), model_id: model_id.to_string(), dims })
+        Ok(Self {
+            endpoint: trimmed.to_string(),
+            model_id: model_id.to_string(),
+            dims,
+        })
     }
 }
 
 impl Embedder for HttpLocalEmbedder {
-    fn model_id(&self) -> &str { &self.model_id }
-    fn dims(&self) -> usize { self.dims }
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn dims(&self) -> usize {
+        self.dims
+    }
 
     fn embed_one(&self, text: &str) -> Vec<f32> {
         self.embed_batch(&[text.to_string()])
@@ -706,7 +846,11 @@ impl Embedder for HttpLocalEmbedder {
             return vec![vec![0.0; self.dims]; texts.len()];
         }
         let payload = serde_json::json!({ "model": self.model_id, "input": texts }).to_string();
-        let proto = if self.endpoint.to_ascii_lowercase().starts_with("https://") { "=https" } else { "=http" };
+        let proto = if self.endpoint.to_ascii_lowercase().starts_with("https://") {
+            "=https"
+        } else {
+            "=http"
+        };
         let Ok(mut child) = Command::new("curl")
             .args([
                 "-fsS",
@@ -748,7 +892,10 @@ impl Embedder for HttpLocalEmbedder {
         if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
             for item in data {
                 if let Some(arr) = item.get("embedding").and_then(|v| v.as_array()) {
-                    let mut v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    let mut v: Vec<f32> = arr
+                        .iter()
+                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                        .collect();
                     if v.len() == self.dims {
                         l2_normalize(&mut v);
                         result.push(v);
@@ -758,7 +905,10 @@ impl Embedder for HttpLocalEmbedder {
         } else if let Some(embs) = val.get("embeddings").and_then(|v| v.as_array()) {
             for item in embs {
                 if let Some(arr) = item.as_array() {
-                    let mut v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    let mut v: Vec<f32> = arr
+                        .iter()
+                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                        .collect();
                     if v.len() == self.dims {
                         l2_normalize(&mut v);
                         result.push(v);
@@ -776,20 +926,32 @@ impl Embedder for HttpLocalEmbedder {
 
 pub fn l2_normalize(vec: &mut [f32]) {
     let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 1e-12 { for v in vec { *v /= norm; } }
+    if norm > 1e-12 {
+        for v in vec {
+            *v /= norm;
+        }
+    }
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() { return 0.0; }
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
     let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
-    for (&x, &y) in a.iter().zip(b) { dot += x * y; na += x * x; nb += y * y; }
+    for (&x, &y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
     let denom = na.sqrt() * nb.sqrt();
     if denom > 1e-12 { dot / denom } else { 0.0 }
 }
 
 /// Zero-allocation cosine similarity directly over little-endian `f32` SQLite BLOBs.
 pub fn cosine_similarity_le_bytes(a: &[f32], blob: &[u8]) -> f32 {
-    if blob.len() != a.len() * 4 || a.is_empty() { return 0.0; }
+    if blob.len() != a.len() * 4 || a.is_empty() {
+        return 0.0;
+    }
     let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
     for (&x, &chunk) in a.iter().zip(blob.as_chunks::<4>().0.iter()) {
         let y = f32::from_le_bytes(chunk);
@@ -802,16 +964,23 @@ pub fn cosine_similarity_le_bytes(a: &[f32], blob: &[u8]) -> f32 {
 }
 
 pub fn rrf_fuse_hits(
-    bm25_hits: Vec<SearchHit>, vec_ranked: &[(String, f32)],
-    extra_lookup: impl Fn(&str) -> Option<SearchHit>, limit: usize,
+    bm25_hits: Vec<SearchHit>,
+    vec_ranked: &[(String, f32)],
+    extra_lookup: impl Fn(&str) -> Option<SearchHit>,
+    limit: usize,
 ) -> Vec<SearchHit> {
-    let (mut scores, mut map) = (HashMap::<String, f64>::new(), HashMap::<String, SearchHit>::new());
+    let (mut scores, mut map) = (
+        HashMap::<String, f64>::new(),
+        HashMap::<String, SearchHit>::new(),
+    );
     for (r, hit) in bm25_hits.into_iter().enumerate() {
         *scores.entry(hit.id.clone()).or_default() += 1.0 / (RRF_K + r as f64 + 1.0);
         map.insert(hit.id.clone(), hit);
     }
     for (r, (id, sim)) in vec_ranked.iter().enumerate() {
-        if *sim <= 0.08 { continue; }
+        if *sim <= 0.08 {
+            continue;
+        }
         *scores.entry(id.clone()).or_default() += 1.0 / (RRF_K + r as f64 + 1.0);
         if !map.contains_key(id)
             && let Some(h) = extra_lookup(id)
@@ -819,7 +988,13 @@ pub fn rrf_fuse_hits(
             map.insert(id.clone(), h);
         }
     }
-    let mut fused: Vec<SearchHit> = map.into_values().map(|mut h| { h.score = scores[&h.id]; h }).collect();
+    let mut fused: Vec<SearchHit> = map
+        .into_values()
+        .map(|mut h| {
+            h.score = scores[&h.id];
+            h
+        })
+        .collect();
     fused.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     fused.truncate(limit);
     fused
@@ -834,8 +1009,13 @@ enum WeightStorage {
 /// Pure-Rust static safetensors embedding engine (WordPiece tokenizer + F32/F16 lookup table).
 #[derive(Debug)]
 pub struct LocalEmbedder {
-    pub model_id: String, vocab: HashMap<String, usize>, subword_prefix: String,
-    unk_id: Option<usize>, dims: usize, vocab_size: usize, weights: WeightStorage,
+    pub model_id: String,
+    vocab: HashMap<String, usize>,
+    subword_prefix: String,
+    unk_id: Option<usize>,
+    dims: usize,
+    vocab_size: usize,
+    weights: WeightStorage,
 }
 
 impl LocalEmbedder {
@@ -861,7 +1041,12 @@ impl LocalEmbedder {
         let dir = resolve_model_dir(model_id)?;
         let key = (dir, model_id.to_string());
         let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Some((_, existing)) = cache.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| k == &key) {
+        if let Some((_, existing)) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, _)| k == &key)
+        {
             return Ok(Some(Arc::clone(existing)));
         }
         let Some(loaded) = Self::load_cached_only(model_id)? else {
@@ -894,16 +1079,24 @@ impl LocalEmbedder {
                 validate_artifact_filename(&art.filename)?;
                 let src = src_dir.join(&art.filename);
                 if !src.is_file() {
-                    bail!("missing required artifact {} in {}", art.filename, src_dir.display());
+                    bail!(
+                        "missing required artifact {} in {}",
+                        art.filename,
+                        src_dir.display()
+                    );
                 }
                 let dst = dir.join(&art.filename);
                 let tmp = dst.with_extension("copy.tmp");
-                fs::copy(&src, &tmp).with_context(|| format!("failed copying {} to cache", src.display()))?;
+                fs::copy(&src, &tmp)
+                    .with_context(|| format!("failed copying {} to cache", src.display()))?;
                 let got_sha = sha256_file_streaming(&tmp)?;
                 let exp_sha = art.sha256.trim().to_ascii_lowercase();
                 if !constant_time_eq::constant_time_eq(got_sha.as_bytes(), exp_sha.as_bytes()) {
                     let _ = fs::remove_file(&tmp);
-                    bail!("SHA-256 verification failed for {}: expected {exp_sha}, got {got_sha}", src.display());
+                    bail!(
+                        "SHA-256 verification failed for {}: expected {exp_sha}, got {got_sha}",
+                        src.display()
+                    );
                 }
                 harden_file_mode_private(&tmp);
                 fs::rename(&tmp, &dst)?;
@@ -919,8 +1112,14 @@ impl LocalEmbedder {
             );
         }
 
-        let env_base = std::env::var("SKELLYCODE_MODEL_BASE_URL").ok().filter(|s| !s.trim().is_empty());
-        let base_raw = opts.base_url.as_deref().or(env_base.as_deref()).unwrap_or("https://huggingface.co");
+        let env_base = std::env::var("SKELLYCODE_MODEL_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let base_raw = opts
+            .base_url
+            .as_deref()
+            .or(env_base.as_deref())
+            .unwrap_or("https://huggingface.co");
         let base_url = validate_model_base_url(base_raw)?;
         validate_model_id_and_sha(model_id, &spec.commit_sha)?;
         let env_ca = std::env::var("SKELLYCODE_CA_BUNDLE")
@@ -935,11 +1134,17 @@ impl LocalEmbedder {
             validate_artifact_filename(&art.filename)?;
             let dest = dir.join(&art.filename);
             let already_valid = dest.is_file()
-                && sha256_file_streaming(&dest)
-                    .ok()
-                    .is_some_and(|h| constant_time_eq::constant_time_eq(h.as_bytes(), art.sha256.trim().to_ascii_lowercase().as_bytes()));
+                && sha256_file_streaming(&dest).ok().is_some_and(|h| {
+                    constant_time_eq::constant_time_eq(
+                        h.as_bytes(),
+                        art.sha256.trim().to_ascii_lowercase().as_bytes(),
+                    )
+                });
             if !already_valid {
-                let url = format!("{base_url}/{model_id}/resolve/{}/{}", spec.commit_sha, art.filename);
+                let url = format!(
+                    "{base_url}/{model_id}/resolve/{}/{}",
+                    spec.commit_sha, art.filename
+                );
                 download_and_verify_atomic(&url, &dest, &art.sha256, art.size_bytes, ca_bundle)?;
             }
         }
@@ -952,55 +1157,120 @@ impl LocalEmbedder {
         const MAX_TOKENIZER_BYTES: u64 = 64 * 1024 * 1024;
         const MAX_SAFETENSORS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         ensure_no_disallowed_model_files(dir)?;
-        let tok_raw = crate::fs_sec::read_to_string_bounded_no_follow(&dir.join("tokenizer.json"), MAX_TOKENIZER_BYTES)
-            .context("failed reading tokenizer.json")?;
-        let tok: serde_json::Value = serde_json::from_str(&tok_raw).context("invalid tokenizer.json")?;
-        let model_obj = tok.get("model").context("tokenizer.json missing `model` object")?;
-        let subword_prefix = model_obj.get("continuing_subword_prefix").and_then(|v| v.as_str()).unwrap_or("##").to_string();
-        let vocab_obj = model_obj.get("vocab").and_then(|v| v.as_object()).context("unsupported tokenizer.json vocab format")?;
-        let vocab: HashMap<String, usize> = vocab_obj.iter().filter_map(|(k, v)| v.as_u64().map(|id| (k.clone(), id as usize))).collect();
+        let tok_raw = crate::fs_sec::read_to_string_bounded_no_follow(
+            &dir.join("tokenizer.json"),
+            MAX_TOKENIZER_BYTES,
+        )
+        .context("failed reading tokenizer.json")?;
+        let tok: serde_json::Value =
+            serde_json::from_str(&tok_raw).context("invalid tokenizer.json")?;
+        let model_obj = tok
+            .get("model")
+            .context("tokenizer.json missing `model` object")?;
+        let subword_prefix = model_obj
+            .get("continuing_subword_prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or("##")
+            .to_string();
+        let vocab_obj = model_obj
+            .get("vocab")
+            .and_then(|v| v.as_object())
+            .context("unsupported tokenizer.json vocab format")?;
+        let vocab: HashMap<String, usize> = vocab_obj
+            .iter()
+            .filter_map(|(k, v)| v.as_u64().map(|id| (k.clone(), id as usize)))
+            .collect();
         let unk_id = vocab.get("[UNK]").copied();
 
         let st_path = dir.join("model.safetensors");
         let mut st_file = File::open(&st_path).context("failed opening model.safetensors")?;
-        let file_len = st_file.metadata().context("failed stating model.safetensors")?.len();
-        if file_len < 16 { bail!("corrupt model.safetensors (too small)"); }
-        if file_len > MAX_SAFETENSORS_BYTES { bail!("model.safetensors exceeds 2 GiB safety limit"); }
+        let file_len = st_file
+            .metadata()
+            .context("failed stating model.safetensors")?
+            .len();
+        if file_len < 16 {
+            bail!("corrupt model.safetensors (too small)");
+        }
+        if file_len > MAX_SAFETENSORS_BYTES {
+            bail!("model.safetensors exceeds 2 GiB safety limit");
+        }
         let mut hdr_len_bytes = [0u8; 8];
-        st_file.read_exact(&mut hdr_len_bytes).context("failed reading safetensors header length")?;
+        st_file
+            .read_exact(&mut hdr_len_bytes)
+            .context("failed reading safetensors header length")?;
         let hdr_len_u64 = u64::from_le_bytes(hdr_len_bytes);
         if hdr_len_u64 > MAX_SAFETENSORS_HEADER_BYTES as u64 {
             bail!("corrupt model.safetensors (header exceeds 10 MiB safety limit)");
         }
         let hdr_len = usize::try_from(hdr_len_u64).context("safetensors header length overflow")?;
-        let data_start = 8u64.checked_add(hdr_len_u64).context("safetensors header overflow")?;
-        if data_start > file_len { bail!("corrupt model.safetensors (header exceeds file size)"); }
+        let data_start = 8u64
+            .checked_add(hdr_len_u64)
+            .context("safetensors header overflow")?;
+        if data_start > file_len {
+            bail!("corrupt model.safetensors (header exceeds file size)");
+        }
         let mut hdr_buf = vec![0u8; hdr_len];
-        st_file.read_exact(&mut hdr_buf).context("failed reading safetensors header")?;
-        let hdr: serde_json::Value = serde_json::from_slice(&hdr_buf).context("invalid safetensors JSON header")?;
-        let emb = hdr.get("embeddings").context("safetensors missing `embeddings` tensor")?;
+        st_file
+            .read_exact(&mut hdr_buf)
+            .context("failed reading safetensors header")?;
+        let hdr: serde_json::Value =
+            serde_json::from_slice(&hdr_buf).context("invalid safetensors JSON header")?;
+        let emb = hdr
+            .get("embeddings")
+            .context("safetensors missing `embeddings` tensor")?;
         let dtype = emb.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
         let elem_bytes: usize = match dtype {
             "F32" => 4,
             "F16" => 2,
             other => bail!("unsupported embeddings dtype '{other}' (expected F32 or F16)"),
         };
-        let shape = emb.get("shape").and_then(|v| v.as_array()).filter(|a| a.len() == 2).context("expected 2D embeddings tensor")?;
-        let (vocab_size, dims) = (shape[0].as_u64().context("vocab_size")? as usize, shape[1].as_u64().context("dims")? as usize);
+        let shape = emb
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 2)
+            .context("expected 2D embeddings tensor")?;
+        let (vocab_size, dims) = (
+            shape[0].as_u64().context("vocab_size")? as usize,
+            shape[1].as_u64().context("dims")? as usize,
+        );
         if vocab_size == 0 || dims == 0 {
             bail!("invalid embeddings tensor shape [{vocab_size}, {dims}]");
         }
-        let offs = emb.get("data_offsets").and_then(|v| v.as_array()).filter(|a| a.len() == 2).context("missing or invalid data_offsets")?;
-        let (s, e) = (offs[0].as_u64().context("off0")?, offs[1].as_u64().context("off1")?);
-        if e < s { bail!("invalid safetensors data_offsets (end < start)"); }
-        let start = data_start.checked_add(s).context("safetensors start offset overflow")?;
-        let end = data_start.checked_add(e).context("safetensors end offset overflow")?;
-        if end > file_len { bail!("safetensors data_offsets out of bounds"); }
-        let expected_len = vocab_size.checked_mul(dims).and_then(|n| n.checked_mul(elem_bytes)).context("embeddings byte length overflow")?;
-        if (end - start) != expected_len as u64 { bail!("embeddings byte length mismatch"); }
-        st_file.seek(SeekFrom::Start(start)).context("failed seeking to embeddings tensor")?;
+        let offs = emb
+            .get("data_offsets")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 2)
+            .context("missing or invalid data_offsets")?;
+        let (s, e) = (
+            offs[0].as_u64().context("off0")?,
+            offs[1].as_u64().context("off1")?,
+        );
+        if e < s {
+            bail!("invalid safetensors data_offsets (end < start)");
+        }
+        let start = data_start
+            .checked_add(s)
+            .context("safetensors start offset overflow")?;
+        let end = data_start
+            .checked_add(e)
+            .context("safetensors end offset overflow")?;
+        if end > file_len {
+            bail!("safetensors data_offsets out of bounds");
+        }
+        let expected_len = vocab_size
+            .checked_mul(dims)
+            .and_then(|n| n.checked_mul(elem_bytes))
+            .context("embeddings byte length overflow")?;
+        if (end - start) != expected_len as u64 {
+            bail!("embeddings byte length mismatch");
+        }
+        st_file
+            .seek(SeekFrom::Start(start))
+            .context("failed seeking to embeddings tensor")?;
         let mut tensor_bytes = vec![0u8; expected_len];
-        st_file.read_exact(&mut tensor_bytes).context("failed reading embeddings tensor")?;
+        st_file
+            .read_exact(&mut tensor_bytes)
+            .context("failed reading embeddings tensor")?;
         let weights = if dtype == "F16" {
             let u16s: Vec<u16> = tensor_bytes
                 .as_chunks::<2>()
@@ -1013,16 +1283,30 @@ impl LocalEmbedder {
             WeightStorage::F32(decode_f32_blob(&tensor_bytes))
         };
 
-        Ok(Self { model_id: model_id.into(), vocab, subword_prefix, unk_id, dims, vocab_size, weights })
+        Ok(Self {
+            model_id: model_id.into(),
+            vocab,
+            subword_prefix,
+            unk_id,
+            dims,
+            vocab_size,
+            weights,
+        })
     }
 
-    pub fn dims(&self) -> usize { self.dims }
+    pub fn dims(&self) -> usize {
+        self.dims
+    }
 
     fn tokenize_word(&self, lower: &str) -> Option<Vec<usize>> {
         if let Some(&id) = self.vocab.get(lower) {
             return Some(vec![id]);
         }
-        let boundaries: Vec<usize> = lower.char_indices().map(|(i, _)| i).chain(std::iter::once(lower.len())).collect();
+        let boundaries: Vec<usize> = lower
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(lower.len()))
+            .collect();
         let n_chars = boundaries.len() - 1;
         let (mut start, mut word_ids) = (0usize, Vec::new());
         let mut cand = String::with_capacity(self.subword_prefix.len() + lower.len());
@@ -1055,7 +1339,10 @@ impl LocalEmbedder {
 
     fn tokenize_ids(&self, text: &str) -> Vec<usize> {
         let mut ids = Vec::new();
-        for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        for w in text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
             let lower = w.to_lowercase();
             if let Some(word_ids) = self.tokenize_word(&lower) {
                 ids.extend(word_ids);
@@ -1099,7 +1386,9 @@ impl LocalEmbedder {
         }
         if count > 0 {
             let inv = 1.0 / count as f32;
-            for a in &mut acc { *a *= inv; }
+            for a in &mut acc {
+                *a *= inv;
+            }
             l2_normalize(&mut acc);
         }
         acc
@@ -1111,10 +1400,18 @@ impl LocalEmbedder {
 }
 
 impl Embedder for LocalEmbedder {
-    fn model_id(&self) -> &str { &self.model_id }
-    fn dims(&self) -> usize { self.dims }
-    fn embed_one(&self, text: &str) -> Vec<f32> { LocalEmbedder::embed_one(self, text) }
-    fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> { LocalEmbedder::embed_batch(self, texts) }
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn dims(&self) -> usize {
+        self.dims
+    }
+    fn embed_one(&self, text: &str) -> Vec<f32> {
+        LocalEmbedder::embed_one(self, text)
+    }
+    fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        LocalEmbedder::embed_batch(self, texts)
+    }
 }
 
 #[inline]
@@ -1133,11 +1430,19 @@ fn fold_latin_diacritic(c: char) -> char {
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(dir) else { return 0; };
-    rd.flatten().map(|e| {
-        let p = e.path();
-        if p.is_dir() { dir_size_bytes(&p) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }
-    }).sum()
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                dir_size_bytes(&p)
+            } else {
+                e.metadata().map(|m| m.len()).unwrap_or(0)
+            }
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -1147,28 +1452,58 @@ mod tests {
 
     fn mk_hit(id: &str, name: &str, score: f64) -> SearchHit {
         SearchHit {
-            id: id.into(), kind: "file".into(), name: name.into(), path: format!("src/{name}"),
-            start_line: 1, end_line: 10, signature: String::new(), score, subsystem: "src".into(),
-            annotation_summary: None, annotation_stale: false,
+            id: id.into(),
+            kind: "file".into(),
+            name: name.into(),
+            path: format!("src/{name}"),
+            start_line: 1,
+            end_line: 10,
+            signature: String::new(),
+            score,
+            subsystem: "src".into(),
+            annotation_summary: None,
+            annotation_stale: false,
         }
     }
 
     #[test]
     fn auto_policy_keeps_tier0_and_tier1_at_zero_downloads() {
-        assert!(!should_activate_embeddings(ScaleTier::Micro, "auto") && !should_activate_embeddings(ScaleTier::Medium, "auto"));
-        assert!(should_activate_embeddings(ScaleTier::Massive, "auto") && should_activate_embeddings(ScaleTier::Micro, "on") && !should_activate_embeddings(ScaleTier::Massive, "off"));
+        assert!(
+            !should_activate_embeddings(ScaleTier::Micro, "auto")
+                && !should_activate_embeddings(ScaleTier::Medium, "auto")
+        );
+        assert!(
+            should_activate_embeddings(ScaleTier::Massive, "auto")
+                && should_activate_embeddings(ScaleTier::Micro, "on")
+                && !should_activate_embeddings(ScaleTier::Massive, "off")
+        );
     }
 
     #[test]
     fn pure_rust_safetensors_loader_tokenizes_and_ranks_semantics() {
         let tmp = tempfile::tempdir().unwrap();
         let tok = serde_json::json!({"model":{"type":"WordPiece","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"grass":1,"foliage":2,"vehicle":3,"##bend":4}}});
-        atomic_write(&tmp.path().join("tokenizer.json"), tok.to_string().as_bytes()).unwrap();
-        let rows: [[f32; 4]; 5] = [[0.,0.,0.,1.],[0.95,0.3,0.,0.],[0.92,0.38,0.,0.],[0.,0.,1.,0.],[0.85,0.5,0.,0.]];
-        let tensor: Vec<u8> = rows.into_iter().flatten().flat_map(f32::to_le_bytes).collect();
+        atomic_write(
+            &tmp.path().join("tokenizer.json"),
+            tok.to_string().as_bytes(),
+        )
+        .unwrap();
+        let rows: [[f32; 4]; 5] = [
+            [0., 0., 0., 1.],
+            [0.95, 0.3, 0., 0.],
+            [0.92, 0.38, 0., 0.],
+            [0., 0., 1., 0.],
+            [0.85, 0.5, 0., 0.],
+        ];
+        let tensor: Vec<u8> = rows
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect();
         let hdr = serde_json::json!({"embeddings":{"dtype":"F32","shape":[5,4],"data_offsets":[0,tensor.len()]}}).to_string();
         let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
-        bytes.extend_from_slice(hdr.as_bytes()); bytes.extend_from_slice(&tensor);
+        bytes.extend_from_slice(hdr.as_bytes());
+        bytes.extend_from_slice(&tensor);
         atomic_write(&tmp.path().join("model.safetensors"), &bytes).unwrap();
 
         let emb = LocalEmbedder::load_from_dir("test-model", tmp.path()).unwrap();
@@ -1180,7 +1515,10 @@ mod tests {
     #[test]
     fn rrf_fusion_boosts_consensus_and_surfaces_semantic_only_hits() {
         let fused = rrf_fuse_hits(
-            vec![mk_hit("file:a.rs", "a.rs", 10.0), mk_hit("file:b.rs", "b.rs", 8.0)],
+            vec![
+                mk_hit("file:a.rs", "a.rs", 10.0),
+                mk_hit("file:b.rs", "b.rs", 8.0),
+            ],
             &[("file:b.rs".into(), 0.85), ("file:foliage.rs".into(), 0.82)],
             |id| (id == "file:foliage.rs").then(|| mk_hit("file:foliage.rs", "foliage.rs", 0.0)),
             5,
@@ -1206,7 +1544,11 @@ mod tests {
             [0.95, 0.3, 0.0, 0.0],
             [0.92, 0.38, 0.0, 0.0],
         ];
-        let tensor: Vec<u8> = rows.into_iter().flatten().flat_map(f32::to_le_bytes).collect();
+        let tensor: Vec<u8> = rows
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect();
         let hdr = serde_json::json!({
             "embeddings": {"dtype": "F32", "shape": [3, 4], "data_offsets": [0, tensor.len()]}
         })
@@ -1238,16 +1580,26 @@ mod tests {
             std::env::remove_var("HF_HUB_OFFLINE");
         }
         assert!(is_offline_mode());
-        let err = LocalEmbedder::prefetch("org/offline-test-model", &ModelDownloadOptions::default()).unwrap_err();
-        assert!(err.to_string().to_ascii_lowercase().contains("offline"), "got: {err}");
+        let err =
+            LocalEmbedder::prefetch("org/offline-test-model", &ModelDownloadOptions::default())
+                .unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("offline"),
+            "got: {err}"
+        );
 
         unsafe {
             std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::set_var("HF_HUB_OFFLINE", "1");
         }
         assert!(is_offline_mode());
-        let err2 = LocalEmbedder::prefetch("org/offline-test-model", &ModelDownloadOptions::default()).unwrap_err();
-        assert!(err2.to_string().to_ascii_lowercase().contains("offline"), "got: {err2}");
+        let err2 =
+            LocalEmbedder::prefetch("org/offline-test-model", &ModelDownloadOptions::default())
+                .unwrap_err();
+        assert!(
+            err2.to_string().to_ascii_lowercase().contains("offline"),
+            "got: {err2}"
+        );
 
         unsafe {
             std::env::remove_var("HF_HUB_OFFLINE");
@@ -1258,8 +1610,21 @@ mod tests {
 
     #[test]
     fn rejects_pickle_and_executable_model_formats() {
-        for bad in ["model.pkl", "weights.pickle", "pytorch_model.bin", "weights.pt", "weights.pth", "model.onnx", "model.gguf", "../model.safetensors", "sub/model.safetensors"] {
-            assert!(validate_artifact_filename(bad).is_err(), "should reject {bad}");
+        for bad in [
+            "model.pkl",
+            "weights.pickle",
+            "pytorch_model.bin",
+            "weights.pt",
+            "weights.pth",
+            "model.onnx",
+            "model.gguf",
+            "../model.safetensors",
+            "sub/model.safetensors",
+        ] {
+            assert!(
+                validate_artifact_filename(bad).is_err(),
+                "should reject {bad}"
+            );
         }
         for ok in ["tokenizer.json", "model.safetensors", "weights.safetensors"] {
             assert!(validate_artifact_filename(ok).is_ok(), "should allow {ok}");
@@ -1303,12 +1668,20 @@ mod tests {
 
         let srv = std::thread::spawn(move || {
             for _ in 0..3 {
-                let Ok((mut stream, _)) = listener.accept() else { break };
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
                 let mut req_buf = [0u8; 2048];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
-                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
-                let (status, body): (&str, Vec<u8>) = if path == format!("/org/test-model/resolve/{commit}/tokenizer.json") {
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if path
+                    == format!("/org/test-model/resolve/{commit}/tokenizer.json")
+                {
                     ("200 OK", tok_srv.clone())
                 } else if path == format!("/org/test-model/resolve/{commit}/model.safetensors") {
                     let mut b = st_srv.clone();
@@ -1319,7 +1692,10 @@ mod tests {
                 } else {
                     ("404 Not Found", b"not found".to_vec())
                 };
-                let hdr = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = stream.write_all(hdr.as_bytes());
                 let _ = stream.write_all(&body);
             }
@@ -1340,14 +1716,26 @@ mod tests {
         };
         // Tampered safetensors must fail closed and leave no final model.safetensors
         let err = LocalEmbedder::prefetch("org/test-model", &opts).unwrap_err();
-        assert!(err.to_string().to_ascii_lowercase().contains("sha-256") || err.to_string().to_ascii_lowercase().contains("sha256"), "got: {err}");
-        assert!(!cache_dir.join("models/org_test-model/model.safetensors").exists());
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("sha-256")
+                || err.to_string().to_ascii_lowercase().contains("sha256"),
+            "got: {err}"
+        );
+        assert!(
+            !cache_dir
+                .join("models/org_test-model/model.safetensors")
+                .exists()
+        );
 
         // Valid bytes must succeed
         tamper.store(false, std::sync::atomic::Ordering::SeqCst);
         let emb = LocalEmbedder::prefetch("org/test-model", &opts).unwrap();
         assert_eq!(emb.dims(), 4);
-        assert!(LocalEmbedder::load_cached_only("org/test-model").unwrap().is_some());
+        assert!(
+            LocalEmbedder::load_cached_only("org/test-model")
+                .unwrap()
+                .is_some()
+        );
 
         let _ = srv.join();
         unsafe {
@@ -1374,8 +1762,17 @@ mod tests {
     fn loads_f16_safetensors_and_implements_embedder_trait() {
         let tmp = tempfile::tempdir().unwrap();
         let tok = serde_json::json!({"model":{"type":"WordPiece","continuing_subword_prefix":"##","vocab":{"[UNK]":0,"grass":1,"foliage":2,"vehicle":3}}});
-        atomic_write(&tmp.path().join("tokenizer.json"), tok.to_string().as_bytes()).unwrap();
-        let rows: [[f32; 4]; 4] = [[0., 0., 0., 1.], [0.95, 0.3, 0., 0.], [0.92, 0.38, 0., 0.], [0., 0., 1., 0.]];
+        atomic_write(
+            &tmp.path().join("tokenizer.json"),
+            tok.to_string().as_bytes(),
+        )
+        .unwrap();
+        let rows: [[f32; 4]; 4] = [
+            [0., 0., 0., 1.],
+            [0.95, 0.3, 0., 0.],
+            [0.92, 0.38, 0., 0.],
+            [0., 0., 1., 0.],
+        ];
         let tensor: Vec<u8> = rows
             .into_iter()
             .flatten()
@@ -1415,8 +1812,18 @@ mod tests {
         assert!(binary_cosine_approx(&bq, &ba, 4) > binary_cosine_approx(&bq, &bb, 4));
 
         let mut idx = QuantizedVectorIndex::new("mock-q8", 4);
-        idx.push("file:src/payments.rs".into(), "src/payments.rs".into(), false, &v_a);
-        idx.push("file:src/rendering.rs".into(), "src/rendering.rs".into(), false, &v_b);
+        idx.push(
+            "file:src/payments.rs".into(),
+            "src/payments.rs".into(),
+            false,
+            &v_a,
+        );
+        idx.push(
+            "file:src/rendering.rs".into(),
+            "src/rendering.rs".into(),
+            false,
+            &v_b,
+        );
         let p = tmp.path().join("vectors.q8");
         idx.save_to_file(&p).unwrap();
 
@@ -1440,17 +1847,35 @@ mod tests {
             std::env::remove_var("HF_HUB_OFFLINE");
         }
         // Loopback succeeds
-        assert!(HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false).is_ok());
+        assert!(
+            HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false)
+                .is_ok()
+        );
         // Remote HTTP rejected even with allow_remote=true
-        assert!(HttpLocalEmbedder::new("http://example.com/v1/embeddings", "nomic", 8, true).is_err());
+        assert!(
+            HttpLocalEmbedder::new("http://example.com/v1/embeddings", "nomic", 8, true).is_err()
+        );
         // Remote HTTPS rejected unless allow_remote=true
-        assert!(HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, false).is_err());
-        assert!(HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, true).is_ok());
+        assert!(
+            HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, false)
+                .is_err()
+        );
+        assert!(
+            HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, true)
+                .is_ok()
+        );
 
         // Offline mode fails closed even for loopback
-        unsafe { std::env::set_var("SKELLYCODE_OFFLINE", "1"); }
-        assert!(HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false).is_err());
-        unsafe { std::env::remove_var("SKELLYCODE_OFFLINE"); }
+        unsafe {
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+        }
+        assert!(
+            HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false)
+                .is_err()
+        );
+        unsafe {
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+        }
     }
 
     #[test]
@@ -1468,26 +1893,54 @@ mod tests {
         assert_eq!(resolve_local_model_id(Some("   ")), None);
 
         // config.toml overrides empty built-in
-        assert_eq!(resolve_local_model_id(Some("org/from-config")).as_deref(), Some("org/from-config"));
+        assert_eq!(
+            resolve_local_model_id(Some("org/from-config")).as_deref(),
+            Some("org/from-config")
+        );
 
         // SKELLYCODE_MODEL_ID overrides config.toml
-        unsafe { std::env::set_var("SKELLYCODE_MODEL_ID", "org/from-env"); }
-        assert_eq!(resolve_local_model_id(Some("org/from-config")).as_deref(), Some("org/from-env"));
-        assert_eq!(resolve_local_model_id(None).as_deref(), Some("org/from-env"));
+        unsafe {
+            std::env::set_var("SKELLYCODE_MODEL_ID", "org/from-env");
+        }
+        assert_eq!(
+            resolve_local_model_id(Some("org/from-config")).as_deref(),
+            Some("org/from-env")
+        );
+        assert_eq!(
+            resolve_local_model_id(None).as_deref(),
+            Some("org/from-env")
+        );
 
         // Whitespace-only env falls through to config.toml
-        unsafe { std::env::set_var("SKELLYCODE_MODEL_ID", "  "); }
-        assert_eq!(resolve_local_model_id(Some("org/from-config")).as_deref(), Some("org/from-config"));
+        unsafe {
+            std::env::set_var("SKELLYCODE_MODEL_ID", "  ");
+        }
+        assert_eq!(
+            resolve_local_model_id(Some("org/from-config")).as_deref(),
+            Some("org/from-config")
+        );
 
         // SKELLYCODE_EMBEDDINGS overrides config.toml embeddings policy
         assert_eq!(resolve_embeddings_policy("auto"), "auto");
-        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "on"); }
+        unsafe {
+            std::env::set_var("SKELLYCODE_EMBEDDINGS", "on");
+        }
         assert_eq!(resolve_embeddings_policy("auto"), "on");
-        assert!(should_activate_embeddings(ScaleTier::Micro, &resolve_embeddings_policy("auto")));
-        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "off"); }
+        assert!(should_activate_embeddings(
+            ScaleTier::Micro,
+            &resolve_embeddings_policy("auto")
+        ));
+        unsafe {
+            std::env::set_var("SKELLYCODE_EMBEDDINGS", "off");
+        }
         assert_eq!(resolve_embeddings_policy("on"), "off");
-        assert!(!should_activate_embeddings(ScaleTier::Massive, &resolve_embeddings_policy("on")));
-        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "   "); }
+        assert!(!should_activate_embeddings(
+            ScaleTier::Massive,
+            &resolve_embeddings_policy("on")
+        ));
+        unsafe {
+            std::env::set_var("SKELLYCODE_EMBEDDINGS", "   ");
+        }
         assert_eq!(resolve_embeddings_policy("on"), "on");
 
         unsafe {
@@ -1514,7 +1967,11 @@ mod tests {
                 }
             }
         });
-        atomic_write(&tmp_a.path().join("tokenizer.json"), tok_a.to_string().as_bytes()).unwrap();
+        atomic_write(
+            &tmp_a.path().join("tokenizer.json"),
+            tok_a.to_string().as_bytes(),
+        )
+        .unwrap();
         let rows_a: [[f32; 4]; 6] = [
             [0.0, 0.0, 0.0, 1.0],
             [0.9, 0.2, 0.1, 0.0],
@@ -1544,7 +2001,10 @@ mod tests {
 
         let py_ref = [0.7442084f32, 0.6201737, 0.2480695, 0.0];
         for (got, exp) in v_upper.iter().zip(py_ref.iter()) {
-            assert!((got - exp).abs() < 1e-3, "F16 parity mismatch: got {got}, expected {exp}");
+            assert!(
+                (got - exp).abs() < 1e-3,
+                "F16 parity mismatch: got {got}, expected {exp}"
+            );
         }
         assert!(cosine_similarity(&v_upper, &py_ref) > 0.9999);
 
@@ -1571,7 +2031,11 @@ mod tests {
                 }
             }
         });
-        atomic_write(&tmp_b.path().join("tokenizer.json"), tok_b.to_string().as_bytes()).unwrap();
+        atomic_write(
+            &tmp_b.path().join("tokenizer.json"),
+            tok_b.to_string().as_bytes(),
+        )
+        .unwrap();
         let rows_b: [[f32; 4]; 6] = [
             [0.0, 0.0, 0.0, 1.0],
             [0.9, 0.1, 0.0, 0.0],
@@ -1598,7 +2062,10 @@ mod tests {
         let v_acc = emb_b.embed_one("VALIDACIÓN diseño contraseña");
         let v_ascii = emb_b.embed_one("validacion diseno contrasena");
         assert!(cosine_similarity(&v_acc, &v_ascii) > 0.9999);
-        assert!(v_acc[3].abs() < 1e-4, "must not fall back to [UNK] for accented Spanish words");
+        assert!(
+            v_acc[3].abs() < 1e-4,
+            "must not fall back to [UNK] for accented Spanish words"
+        );
     }
 
     #[test]
@@ -1643,7 +2110,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let dst_dir = cache_dir.join("models/org_local-dir-model");
             let dmode = fs::metadata(&dst_dir).unwrap().permissions().mode() & 0o777;
-            let fmode = fs::metadata(dst_dir.join("model.safetensors")).unwrap().permissions().mode() & 0o777;
+            let fmode = fs::metadata(dst_dir.join("model.safetensors"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dmode, 0o700, "model cache dir must be 0700");
             assert_eq!(fmode, 0o600, "imported model artifact must be 0600");
         }

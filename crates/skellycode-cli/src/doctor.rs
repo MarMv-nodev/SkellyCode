@@ -1,16 +1,19 @@
 use crate::ops;
-use crate::setup::{Harness, HarnessPaths, resolve_harness_paths, resolve_write_target, strip_jsonc};
+use crate::setup::{
+    Harness, HarnessPaths, resolve_harness_paths, resolve_write_target, strip_jsonc,
+};
 use anyhow::Result;
 use skellycode_core::{
     SkellyStore, VfsMode, base_cache_dir, default_vault_dir, detect_active_mode,
-    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_paths,
-    vault_status,
+    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_paths, vault_status,
 };
 use std::{fs, path::Path};
 
 fn extract_hook_binary(raw_json: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
-    let cmd = val.pointer("/skellycode-refresh/SessionStart/0/command")?.as_str()?;
+    let cmd = val
+        .pointer("/skellycode-refresh/SessionStart/0/command")?
+        .as_str()?;
     let trimmed = cmd.trim();
     if let Some(rest) = trimmed.strip_prefix('"') {
         rest.split('"').next().map(String::from)
@@ -21,7 +24,9 @@ fn extract_hook_binary(raw_json: &str) -> Option<String> {
             if c == '\'' {
                 if rest[out.len()..].starts_with("'\\''") {
                     out.push('\'');
-                    for _ in 0..3 { let _ = chars.next(); }
+                    for _ in 0..3 {
+                        let _ = chars.next();
+                    }
                     continue;
                 }
                 break;
@@ -50,7 +55,9 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
         (raw.contains("skellycode"), ok)
     });
     match check {
-        Some((false, true)) => return format!("[INFO] harness/{name}: not wired yet (run `skellycode setup {name}`)"),
+        Some((false, true)) => {
+            return format!("[INFO] harness/{name}: not wired yet (run `skellycode setup {name}`)");
+        }
         Some((true, true)) => {}
         _ => return format!("[FAIL] harness/{name}: invalid syntax in {}", cfg.display()),
     }
@@ -63,13 +70,20 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
     }
     if let Some(ref rf) = hp.rules_file {
         let rt = resolve_write_target(rf);
-        let ok = fs::read_to_string(&rt).ok().is_some_and(|s| s.contains("<!-- skellycode:start -->"));
-        if !ok { warnings.push(format!("missing SkellyCode rule block in {}", rt.display())); }
+        let ok = fs::read_to_string(&rt)
+            .ok()
+            .is_some_and(|s| s.contains("<!-- skellycode:start -->"));
+        if !ok {
+            warnings.push(format!("missing SkellyCode rule block in {}", rt.display()));
+        }
     }
     if let Some(ref hf) = hp.hooks_file {
         let ht = resolve_write_target(hf);
         match fs::read_to_string(&ht) {
-            Ok(raw) if serde_json::from_str::<serde_json::Value>(&raw).is_ok() && raw.contains("skellycode") => {
+            Ok(raw)
+                if serde_json::from_str::<serde_json::Value>(&raw).is_ok()
+                    && raw.contains("skellycode") =>
+            {
                 if let Some(bin) = extract_hook_binary(&raw)
                     && !Path::new(&bin).exists()
                 {
@@ -84,13 +98,19 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
     if warnings.is_empty() {
         format!("[OK]   harness/{name}: configured at {}", cfg.display())
     } else {
-        format!("[WARN] harness/{name}: incomplete ({}) — run `skellycode setup {name}`", warnings.join("; "))
+        format!(
+            "[WARN] harness/{name}: incomplete ({}) — run `skellycode setup {name}`",
+            warnings.join("; ")
+        )
     }
 }
 
 /// Strictly read-only diagnostic check: NEVER mutates files, configs, or permissions.
 pub fn run_doctor(root: Option<&Path>) -> Result<String> {
-    let mut out = vec![format!("SKELLYCODE DOCTOR v{} (read-only)", env!("CARGO_PKG_VERSION"))];
+    let mut out = vec![format!(
+        "SKELLYCODE DOCTOR v{} (read-only)",
+        env!("CARGO_PKG_VERSION")
+    )];
 
     match std::env::current_exe() {
         Ok(exe) => out.push(format!("[OK]   binary: {}", exe.display())),
@@ -107,17 +127,32 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
 
     if let Ok(target) = ops::resolve_root(root) {
         if !is_code_workspace(&target) {
-            out.push(format!("[INFO] workspace: {} is not a code project (SkellyCode stays silent)", target.display()));
+            out.push(format!(
+                "[INFO] workspace: {} is not a code project (SkellyCode stays silent)",
+                target.display()
+            ));
         } else if let Ok(id) = skellycode_core::resolve_project_identity_read_only(&target) {
-            out.push(format!("[OK]   project_id: {} (source={}, shallow={})", id.project_id, id.identity_source, id.is_shallow));
+            out.push(format!(
+                "[OK]   project_id: {} (source={}, shallow={})",
+                id.project_id, id.identity_source, id.is_shallow
+            ));
             if id.vfs_mode != VfsMode::Standard {
-                out.push(format!("[OK]   vfs: {} (VCS-driven incremental discovery; blind tree walk disabled)", id.vfs_mode.as_str()));
+                out.push(format!(
+                    "[OK]   vfs: {} (VCS-driven incremental discovery; blind tree walk disabled)",
+                    id.vfs_mode.as_str()
+                ));
             } else {
                 let (w_ok, w_msg) = ops::check_watcher_health(&id.worktree_root);
-                out.push(format!("{} watcher: {w_msg}", if w_ok { "[OK]  " } else { "[WARN]" }));
+                out.push(format!(
+                    "{} watcher: {w_msg}",
+                    if w_ok { "[OK]  " } else { "[WARN]" }
+                ));
             }
             if let Ok(paths) = resolve_project_paths(&id) {
-                out.push(format!("[OK]   mode: {}", detect_active_mode(&paths).as_str()));
+                out.push(format!(
+                    "[OK]   mode: {}",
+                    detect_active_mode(&paths).as_str()
+                ));
                 if paths.db_path.exists() {
                     out.push(match SkellyStore::open_read_only(&paths.db_path) {
                         Ok(s) => {
@@ -136,7 +171,10 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
                         Err(e) => format!("[FAIL] index db unreadable ({e}); fix: remove {} and run `skellycode index`", paths.db_path.display()),
                     });
                 } else {
-                    out.push(format!("[INFO] index db: not yet built; run `skellycode index` (target: {})", paths.db_path.display()));
+                    out.push(format!(
+                        "[INFO] index db: not yet built; run `skellycode index` (target: {})",
+                        paths.db_path.display()
+                    ));
                 }
             }
         }
@@ -157,7 +195,9 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
     }
 
     for h in Harness::all() {
-        let Ok(hp) = resolve_harness_paths(h) else { continue };
+        let Ok(hp) = resolve_harness_paths(h) else {
+            continue;
+        };
         out.push(check_harness(&hp));
     }
 
@@ -182,12 +222,18 @@ mod tests {
         // Removing rules/AGENTS.md must surface [WARN]
         fs::remove_file(hp.rules_file.as_ref().unwrap()).unwrap();
         let w1 = check_harness(&hp);
-        assert!(w1.starts_with("[WARN]") && w1.contains("rule block"), "got: {w1}");
+        assert!(
+            w1.starts_with("[WARN]") && w1.contains("rule block"),
+            "got: {w1}"
+        );
 
         // Removing the referenced binary must also surface [WARN]
         fs::remove_file(&fake_bin).unwrap();
         let w2 = check_harness(&hp);
-        assert!(w2.starts_with("[WARN]") && w2.contains("binary not found"), "got: {w2}");
+        assert!(
+            w2.starts_with("[WARN]") && w2.contains("binary not found"),
+            "got: {w2}"
+        );
     }
 
     #[test]
@@ -198,10 +244,18 @@ mod tests {
         let zed = resolve_harness_paths_with_home(Harness::Zed, &home);
         fs::create_dir_all(&zed.root_dir).unwrap();
         fs::write(&zed.config_file, "{\n  // comment\n  \"context_servers\": { \"skellycode\": { \"command\": \"skellycode\" } },\n}\n").unwrap();
-        assert!(check_harness(&zed).starts_with("[OK]"), "got: {}", check_harness(&zed));
+        assert!(
+            check_harness(&zed).starts_with("[OK]"),
+            "got: {}",
+            check_harness(&zed)
+        );
 
         let cont = resolve_harness_paths_with_home(Harness::Continue, &home);
         run_setup(&cont, "/usr/local/bin/skellycode", false, &backups).unwrap();
-        assert!(check_harness(&cont).starts_with("[OK]"), "got: {}", check_harness(&cont));
+        assert!(
+            check_harness(&cont).starts_with("[OK]"),
+            "got: {}",
+            check_harness(&cont)
+        );
     }
 }

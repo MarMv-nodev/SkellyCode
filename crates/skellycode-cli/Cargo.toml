@@ -39,7 +39,6 @@ constant_time_eq.workspace = true
 skellycode-core = { version = "0.1.0", path = "../skellycode-core" }
 skellycode-graph = { version = "0.1.0", path = "../skellycode-graph" }
 skellycode-parse = { version = "0.1.0", path = "../skellycode-parse" }
-skellycode-view = { version = "0.1.0", path = "../skellycode-view" }
 directories.workspace = true
 dunce.workspace = true
 jsonwebtoken.workspace = true

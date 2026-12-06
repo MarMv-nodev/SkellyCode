@@ -55,10 +55,14 @@ pub fn validate_git_diff_range(range: &str) -> Result<()> {
         bail!("invalid --diff range: must not be empty");
     }
     if trimmed.starts_with('-') {
-        bail!("invalid --diff range '{trimmed}': must not start with '-' (git option injection blocked)");
+        bail!(
+            "invalid --diff range '{trimmed}': must not start with '-' (git option injection blocked)"
+        );
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        bail!("invalid --diff range '{trimmed}': must not contain whitespace or control characters");
+        bail!(
+            "invalid --diff range '{trimmed}': must not contain whitespace or control characters"
+        );
     }
     Ok(())
 }
@@ -122,7 +126,12 @@ fn safe_git_cmd(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_root)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ]);
     cmd
 }
 
@@ -133,7 +142,10 @@ fn git_has_parent_commit(repo_root: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(String, Vec<String>)> {
+fn collect_diff_touched_paths(
+    repo_root: &Path,
+    opts: &CheckOptions,
+) -> Result<(String, Vec<String>)> {
     if let Some(range) = opts.diff.as_deref() {
         validate_git_diff_range(range)?;
         let out = safe_git_cmd(repo_root)
@@ -142,9 +154,16 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
             .with_context(|| format!("failed to execute git diff for range '{range}'"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            bail!("git diff --name-only {} failed: {}", range.trim(), err.trim());
+            bail!(
+                "git diff --name-only {} failed: {}",
+                range.trim(),
+                err.trim()
+            );
         }
-        return Ok((format!("git diff {}", range.trim()), parse_nul_path_list(&out.stdout)));
+        return Ok((
+            format!("git diff {}", range.trim()),
+            parse_nul_path_list(&out.stdout),
+        ));
     }
 
     if opts.ci {
@@ -154,7 +173,10 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
                 .output()
                 .context("failed to execute git diff HEAD~1..HEAD")?;
             if out.status.success() {
-                return Ok(("git diff HEAD~1..HEAD".into(), parse_nul_path_list(&out.stdout)));
+                return Ok((
+                    "git diff HEAD~1..HEAD".into(),
+                    parse_nul_path_list(&out.stdout),
+                ));
             }
         }
         if let Ok(o) = safe_git_cmd(repo_root)
@@ -168,7 +190,15 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
             }
         }
         if let Ok(o) = safe_git_cmd(repo_root)
-            .args(["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", "HEAD"])
+            .args([
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                "--root",
+                "HEAD",
+            ])
             .output()
             && o.status.success()
         {
@@ -193,7 +223,10 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
             .output()
         && o.status.success()
     {
-        return Ok(("git diff HEAD~1..HEAD".into(), parse_nul_path_list(&o.stdout)));
+        return Ok((
+            "git diff HEAD~1..HEAD".into(),
+            parse_nul_path_list(&o.stdout),
+        ));
     }
     Ok(("working-tree".into(), Vec::new()))
 }
@@ -217,14 +250,21 @@ fn target_in_core_scope(target_id: &str, core_paths: &[String], touched_paths: &
             .any(|tp| core_paths.iter().any(|cp| path_matches_prefix(tp, cp)));
     }
     if let Some(file_path) = target_id.strip_prefix("file:") {
-        return core_paths.iter().any(|cp| path_matches_prefix(file_path, cp));
+        return core_paths
+            .iter()
+            .any(|cp| path_matches_prefix(file_path, cp));
     }
     if let Some(sym_rest) = target_id.strip_prefix("sym:") {
         let file_path = sym_rest.split("::").next().unwrap_or(sym_rest);
-        return core_paths.iter().any(|cp| path_matches_prefix(file_path, cp));
+        return core_paths
+            .iter()
+            .any(|cp| path_matches_prefix(file_path, cp));
     }
     if let Some(dir_path) = target_id.strip_prefix("dir:") {
-        if core_paths.iter().any(|cp| path_matches_prefix(dir_path, cp)) {
+        if core_paths
+            .iter()
+            .any(|cp| path_matches_prefix(dir_path, cp))
+        {
             return true;
         }
         return touched_paths.iter().any(|tp| {
@@ -232,7 +272,9 @@ fn target_in_core_scope(target_id: &str, core_paths: &[String], touched_paths: &
                 && core_paths.iter().any(|cp| path_matches_prefix(tp, cp))
         });
     }
-    core_paths.iter().any(|cp| path_matches_prefix(target_id, cp))
+    core_paths
+        .iter()
+        .any(|cp| path_matches_prefix(target_id, cp))
 }
 
 fn format_check_compact(r: &CheckReport) -> String {
@@ -250,14 +292,22 @@ fn format_check_compact(r: &CheckReport) -> String {
         out.push_str(&format!("  core_paths: {}\n", r.core_paths.join(", ")));
     }
     for s in &r.stale_notes {
-        let scope_tag = if s.in_core_scope { "" } else { " [outside-core-path]" };
+        let scope_tag = if s.in_core_scope {
+            ""
+        } else {
+            " [outside-core-path]"
+        };
         out.push_str(&format!(
             "  [STALE]{scope_tag} {} ({}) — {}\n",
             s.target_id, s.source_layer, s.summary
         ));
     }
     for b in &r.broken_references {
-        let scope_tag = if b.in_core_scope { "" } else { " [outside-core-path]" };
+        let scope_tag = if b.in_core_scope {
+            ""
+        } else {
+            " [outside-core-path]"
+        };
         out.push_str(&format!(
             "  [BROKEN_REF]{scope_tag} {} ({}) cites missing `{}`\n",
             b.target_id, b.source_layer, b.reference
@@ -271,13 +321,19 @@ fn format_check_compact(r: &CheckReport) -> String {
 
 /// Core drift check engine operating on an already-refreshed `SkellyStore`.
 /// Returns `(rendered_output, strict_failed)`.
-pub fn run_check_on(repo_root: &Path, store: &SkellyStore, opts: &CheckOptions) -> Result<(String, bool)> {
+pub fn run_check_on(
+    repo_root: &Path,
+    store: &SkellyStore,
+    opts: &CheckOptions,
+) -> Result<(String, bool)> {
     if let Some(range) = opts.diff.as_deref() {
         validate_git_diff_range(range)?;
     }
     let (diff_source, touched_files) = collect_diff_touched_paths(repo_root, opts)?;
 
-    let target_ids: HashSet<String> = target_ids_for_touched_paths(&touched_files).into_iter().collect();
+    let target_ids: HashSet<String> = target_ids_for_touched_paths(&touched_files)
+        .into_iter()
+        .collect();
     let touched_file_set: HashSet<&str> = touched_files.iter().map(String::as_str).collect();
     let touched_domain_slugs: HashSet<String> = touched_files
         .iter()
@@ -462,8 +518,24 @@ mod tests {
         git_ok(&repo, &["commit", "-q", "-m", "initial"]);
 
         let (id, paths, mut store) = isolated_fixture(tmp.path(), &repo);
-        annotate_in(&id, &paths, &mut store, "dir:src/core", "Core engine logic", &["core".into()], &[]);
-        annotate_in(&id, &paths, &mut store, "dir:src/ui", "UI panel rendering", &["ui".into()], &[]);
+        annotate_in(
+            &id,
+            &paths,
+            &mut store,
+            "dir:src/core",
+            "Core engine logic",
+            &["core".into()],
+            &[],
+        );
+        annotate_in(
+            &id,
+            &paths,
+            &mut store,
+            "dir:src/ui",
+            "UI panel rendering",
+            &["ui".into()],
+            &[],
+        );
 
         // Commit 1 edits src/ui -> dir:src/ui becomes stale
         fs::write(repo.join("src/ui/panel.rs"), "pub fn draw_panel_v2() {}\n").unwrap();
@@ -471,7 +543,11 @@ mod tests {
         git_ok(&repo, &["commit", "-q", "-m", "edit ui"]);
 
         // Commit 2 edits ONLY src/core -> HEAD~1..HEAD only touches src/core
-        fs::write(repo.join("src/core/engine.rs"), "pub fn run_engine_v2() {}\n").unwrap();
+        fs::write(
+            repo.join("src/core/engine.rs"),
+            "pub fn run_engine_v2() {}\n",
+        )
+        .unwrap();
         git_ok(&repo, &["add", "."]);
         git_ok(&repo, &["commit", "-q", "-m", "edit core"]);
 
@@ -488,7 +564,12 @@ mod tests {
         assert!(!strict_failed, "advisory mode must never fail");
         let rep: CheckReport = serde_json::from_str(&out).unwrap();
         assert!(rep.passed);
-        assert_eq!(rep.stale_notes.len(), 1, "expected only touched module stale note, got: {:?}", rep.stale_notes);
+        assert_eq!(
+            rep.stale_notes.len(),
+            1,
+            "expected only touched module stale note, got: {:?}",
+            rep.stale_notes
+        );
         assert_eq!(rep.stale_notes[0].target_id, "dir:src/core");
     }
 
@@ -499,7 +580,11 @@ mod tests {
         init_temp_git_repo(&repo);
         fs::create_dir_all(repo.join("src/auth")).unwrap();
         fs::write(repo.join("src/auth/mod.rs"), "pub fn verify_token() {}\n").unwrap();
-        fs::write(repo.join("src/auth/legacy.rs"), "pub fn legacy_login() {}\n").unwrap();
+        fs::write(
+            repo.join("src/auth/legacy.rs"),
+            "pub fn legacy_login() {}\n",
+        )
+        .unwrap();
         git_ok(&repo, &["add", "."]);
         git_ok(&repo, &["commit", "-q", "-m", "initial"]);
 
@@ -533,11 +618,27 @@ mod tests {
         let (out, strict_failed) = run_check_on(&id.worktree_root, &store, &opts).unwrap();
         assert!(!strict_failed);
         let rep: CheckReport = serde_json::from_str(&out).unwrap();
-        let broken: Vec<&str> = rep.broken_references.iter().map(|b| b.reference.as_str()).collect();
-        assert!(broken.contains(&"src/auth/legacy.rs"), "expected broken file ref, got: {broken:?}");
-        assert!(broken.contains(&"auth::legacy_login"), "expected broken symbol ref, got: {broken:?}");
-        assert!(broken.contains(&"sym:src/auth/legacy.rs::legacy_login"), "expected broken sym: ref, got: {broken:?}");
-        assert!(!broken.contains(&"src/auth/mod.rs"), "existing file must not be flagged: {broken:?}");
+        let broken: Vec<&str> = rep
+            .broken_references
+            .iter()
+            .map(|b| b.reference.as_str())
+            .collect();
+        assert!(
+            broken.contains(&"src/auth/legacy.rs"),
+            "expected broken file ref, got: {broken:?}"
+        );
+        assert!(
+            broken.contains(&"auth::legacy_login"),
+            "expected broken symbol ref, got: {broken:?}"
+        );
+        assert!(
+            broken.contains(&"sym:src/auth/legacy.rs::legacy_login"),
+            "expected broken sym: ref, got: {broken:?}"
+        );
+        assert!(
+            !broken.contains(&"src/auth/mod.rs"),
+            "existing file must not be flagged: {broken:?}"
+        );
     }
 
     #[test]
@@ -561,24 +662,54 @@ mod tests {
         index_repository(&id, &paths, &mut store).unwrap();
 
         // 1. Advisory -> passes
-        let (out_adv, fail_adv) = run_check_on(&id.worktree_root, &store, &CheckOptions {
-            ci: true, diff: Some("HEAD~1..HEAD".into()), strict: false, json: false, core_paths: vec![],
-        }).unwrap();
+        let (out_adv, fail_adv) = run_check_on(
+            &id.worktree_root,
+            &store,
+            &CheckOptions {
+                ci: true,
+                diff: Some("HEAD~1..HEAD".into()),
+                strict: false,
+                json: false,
+                core_paths: vec![],
+            },
+        )
+        .unwrap();
         assert!(!fail_adv);
         assert!(out_adv.contains("PASS") && out_adv.contains("[STALE]"));
 
         // 2. Strict without core_paths -> fails
-        let (out_strict, fail_strict) = run_check_on(&id.worktree_root, &store, &CheckOptions {
-            ci: true, diff: Some("HEAD~1..HEAD".into()), strict: true, json: false, core_paths: vec![],
-        }).unwrap();
+        let (out_strict, fail_strict) = run_check_on(
+            &id.worktree_root,
+            &store,
+            &CheckOptions {
+                ci: true,
+                diff: Some("HEAD~1..HEAD".into()),
+                strict: true,
+                json: false,
+                core_paths: vec![],
+            },
+        )
+        .unwrap();
         assert!(fail_strict, "expected strict mode to fail on stale note");
         assert!(out_strict.contains("FAIL"));
 
         // 3. Strict with --core-path src/core -> ignores drift in src/ui and passes
-        let (out_core, fail_core) = run_check_on(&id.worktree_root, &store, &CheckOptions {
-            ci: true, diff: Some("HEAD~1..HEAD".into()), strict: true, json: true, core_paths: vec!["src/core".into()],
-        }).unwrap();
-        assert!(!fail_core, "drift outside --core-path must not fail --strict");
+        let (out_core, fail_core) = run_check_on(
+            &id.worktree_root,
+            &store,
+            &CheckOptions {
+                ci: true,
+                diff: Some("HEAD~1..HEAD".into()),
+                strict: true,
+                json: true,
+                core_paths: vec!["src/core".into()],
+            },
+        )
+        .unwrap();
+        assert!(
+            !fail_core,
+            "drift outside --core-path must not fail --strict"
+        );
         let rep: CheckReport = serde_json::from_str(&out_core).unwrap();
         assert!(rep.passed);
         assert_eq!(rep.stale_notes.len(), 1);
@@ -592,7 +723,14 @@ mod tests {
         let err2 = validate_git_diff_range("-c core.pager=sh").unwrap_err();
         assert!(err2.to_string().contains("option injection"));
         assert!(validate_git_diff_range("origin/main..HEAD").is_ok());
-        let e2e = run_check(None, &CheckOptions { diff: Some("--exec=id".into()), ..Default::default() }).unwrap_err();
+        let e2e = run_check(
+            None,
+            &CheckOptions {
+                diff: Some("--exec=id".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert!(e2e.to_string().contains("option injection"));
     }
 
@@ -607,7 +745,13 @@ mod tests {
         git_ok(&repo, &["commit", "-q", "-m", "initial"]);
 
         let (id, _paths, store) = isolated_fixture(tmp.path(), &repo);
-        let opts = CheckOptions { ci: true, diff: None, strict: false, json: true, core_paths: vec![] };
+        let opts = CheckOptions {
+            ci: true,
+            diff: None,
+            strict: false,
+            json: true,
+            core_paths: vec![],
+        };
         let (out1, fail1) = run_check_on(&id.worktree_root, &store, &opts).unwrap();
         let (out2, fail2) = run_check_on(&id.worktree_root, &store, &opts).unwrap();
         assert!(!fail1 && !fail2);

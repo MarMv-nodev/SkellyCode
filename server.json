@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.marmv-nodev/skellycode",
   "title": "SkellyCode",
-  "description": "Adaptive-scale polyglot codebase graph & architectural navigation engine (6 orthogonal tools, local-first SQLite WAL/FTS5, Tree-sitter, zero-egress)",
+  "description": "Adaptive-scale polyglot codebase graph & architectural navigation engine (5 orthogonal tools, local-first SQLite WAL/FTS5, Tree-sitter, zero-egress)",
   "version": "0.1.0",
   "repository": {
     "url": "https://github.com/MarMv-nodev/SkellyCode",

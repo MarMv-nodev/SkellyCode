@@ -4,7 +4,6 @@ members = [
     "crates/skellycode-core",
     "crates/skellycode-parse",
     "crates/skellycode-graph",
-    "crates/skellycode-view",
     "crates/skellycode-cli",
 ]
 
@@ -19,7 +18,7 @@ authors = ["MarMV"]
 [workspace.dependencies]
 aho-corasick = "1.1"
 anyhow = "1.0"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"
 blake3 = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -27,7 +26,6 @@ clap = { version = "4.6", features = ["derive"] }
 constant_time_eq = "0.6"
 directories = "6.0"
 dunce = "1.0"
-flate2 = "1.1"
 ignore = "0.4"
 jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 libc = "0.2"

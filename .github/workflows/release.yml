@@ -77,6 +77,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain & target
         uses: dtolnay/rust-toolchain@master
@@ -103,17 +105,17 @@ jobs:
 
       - name: Build auditable release binary (Unix)
         if: runner.os != 'Windows'
-        env:
-          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=.
         run: |
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
           cargo auditable build --release --locked -p skellycode-cli --target ${{ matrix.target }}
 
       - name: Build auditable release binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=.
         run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { "$env:USERPROFILE\.rustup" }
+          $env:RUSTFLAGS = "--remap-path-prefix=${{ github.workspace }}=. --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup"
           cargo auditable build --release --locked -p skellycode-cli --target ${{ matrix.target }}
 
       - name: Package release archive (tar.gz)
@@ -151,6 +153,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download all built archives
         uses: actions/download-artifact@v4
@@ -158,12 +162,6 @@ jobs:
           path: release-assets
           pattern: dist-*
           merge-multiple: true
-
-      - name: Generate SHA256SUMS
-        working-directory: release-assets
-        run: |
-          LC_ALL=C sha256sum skellycode-*.tar.gz skellycode-*.zip > SHA256SUMS
-          cat SHA256SUMS
 
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@v0
@@ -181,15 +179,24 @@ jobs:
           output-file: release-assets/skellycode.spdx.json
           upload-artifact: false
 
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          LC_ALL=C sha256sum skellycode-*.tar.gz skellycode-*.zip skellycode.cdx.json skellycode.spdx.json > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Install Cosign
+        if: github.event_name != 'workflow_dispatch'
         uses: sigstore/cosign-installer@v3
 
       - name: Sign SHA256SUMS keyless with Sigstore Cosign (bundle compatible with install.sh)
+        if: github.event_name != 'workflow_dispatch'
         working-directory: release-assets
         run: |
           cosign sign-blob --yes --bundle SHA256SUMS.bundle SHA256SUMS
 
       - name: Generate GitHub Artifact Attestations (SLSA Build Level 3)
+        if: github.event_name != 'workflow_dispatch'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |

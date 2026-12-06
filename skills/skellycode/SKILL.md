@@ -26,12 +26,6 @@ Use SkellyCode to understand project architecture with minimal context tokens in
    - Whenever you inspect or modify a module with a `[STALE]` note, or uncover/change a subsystem's real architectural purpose or invariants, save or refresh a concise 1–3 sentence summary + domain tags (including bilingual aliases if helpful).
    - Never include secrets or credentials; SkellyCode strips `<private>...</private>` blocks and obvious tokens automatically.
    - The structural graph (`graph.db`) refreshes automatically on `SessionStart`, file-edit `PostToolUse` hooks, kernel `inotify` inside the MCP server, and every CLI query.
-6. **On-demand visualization ONLY when requested (`skelly_view` / `skellycode view`):**
-   - Off by default (zero visual clutter). When the user asks to *visualize* the map:
-     - Desktop/local: `skelly_view(format="html")` generates a self-contained offline interactive ELK.js + SVG viewer.
-     - GitHub/chat summary: `skelly_view(format="mermaid")` emits a bounded vertical `flowchart TD` (≤ 25 nodes).
-     - Mobile/remote phone preview: run `skellycode view --serve --allow-host <your-node>.ts.net` (binds `127.0.0.1:7878`, pair with `tailscale serve --bg 7878` or IDE port-forwarding).
-   - Projects may opt into automatic HTML refreshes by setting `visual.auto_update = true` in `config.toml`.
 
 ## Project Modes
 

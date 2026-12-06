@@ -1,7 +1,5 @@
 use crate::identity::{resolve_project_identity, resolve_project_paths};
-use crate::model::{
-    EdgeKind, NodeKind, SearchHit, TraverseDirection, TraverseReport,
-};
+use crate::model::{EdgeKind, NodeKind, SearchHit, TraverseDirection, TraverseReport};
 use crate::store::{BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, SkellyStore};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -49,12 +47,23 @@ pub struct WorkspaceManifest {
 
 impl WorkspaceManifest {
     pub fn load(manifest_path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(manifest_path)
-            .with_context(|| format!("failed reading workspace manifest {}", manifest_path.display()))?;
-        let manifest: Self = toml::from_str(&raw)
-            .with_context(|| format!("invalid workspace manifest TOML {}", manifest_path.display()))?;
+        let raw = fs::read_to_string(manifest_path).with_context(|| {
+            format!(
+                "failed reading workspace manifest {}",
+                manifest_path.display()
+            )
+        })?;
+        let manifest: Self = toml::from_str(&raw).with_context(|| {
+            format!(
+                "invalid workspace manifest TOML {}",
+                manifest_path.display()
+            )
+        })?;
         if manifest.repos.is_empty() {
-            bail!("workspace manifest {} declares no repositories", manifest_path.display());
+            bail!(
+                "workspace manifest {} declares no repositories",
+                manifest_path.display()
+            );
         }
         Ok(manifest)
     }
@@ -75,7 +84,8 @@ pub struct FederatedWorkspace {
 impl FederatedWorkspace {
     /// Open all repositories declared in a `.skellycode/workspace.toml` manifest in strictly read-only mode.
     pub fn open(manifest_path: &Path) -> Result<Self> {
-        let canon_manifest = dunce::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+        let canon_manifest =
+            dunce::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
         let manifest = WorkspaceManifest::load(&canon_manifest)?;
         let parent = canon_manifest.parent().unwrap_or_else(|| Path::new("."));
         // If manifest is inside `.skellycode/workspace.toml`, resolve relative paths from the repo/workspace root above `.skellycode`.
@@ -99,17 +109,28 @@ impl FederatedWorkspace {
                 bail!("invalid or duplicate federated repo name '{}'", spec.name);
             }
             let raw_root = PathBuf::from(&spec.path);
-            let root = if raw_root.is_absolute() { raw_root } else { base_dir.join(raw_root) };
+            let root = if raw_root.is_absolute() {
+                raw_root
+            } else {
+                base_dir.join(raw_root)
+            };
             let root = dunce::canonicalize(&root).unwrap_or(root);
             let db_path = match spec.db_path {
                 Some(p) => {
                     let pb = PathBuf::from(&p);
-                    let resolved = if pb.is_absolute() { pb } else { base_dir.join(pb) };
+                    let resolved = if pb.is_absolute() {
+                        pb
+                    } else {
+                        base_dir.join(pb)
+                    };
                     let meta = fs::symlink_metadata(&resolved).with_context(|| {
                         format!("failed inspecting federated db_path {}", resolved.display())
                     })?;
                     if meta.file_type().is_symlink() || !meta.is_file() {
-                        bail!("refusing non-regular or symlink federated db_path {}", resolved.display());
+                        bail!(
+                            "refusing non-regular or symlink federated db_path {}",
+                            resolved.display()
+                        );
                     }
                     resolved
                 }
@@ -124,9 +145,17 @@ impl FederatedWorkspace {
                     db_path.display()
                 )
             })?;
-            repos.push(FederatedRepo { name, root, db_path, store });
+            repos.push(FederatedRepo {
+                name,
+                root,
+                db_path,
+                store,
+            });
         }
-        Ok(Self { manifest_path: canon_manifest, repos })
+        Ok(Self {
+            manifest_path: canon_manifest,
+            repos,
+        })
     }
 
     pub fn federated_search(
@@ -140,21 +169,24 @@ impl FederatedWorkspace {
         let mut seen_ids = HashSet::new();
         for repo in &self.repos {
             // If scope starts with `<repo_name>/` or equals `<repo_name>`, restrict to that repo.
-            let local_scope = match scope {
-                Some(s) => {
-                    let s_trim = s.trim_start_matches("./");
-                    if s_trim == repo.name {
-                        None
-                    } else if let Some(rest) = s_trim.strip_prefix(&format!("{}/", repo.name)) {
-                        Some(rest)
-                    } else if self.repos.iter().any(|r| s_trim == r.name || s_trim.starts_with(&format!("{}/", r.name))) {
-                        continue;
-                    } else {
-                        Some(s_trim)
+            let local_scope =
+                match scope {
+                    Some(s) => {
+                        let s_trim = s.trim_start_matches("./");
+                        if s_trim == repo.name {
+                            None
+                        } else if let Some(rest) = s_trim.strip_prefix(&format!("{}/", repo.name)) {
+                            Some(rest)
+                        } else if self.repos.iter().any(|r| {
+                            s_trim == r.name || s_trim.starts_with(&format!("{}/", r.name))
+                        }) {
+                            continue;
+                        } else {
+                            Some(s_trim)
+                        }
                     }
-                }
-                None => None,
-            };
+                    None => None,
+                };
             for mut hit in repo.store.search(query, local_scope, kind, limit)? {
                 let fid = federated_node_id(&repo.name, &hit.id);
                 if !seen_ids.insert(fid.clone()) {
@@ -181,25 +213,32 @@ impl FederatedWorkspace {
         max_hops: u32,
         limit: usize,
     ) -> Result<Option<TraverseReport>> {
-        let (target_repo_idx, local_query) = if let Some((rname, raw)) = parse_federated_node_id(entity_query) {
-            let Some(idx) = self.repos.iter().position(|r| r.name == rname) else {
-                return Ok(None);
-            };
-            (idx, raw.to_string())
-        } else {
-            let mut found = None;
-            for (idx, repo) in self.repos.iter().enumerate() {
-                if repo.store.resolve_entity_id(entity_query)?.is_some() {
-                    found = Some(idx);
-                    break;
+        let (target_repo_idx, local_query) =
+            if let Some((rname, raw)) = parse_federated_node_id(entity_query) {
+                let Some(idx) = self.repos.iter().position(|r| r.name == rname) else {
+                    return Ok(None);
+                };
+                (idx, raw.to_string())
+            } else {
+                let mut found = None;
+                for (idx, repo) in self.repos.iter().enumerate() {
+                    if repo.store.resolve_entity_id(entity_query)?.is_some() {
+                        found = Some(idx);
+                        break;
+                    }
                 }
-            }
-            let Some(idx) = found else { return Ok(None); };
-            (idx, entity_query.to_string())
-        };
+                let Some(idx) = found else {
+                    return Ok(None);
+                };
+                (idx, entity_query.to_string())
+            };
 
         let primary = &self.repos[target_repo_idx];
-        let Some(mut report) = primary.store.traverse(&local_query, direction, edge_kinds, max_hops, limit)? else {
+        let Some(mut report) =
+            primary
+                .store
+                .traverse(&local_query, direction, edge_kinds, max_hops, limit)?
+        else {
             return Ok(None);
         };
         report.root_id = federated_node_id(&primary.name, &report.root_id);
@@ -237,7 +276,10 @@ impl FederatedWorkspace {
                 if idx == target_repo_idx {
                     continue;
                 }
-                if let Some(peer_rep) = peer.store.traverse(&chan_id, direction, edge_kinds, rem_hops, limit)? {
+                if let Some(peer_rep) = peer
+                    .store
+                    .traverse(&chan_id, direction, edge_kinds, rem_hops, limit)?
+                {
                     report.has_uncertain_edges |= peer_rep.has_uncertain_edges;
                     for mut pe in peer_rep.items {
                         let fid = federated_node_id(&peer.name, &pe.node_id);
@@ -270,7 +312,11 @@ impl FederatedWorkspace {
         &self,
         max_nodes: usize,
     ) -> Result<(Vec<BridgeNodeLite>, Vec<(u32, u32, CompactEdge)>)> {
-        let cap = if max_nodes == 0 { DEFAULT_MAX_BRIDGE_NODES } else { max_nodes };
+        let cap = if max_nodes == 0 {
+            DEFAULT_MAX_BRIDGE_NODES
+        } else {
+            max_nodes
+        };
         let per_repo_cap = (cap / self.repos.len().max(1)).max(1000);
         let mut merged_nodes: Vec<BridgeNodeLite> = Vec::new();
         let mut id_to_global: HashMap<String, u32> = HashMap::new();
@@ -296,7 +342,10 @@ impl FederatedWorkspace {
                 }
             }
             for (u, v, e) in edges {
-                if let (Some(&gu), Some(&gv)) = (local_to_global.get(u as usize), local_to_global.get(v as usize)) {
+                if let (Some(&gu), Some(&gv)) = (
+                    local_to_global.get(u as usize),
+                    local_to_global.get(v as usize),
+                ) {
                     merged_edges.push((gu, gv, e));
                 }
             }
@@ -311,7 +360,11 @@ impl FederatedWorkspace {
                 && let Some((id, name, path)) = repo.store.resolve_entity_id(raw)?
             {
                 let fid = federated_node_id(&repo.name, &id);
-                let fpath = if is_shared_federated_channel(&fid) { path } else { format!("{}/{path}", repo.name) };
+                let fpath = if is_shared_federated_channel(&fid) {
+                    path
+                } else {
+                    format!("{}/{path}", repo.name)
+                };
                 return Ok(Some((fid, name, fpath)));
             }
             return Ok(None);
@@ -319,7 +372,11 @@ impl FederatedWorkspace {
         for repo in &self.repos {
             if let Some((id, name, path)) = repo.store.resolve_entity_id(query)? {
                 let fid = federated_node_id(&repo.name, &id);
-                let fpath = if is_shared_federated_channel(&fid) { path } else { format!("{}/{path}", repo.name) };
+                let fpath = if is_shared_federated_channel(&fid) {
+                    path
+                } else {
+                    format!("{}/{path}", repo.name)
+                };
                 return Ok(Some((fid, name, fpath)));
             }
         }

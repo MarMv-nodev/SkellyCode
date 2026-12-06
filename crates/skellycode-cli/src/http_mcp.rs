@@ -89,8 +89,14 @@ pub fn generate_csprng_token() -> String {
 }
 
 pub fn build_allowed_hosts(bind_host: &str, extra: &[String]) -> HashSet<String> {
-    let mut allowed: HashSet<String> = ["localhost", "127.0.0.1", "::1"].into_iter().map(String::from).collect();
-    let bind = bind_host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let mut allowed: HashSet<String> = ["localhost", "127.0.0.1", "::1"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let bind = bind_host
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
     if !bind.is_empty() && bind != "0.0.0.0" && bind != "::" {
         allowed.insert(bind);
     }
@@ -166,10 +172,16 @@ fn parse_authority_host(raw: &str) -> Option<String> {
 /// Extracts normalized hostname from an `http://` or `https://` `Origin` header (rejects `null`, `file://`, malformed).
 pub fn extract_origin_host(origin: &str) -> Option<String> {
     let t = origin.trim();
-    if t.chars().any(|c| c.is_control() || c.is_whitespace()) || t.contains('\\') || t.contains('?') || t.contains('#') {
+    if t.chars().any(|c| c.is_control() || c.is_whitespace())
+        || t.contains('\\')
+        || t.contains('?')
+        || t.contains('#')
+    {
         return None;
     }
-    let rest = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://"))?;
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))?;
     let auth = rest.split('/').next()?;
     parse_authority_host(auth)
 }
@@ -242,7 +254,10 @@ impl OAuthValidator {
             bail!("JWKS contains zero keys");
         }
         let resource_uri = cfg.resource_uri.trim().to_string();
-        let resource_metadata_url = format!("{}/.well-known/oauth-protected-resource", origin_of_uri(&resource_uri));
+        let resource_metadata_url = format!(
+            "{}/.well-known/oauth-protected-resource",
+            origin_of_uri(&resource_uri)
+        );
         Ok(Self {
             resource_uri,
             resource_metadata_url,
@@ -262,9 +277,16 @@ impl OAuthValidator {
     }
 
     fn verify_token(&self, token: &str) -> std::result::Result<String, (StatusCode, &'static str)> {
-        let hdr = decode_header(token).map_err(|_| (StatusCode::UNAUTHORIZED, "invalid JWT header"))?;
-        if !matches!(hdr.alg, Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA) {
-            return Err((StatusCode::UNAUTHORIZED, "unsupported JWT signing algorithm"));
+        let hdr =
+            decode_header(token).map_err(|_| (StatusCode::UNAUTHORIZED, "invalid JWT header"))?;
+        if !matches!(
+            hdr.alg,
+            Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA
+        ) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "unsupported JWT signing algorithm",
+            ));
         }
         let jwk = match hdr.kid.as_deref() {
             Some(kid) => self.jwks.find(kid),
@@ -273,7 +295,17 @@ impl OAuthValidator {
         }
         .ok_or((StatusCode::UNAUTHORIZED, "unknown JWT signing key"))?;
 
-        let key = DecodingKey::from_jwk(jwk).map_err(|_| (StatusCode::UNAUTHORIZED, "invalid JWK"))?;
+        if let Some(ref pk_use) = jwk.common.public_key_use
+            && *pk_use != jsonwebtoken::jwk::PublicKeyUse::Signature
+        {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "JWK is not permitted for signature verification",
+            ));
+        }
+
+        let key =
+            DecodingKey::from_jwk(jwk).map_err(|_| (StatusCode::UNAUTHORIZED, "invalid JWK"))?;
         let mut validation = Validation::new(hdr.alg);
         validation.leeway = 30;
         validation.validate_exp = true;
@@ -281,8 +313,19 @@ impl OAuthValidator {
         validation.set_audience(&[&self.resource_uri]);
         validation.set_issuer(&self.authorization_servers);
 
-        let data = decode::<OAuthJwtClaims>(token, &key, &validation)
-            .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired JWT access token"))?;
+        let data = decode::<OAuthJwtClaims>(token, &key, &validation).map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired JWT access token",
+            )
+        })?;
+
+        if data.claims.sub.trim().is_empty() || data.claims.iss.trim().is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "JWT missing required subject/issuer claim",
+            ));
+        }
 
         if !self.required_scopes.is_empty() {
             let mut granted: HashSet<&str> = HashSet::new();
@@ -292,11 +335,18 @@ impl OAuthValidator {
             if let Some(ref arr) = data.claims.scp {
                 granted.extend(arr.iter().map(String::as_str));
             }
-            if !self.required_scopes.iter().all(|req| granted.contains(req.as_str())) {
+            if !self
+                .required_scopes
+                .iter()
+                .all(|req| granted.contains(req.as_str()))
+            {
                 return Err((StatusCode::FORBIDDEN, "insufficient_scope"));
             }
         }
-        Ok(hash_short("oauth", &format!("{}:{}", data.claims.iss, data.claims.sub)))
+        Ok(hash_short(
+            "oauth",
+            &format!("{}:{}", data.claims.iss, data.claims.sub),
+        ))
     }
 }
 
@@ -333,13 +383,21 @@ impl SecurityState {
         let now = Instant::now();
         if map.len() >= MAX_TRACKED_RATE_KEYS && !map.contains_key(key) {
             map.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(120));
-            if map.len() >= MAX_TRACKED_RATE_KEYS {
-                map.clear();
+            if map.len() >= MAX_TRACKED_RATE_KEYS
+                && let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
             }
         }
         let refill_per_sec = self.rate_limit_rpm as f64 / 60.0;
         let cap = (self.rate_limit_rpm as f64).clamp(1.0, RATE_LIMIT_BURST);
-        let b = map.entry(key.to_string()).or_insert(RateBucket { tokens: cap, last: now });
+        let b = map.entry(key.to_string()).or_insert(RateBucket {
+            tokens: cap,
+            last: now,
+        });
         let elapsed = now.duration_since(b.last).as_secs_f64();
         b.tokens = (b.tokens + elapsed * refill_per_sec).min(cap);
         b.last = now;
@@ -351,8 +409,18 @@ impl SecurityState {
         }
     }
 
-    fn write_audit(&self, method: &str, path: &str, status: u16, principal: &str, proto: Option<&str>, latency_ms: u128) {
-        let Some(ref log_path) = self.audit_log else { return };
+    fn write_audit(
+        &self,
+        method: &str,
+        path: &str,
+        status: u16,
+        principal: &str,
+        proto: Option<&str>,
+        latency_ms: u128,
+    ) {
+        let Some(ref log_path) = self.audit_log else {
+            return;
+        };
         let _g = self.audit_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = log_path.parent() {
             let _ = create_dir_all_private(parent);
@@ -381,20 +449,41 @@ impl SecurityState {
 }
 
 fn is_discovery_path(path: &str) -> bool {
-    path == "/.well-known/oauth-protected-resource" || path == "/.well-known/oauth-protected-resource/mcp"
+    path == "/.well-known/oauth-protected-resource"
+        || path == "/.well-known/oauth-protected-resource/mcp"
 }
 
-async fn security_middleware(State(st): State<SecurityState>, req: Request, next: Next) -> Response {
+async fn security_middleware(
+    State(st): State<SecurityState>,
+    req: Request,
+    next: Next,
+) -> Response {
     let started = Instant::now();
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
-    let proto_hdr = req.headers().get("mcp-protocol-version").and_then(|v| v.to_str().ok()).map(String::from);
+    let proto_hdr = req
+        .headers()
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
 
     // 1. Strict Host validation on EVERY route (anti-DNS-rebinding CVE-2025-66414/66416).
-    let host_ok = extract_host_name(req.headers(), req.uri()).is_some_and(|h| st.allowed_hosts.contains(&h));
+    let host_ok =
+        extract_host_name(req.headers(), req.uri()).is_some_and(|h| st.allowed_hosts.contains(&h));
     if !host_ok {
-        st.write_audit(&method, &path, StatusCode::FORBIDDEN.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
-        return (StatusCode::FORBIDDEN, "Forbidden: untrusted or missing Host header").into_response();
+        st.write_audit(
+            &method,
+            &path,
+            StatusCode::FORBIDDEN.as_u16(),
+            "unauthenticated",
+            proto_hdr.as_deref(),
+            started.elapsed().as_millis(),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            "Forbidden: untrusted or missing Host header",
+        )
+            .into_response();
     }
 
     // 2. Strict Origin validation whenever Origin is present (reject duplicate Origin headers).
@@ -402,11 +491,19 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
     if let Some(origin) = origin_iter.next() {
         let ok = origin_iter.next().is_none()
             && origin
-                .to_str().ok()
+                .to_str()
+                .ok()
                 .and_then(extract_origin_host)
                 .is_some_and(|h| st.allowed_hosts.contains(&h));
         if !ok {
-            st.write_audit(&method, &path, StatusCode::FORBIDDEN.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
+            st.write_audit(
+                &method,
+                &path,
+                StatusCode::FORBIDDEN.as_u16(),
+                "unauthenticated",
+                proto_hdr.as_deref(),
+                started.elapsed().as_millis(),
+            );
             return (StatusCode::FORBIDDEN, "Forbidden: untrusted Origin header").into_response();
         }
     }
@@ -414,7 +511,14 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
     // 3. RFC 9728 Protected Resource Metadata discovery is unauthenticated (still Host/Origin guarded).
     if is_discovery_path(&path) {
         let resp = next.run(req).await;
-        st.write_audit(&method, &path, resp.status().as_u16(), "discovery", proto_hdr.as_deref(), started.elapsed().as_millis());
+        st.write_audit(
+            &method,
+            &path,
+            resp.status().as_u16(),
+            "discovery",
+            proto_hdr.as_deref(),
+            started.elapsed().as_millis(),
+        );
         return resp;
     }
 
@@ -422,46 +526,93 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
     if path.starts_with("/mcp")
         && let Some(raw_ver) = req.headers().get("mcp-protocol-version")
     {
-        let valid = raw_ver
-            .to_str().ok()
-            .is_some_and(|v| ProtocolVersion::KNOWN_VERSIONS.iter().any(|k| k.as_str() == v));
+        let valid = raw_ver.to_str().ok().is_some_and(|v| {
+            ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .any(|k| k.as_str() == v)
+        });
         if !valid {
-            let supported: Vec<&str> = ProtocolVersion::KNOWN_VERSIONS.iter().map(ProtocolVersion::as_str).collect();
-            st.write_audit(&method, &path, StatusCode::BAD_REQUEST.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
+            let supported: Vec<&str> = ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .map(ProtocolVersion::as_str)
+                .collect();
+            st.write_audit(
+                &method,
+                &path,
+                StatusCode::BAD_REQUEST.as_u16(),
+                "unauthenticated",
+                proto_hdr.as_deref(),
+                started.elapsed().as_millis(),
+            );
             return (
                 StatusCode::BAD_REQUEST,
-                format!("Bad Request: unsupported MCP-Protocol-Version (supported: {})", supported.join(", ")),
+                format!(
+                    "Bad Request: unsupported MCP-Protocol-Version (supported: {})",
+                    supported.join(", ")
+                ),
             )
                 .into_response();
         }
     }
 
     // 5. Authenticate principal BEFORE checking session IDs (Mcp-Session-Id is NEVER authentication).
-    let bearer = req.headers().get(header::AUTHORIZATION)
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let principal = match &st.auth {
         AuthMode::Disabled => "anonymous".to_string(),
         AuthMode::Bearer(expected) => {
-            let ok = bearer.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+            let ok =
+                bearer.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
             if !ok {
-                let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized: valid Bearer token required").into_response();
-                resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                st.write_audit(&method, &path, StatusCode::UNAUTHORIZED.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized: valid Bearer token required",
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                st.write_audit(
+                    &method,
+                    &path,
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    "unauthenticated",
+                    proto_hdr.as_deref(),
+                    started.elapsed().as_millis(),
+                );
                 return resp;
             }
             hash_short("bearer", expected)
         }
         AuthMode::OAuth(validator) => {
             let Some(tok) = bearer else {
-                let mut resp = (StatusCode::UNAUTHORIZED, "Unauthorized: valid OAuth 2.1 Bearer access token required").into_response();
-                if let Ok(hdr_val) = HeaderValue::from_str(&format!("Bearer resource_metadata=\"{}\"", validator.resource_metadata_url)) {
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized: valid OAuth 2.1 Bearer access token required",
+                )
+                    .into_response();
+                if let Ok(hdr_val) = HeaderValue::from_str(&format!(
+                    "Bearer resource_metadata=\"{}\"",
+                    validator.resource_metadata_url
+                )) {
                     resp.headers_mut().insert(header::WWW_AUTHENTICATE, hdr_val);
                 }
-                st.write_audit(&method, &path, StatusCode::UNAUTHORIZED.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
+                st.write_audit(
+                    &method,
+                    &path,
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    "unauthenticated",
+                    proto_hdr.as_deref(),
+                    started.elapsed().as_millis(),
+                );
                 return resp;
             };
             match validator.verify_token(tok) {
@@ -484,7 +635,14 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
                             resp.headers_mut().insert(header::WWW_AUTHENTICATE, hdr_val);
                         }
                     }
-                    st.write_audit(&method, &path, code.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
+                    st.write_audit(
+                        &method,
+                        &path,
+                        code.as_u16(),
+                        "unauthenticated",
+                        proto_hdr.as_deref(),
+                        started.elapsed().as_millis(),
+                    );
                     return resp;
                 }
             }
@@ -493,9 +651,21 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
 
     // 6. Rate limiting per authenticated principal.
     if !st.check_rate_limit(&principal) {
-        let mut resp = (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests: rate limit exceeded").into_response();
-        resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        st.write_audit(&method, &path, StatusCode::TOO_MANY_REQUESTS.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too Many Requests: rate limit exceeded",
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        st.write_audit(
+            &method,
+            &path,
+            StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            &principal,
+            proto_hdr.as_deref(),
+            started.elapsed().as_millis(),
+        );
         return resp;
     }
 
@@ -507,13 +677,30 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
         .and_then(|s| s.trim().parse::<usize>().ok())
         && cl > st.max_body_bytes
     {
-        st.write_audit(&method, &path, StatusCode::PAYLOAD_TOO_LARGE.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
-        return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large: request body exceeds limit").into_response();
+        st.write_audit(
+            &method,
+            &path,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            &principal,
+            proto_hdr.as_deref(),
+            started.elapsed().as_millis(),
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Payload Too Large: request body exceeds limit",
+        )
+            .into_response();
     }
 
     // 8. Enforce Mcp-Session-Id <-> authenticated principal binding (FAIL CLOSED: prevents cross-principal session hijack).
     let session_hdr_name = HeaderName::from_static("mcp-session-id");
-    if let Some(req_sid) = req.headers().get(&session_hdr_name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(req_sid) = req
+        .headers()
+        .get(&session_hdr_name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let mut map = st.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, (_, ts)| now.duration_since(*ts) < SESSION_TTL);
@@ -522,23 +709,55 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
                 *ts = now;
             }
             Some(_) => {
-                st.write_audit(&method, &path, StatusCode::FORBIDDEN.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
-                return (StatusCode::FORBIDDEN, "Forbidden: Mcp-Session-Id is bound to a different principal").into_response();
+                st.write_audit(
+                    &method,
+                    &path,
+                    StatusCode::FORBIDDEN.as_u16(),
+                    &principal,
+                    proto_hdr.as_deref(),
+                    started.elapsed().as_millis(),
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    "Forbidden: Mcp-Session-Id is bound to a different principal",
+                )
+                    .into_response();
             }
             None => {
-                st.write_audit(&method, &path, StatusCode::NOT_FOUND.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
+                st.write_audit(
+                    &method,
+                    &path,
+                    StatusCode::NOT_FOUND.as_u16(),
+                    &principal,
+                    proto_hdr.as_deref(),
+                    started.elapsed().as_millis(),
+                );
                 return (StatusCode::NOT_FOUND, "Session not found or expired").into_response();
             }
         }
     }
 
-    let req = if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+    let req = if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
         let (parts, body) = req.into_parts();
         match axum::body::to_bytes(body, st.max_body_bytes).await {
             Ok(bytes) => Request::from_parts(parts, Body::from(bytes)),
             Err(_) => {
-                st.write_audit(&method, &path, StatusCode::PAYLOAD_TOO_LARGE.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
-                return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large: request body exceeds limit").into_response();
+                st.write_audit(
+                    &method,
+                    &path,
+                    StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                    &principal,
+                    proto_hdr.as_deref(),
+                    started.elapsed().as_millis(),
+                );
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Payload Too Large: request body exceeds limit",
+                )
+                    .into_response();
             }
         }
     } else {
@@ -548,26 +767,46 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
     let resp = next.run(req).await;
 
     // Bind newly issued Mcp-Session-Id response header to the authenticated principal (evict oldest, never clear all).
-    if let Some(resp_sid) = resp.headers().get(&session_hdr_name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(resp_sid) = resp
+        .headers()
+        .get(&session_hdr_name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let mut map = st.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if map.len() >= MAX_TRACKED_SESSIONS {
             map.retain(|_, (_, ts)| now.duration_since(*ts) < SESSION_TTL);
             if map.len() >= MAX_TRACKED_SESSIONS
-                && let Some(oldest_k) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone())
+                && let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest_k);
             }
         }
-        map.entry(resp_sid.to_string()).or_insert_with(|| (principal.clone(), now));
+        map.entry(resp_sid.to_string())
+            .or_insert_with(|| (principal.clone(), now));
     }
 
-    st.write_audit(&method, &path, resp.status().as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
+    st.write_audit(
+        &method,
+        &path,
+        resp.status().as_u16(),
+        &principal,
+        proto_hdr.as_deref(),
+        started.elapsed().as_millis(),
+    );
     resp
 }
 
 pub fn validate_http_options(opts: &HttpMcpOptions) -> Result<()> {
-    let has_token = opts.auth_token.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_token = opts
+        .auth_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let has_oauth = opts.oauth.is_some();
     if !is_loopback_host(&opts.host) && !has_token && !has_oauth && !opts.insecure_no_auth {
         bail!(
@@ -575,7 +814,8 @@ pub fn validate_http_options(opts: &HttpMcpOptions) -> Result<()> {
             opts.host
         );
     }
-    if !is_loopback_host(&opts.host) && opts.allowed_roots.is_empty() && opts.default_root.is_none() {
+    if !is_loopback_host(&opts.host) && opts.allowed_roots.is_empty() && opts.default_root.is_none()
+    {
         bail!(
             "refusing to bind MCP HTTP server on non-loopback host '{}' without --allowed-root <DIR> or --root <DIR>.",
             opts.host
@@ -584,19 +824,28 @@ pub fn validate_http_options(opts: &HttpMcpOptions) -> Result<()> {
     Ok(())
 }
 
-pub fn build_http_mcp_router_with_info(opts: &HttpMcpOptions) -> Result<(Router, ResolvedAuthInfo)> {
+pub fn build_http_mcp_router_with_info(
+    opts: &HttpMcpOptions,
+) -> Result<(Router, ResolvedAuthInfo)> {
     validate_http_options(opts)?;
     let raw_roots = if !opts.allowed_roots.is_empty() {
         opts.allowed_roots.clone()
     } else if let Some(ref r) = opts.default_root {
         vec![r.clone()]
     } else {
-        vec![std::env::current_dir().context("failed to determine current directory for HTTP sandbox")?]
+        vec![
+            std::env::current_dir()
+                .context("failed to determine current directory for HTTP sandbox")?,
+        ]
     };
     let effective_allowed_roots = canonicalize_allowed_roots(&raw_roots)?;
     let allowed = build_allowed_hosts(&opts.host, &opts.allow_hosts);
 
-    let max_body = if opts.max_body_bytes == 0 { DEFAULT_MAX_BODY_BYTES } else { opts.max_body_bytes };
+    let max_body = if opts.max_body_bytes == 0 {
+        DEFAULT_MAX_BODY_BYTES
+    } else {
+        opts.max_body_bytes
+    };
     let mut cfg = StreamableHttpServerConfig::default();
     cfg.allowed_hosts = allowed.iter().cloned().collect();
     cfg.json_response = true;
@@ -609,7 +858,6 @@ pub fn build_http_mcp_router_with_info(opts: &HttpMcpOptions) -> Result<(Router,
             Ok(SkellyCodeMcp::with_policy_and_cache(
                 default_root.clone(),
                 effective_allowed_roots.clone(),
-                true,
                 Arc::clone(&shared_cache),
             ))
         },
@@ -622,19 +870,36 @@ pub fn build_http_mcp_router_with_info(opts: &HttpMcpOptions) -> Result<(Router,
         let meta = validator.metadata();
         (
             AuthMode::OAuth(validator),
-            ResolvedAuthInfo { ephemeral_token: None, oauth_enabled: true, auth_disabled: false },
+            ResolvedAuthInfo {
+                ephemeral_token: None,
+                oauth_enabled: true,
+                auth_disabled: false,
+            },
             Some(meta),
         )
-    } else if let Some(tok) = opts.auth_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(tok) = opts
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         (
             AuthMode::Bearer(Arc::new(tok.to_string())),
-            ResolvedAuthInfo { ephemeral_token: None, oauth_enabled: false, auth_disabled: false },
+            ResolvedAuthInfo {
+                ephemeral_token: None,
+                oauth_enabled: false,
+                auth_disabled: false,
+            },
             None,
         )
     } else if opts.insecure_no_auth {
         (
             AuthMode::Disabled,
-            ResolvedAuthInfo { ephemeral_token: None, oauth_enabled: false, auth_disabled: true },
+            ResolvedAuthInfo {
+                ephemeral_token: None,
+                oauth_enabled: false,
+                auth_disabled: true,
+            },
             None,
         )
     } else {
@@ -642,7 +907,11 @@ pub fn build_http_mcp_router_with_info(opts: &HttpMcpOptions) -> Result<(Router,
         let ephem = generate_csprng_token();
         (
             AuthMode::Bearer(Arc::new(ephem.clone())),
-            ResolvedAuthInfo { ephemeral_token: Some(ephem), oauth_enabled: false, auth_disabled: false },
+            ResolvedAuthInfo {
+                ephemeral_token: Some(ephem),
+                oauth_enabled: false,
+                auth_disabled: false,
+            },
             None,
         )
     };
@@ -667,14 +936,20 @@ pub fn build_http_mcp_router_with_info(opts: &HttpMcpOptions) -> Result<(Router,
         let m1 = Arc::new(meta);
         let m2 = Arc::clone(&m1);
         router = router
-            .route("/.well-known/oauth-protected-resource", get(move || {
-                let m = Arc::clone(&m1);
-                async move { Json((*m).clone()) }
-            }))
-            .route("/.well-known/oauth-protected-resource/mcp", get(move || {
-                let m = Arc::clone(&m2);
-                async move { Json((*m).clone()) }
-            }));
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(move || {
+                    let m = Arc::clone(&m1);
+                    async move { Json((*m).clone()) }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(move || {
+                    let m = Arc::clone(&m2);
+                    async move { Json((*m).clone()) }
+                }),
+            );
     }
 
     let router = router.layer(middleware::from_fn_with_state(sec, security_middleware));
@@ -709,12 +984,17 @@ pub async fn serve_http_mcp(opts: HttpMcpOptions) -> Result<()> {
         eprintln!("Auth: static Bearer token enabled");
     }
     if is_loopback_host(&opts.host) {
-        eprintln!("Tip (remote/mobile HTTPS over Tailscale): tailscale serve --bg {}", addr.port());
+        eprintln!(
+            "Tip (remote/mobile HTTPS over Tailscale): tailscale serve --bg {}",
+            addr.port()
+        );
     }
     eprintln!("Press Ctrl+C to stop.");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
         .await?;
     Ok(())
 }
@@ -755,7 +1035,10 @@ mod tests {
         let mut opts = base_opts();
         opts.host = "0.0.0.0".into();
         let err = validate_http_options(&opts).unwrap_err();
-        assert!(err.to_string().contains("auth") || err.to_string().contains("loopback"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("auth") || err.to_string().contains("loopback"),
+            "unexpected error: {err}"
+        );
         opts.auth_token = Some("s3cr3t-token-123456".into());
         assert!(validate_http_options(&opts).is_err());
         opts.allowed_roots = vec![PathBuf::from("/tmp")];
@@ -772,14 +1055,19 @@ mod tests {
         let app = build_http_mcp_router(&opts).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
         // Untrusted Origin -> 403
         let evil_origin = raw_send(addr, &format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.attacker.com\r\nAuthorization: Bearer top-secret-bearer\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
             addr.port()
         )).await;
-        assert!(evil_origin.starts_with("HTTP/1.1 403"), "got:\n{evil_origin}");
+        assert!(
+            evil_origin.starts_with("HTTP/1.1 403"),
+            "got:\n{evil_origin}"
+        );
 
         // Untrusted Host on /health -> 403 (anti-DNS-rebinding across ALL routes)
         let evil_host = raw_send(addr, "GET /health HTTP/1.1\r\nHost: evil.attacker.com\r\nAuthorization: Bearer top-secret-bearer\r\nConnection: close\r\n\r\n").await;
@@ -790,7 +1078,10 @@ mod tests {
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: null\r\nAuthorization: Bearer top-secret-bearer\r\nConnection: close\r\n\r\n",
             addr.port()
         )).await;
-        assert!(null_origin.starts_with("HTTP/1.1 403"), "got:\n{null_origin}");
+        assert!(
+            null_origin.starts_with("HTTP/1.1 403"),
+            "got:\n{null_origin}"
+        );
 
         // Missing Bearer -> 401
         let unauth = raw_send(addr, &format!(
@@ -798,7 +1089,11 @@ mod tests {
             addr.port()
         )).await;
         assert!(unauth.starts_with("HTTP/1.1 401"), "got:\n{unauth}");
-        assert!(unauth.to_ascii_lowercase().contains("www-authenticate: bearer"));
+        assert!(
+            unauth
+                .to_ascii_lowercase()
+                .contains("www-authenticate: bearer")
+        );
 
         // Invalid MCP-Protocol-Version -> 400
         let bad_ver = raw_send(addr, &format!(
@@ -825,27 +1120,47 @@ mod tests {
         opts.audit_log = Some(audit.clone());
 
         let (app, info) = build_http_mcp_router_with_info(&opts).unwrap();
-        let ephem = info.ephemeral_token.expect("loopback must generate ephemeral token by default");
+        let ephem = info
+            .ephemeral_token
+            .expect("loopback must generate ephemeral token by default");
         assert!(ephem.len() >= 32);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
         // Without token -> 401
-        let r0 = raw_send(addr, &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port())).await;
+        let r0 = raw_send(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
         assert!(r0.starts_with("HTTP/1.1 401"), "got:\n{r0}");
 
         // With ephemeral token -> 200 twice, then 429 on 3rd burst request
-        let ok_req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {ephem}\r\nConnection: close\r\n\r\n", addr.port());
+        let ok_req = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {ephem}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
         assert!(raw_send(addr, &ok_req).await.starts_with("HTTP/1.1 200"));
         assert!(raw_send(addr, &ok_req).await.starts_with("HTTP/1.1 200"));
         let limited = raw_send(addr, &ok_req).await;
-        assert!(limited.starts_with("HTTP/1.1 429"), "expected 429, got:\n{limited}");
+        assert!(
+            limited.starts_with("HTTP/1.1 429"),
+            "expected 429, got:\n{limited}"
+        );
 
         // Audit log exists, mode 0600 on Unix, valid JSONL, and NEVER contains raw ephemeral token
         let log_raw = fs::read_to_string(&audit).unwrap();
-        assert!(!log_raw.contains(&ephem), "raw bearer token leaked into audit log!");
+        assert!(
+            !log_raw.contains(&ephem),
+            "raw bearer token leaked into audit log!"
+        );
         assert!(log_raw.lines().count() >= 4);
         for line in log_raw.lines() {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -854,7 +1169,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&audit).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&audit).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         handle.abort();
     }
@@ -862,10 +1180,12 @@ mod tests {
     #[tokio::test]
     async fn oauth21_resource_server_metadata_audience_scopes_and_session_binding() {
         // RFC 8037 Appendix A.1 public Ed25519 test key vector (standard non-secret test vector)
-        let d_bytes = URL_SAFE_NO_PAD.decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A").unwrap();
+        let d_bytes = URL_SAFE_NO_PAD
+            .decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A")
+            .unwrap();
         let mut pkcs8_der = vec![
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
-            0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
         ];
         pkcs8_der.extend_from_slice(&d_bytes);
         let enc_key = EncodingKey::from_ed_der(&pkcs8_der);
@@ -893,7 +1213,9 @@ mod tests {
         assert!(info.oauth_enabled);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
         // 1. RFC 9728 Protected Resource Metadata discovery
         let meta_resp = raw_send(addr, &format!(
@@ -901,13 +1223,20 @@ mod tests {
             addr.port()
         )).await;
         assert!(meta_resp.starts_with("HTTP/1.1 200"), "got:\n{meta_resp}");
-        assert!(meta_resp.contains("https://mcp.example.internal/mcp") && meta_resp.contains("https://auth.example.internal"));
+        assert!(
+            meta_resp.contains("https://mcp.example.internal/mcp")
+                && meta_resp.contains("https://auth.example.internal")
+        );
 
         // 2. Unauthenticated request -> 401 with RFC 9728 resource_metadata challenge
-        let unauth = raw_send(addr, &format!(
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            addr.port()
-        )).await;
+        let unauth = raw_send(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
         assert!(unauth.starts_with("HTTP/1.1 401"), "got:\n{unauth}");
         assert!(unauth.contains("resource_metadata=\"https://mcp.example.internal/.well-known/oauth-protected-resource\""));
 
@@ -922,7 +1251,13 @@ mod tests {
         };
 
         // 3. Valid JWT -> 200
-        let valid_jwt = sign("alice", "https://auth.example.internal", "https://mcp.example.internal/mcp", now + 300, "skelly:read");
+        let valid_jwt = sign(
+            "alice",
+            "https://auth.example.internal",
+            "https://mcp.example.internal/mcp",
+            now + 300,
+            "skelly:read",
+        );
         let r_ok = raw_send(addr, &format!(
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {valid_jwt}\r\nConnection: close\r\n\r\n",
             addr.port()
@@ -930,30 +1265,62 @@ mod tests {
         assert!(r_ok.starts_with("HTTP/1.1 200"), "got:\n{r_ok}");
 
         // 4. Wrong audience (RFC 8707 confused deputy) -> 401
-        let wrong_aud = sign("alice", "https://auth.example.internal", "https://other.example.internal/mcp", now + 300, "skelly:read");
+        let wrong_aud = sign(
+            "alice",
+            "https://auth.example.internal",
+            "https://other.example.internal/mcp",
+            now + 300,
+            "skelly:read",
+        );
         let r_aud = raw_send(addr, &format!(
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {wrong_aud}\r\nConnection: close\r\n\r\n",
             addr.port()
         )).await;
-        assert!(r_aud.starts_with("HTTP/1.1 401"), "expected 401 on wrong aud, got:\n{r_aud}");
+        assert!(
+            r_aud.starts_with("HTTP/1.1 401"),
+            "expected 401 on wrong aud, got:\n{r_aud}"
+        );
 
         // 5. Expired token -> 401
-        let expired = sign("alice", "https://auth.example.internal", "https://mcp.example.internal/mcp", now - 120, "skelly:read");
+        let expired = sign(
+            "alice",
+            "https://auth.example.internal",
+            "https://mcp.example.internal/mcp",
+            now - 120,
+            "skelly:read",
+        );
         let r_exp = raw_send(addr, &format!(
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {expired}\r\nConnection: close\r\n\r\n",
             addr.port()
         )).await;
-        assert!(r_exp.starts_with("HTTP/1.1 401"), "expected 401 on expired jwt, got:\n{r_exp}");
+        assert!(
+            r_exp.starts_with("HTTP/1.1 401"),
+            "expected 401 on expired jwt, got:\n{r_exp}"
+        );
 
         // 6. Missing required scope -> 403 with RFC 6750 / MCP 2025-11-25 WWW-Authenticate challenge
-        let no_scope = sign("alice", "https://auth.example.internal", "https://mcp.example.internal/mcp", now + 300, "other:scope");
+        let no_scope = sign(
+            "alice",
+            "https://auth.example.internal",
+            "https://mcp.example.internal/mcp",
+            now + 300,
+            "other:scope",
+        );
         let r_scp = raw_send(addr, &format!(
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {no_scope}\r\nConnection: close\r\n\r\n",
             addr.port()
         )).await;
-        assert!(r_scp.starts_with("HTTP/1.1 403"), "expected 403 on missing scope, got:\n{r_scp}");
+        assert!(
+            r_scp.starts_with("HTTP/1.1 403"),
+            "expected 403 on missing scope, got:\n{r_scp}"
+        );
         let r_scp_low = r_scp.to_ascii_lowercase();
-        assert!(r_scp_low.contains("www-authenticate:") && r_scp_low.contains("insufficient_scope") && r_scp_low.contains("resource_metadata="), "got:\n{r_scp}");
+        assert!(
+            r_scp_low.contains("www-authenticate:")
+                && r_scp_low.contains("insufficient_scope")
+                && r_scp_low.contains("resource_metadata="),
+            "got:\n{r_scp}"
+        );
 
         // 7. End-to-end Mcp-Session-Id principal binding on POST /mcp
         let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
@@ -961,12 +1328,16 @@ mod tests {
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nAuthorization: Bearer {valid_jwt}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
             addr.port(), init_body.len()
         )).await;
-        assert!(r_init.starts_with("HTTP/1.1 200"), "expected 200 on MCP initialize, got:\n{r_init}");
+        assert!(
+            r_init.starts_with("HTTP/1.1 200"),
+            "expected 200 on MCP initialize, got:\n{r_init}"
+        );
         let sid = r_init
             .lines()
             .find_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_string())
             })
             .expect("MCP initialize response must include Mcp-Session-Id header");
         assert!(!sid.is_empty());
@@ -977,15 +1348,27 @@ mod tests {
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{notif_body}",
             addr.port(), notif_body.len()
         )).await;
-        assert!(r_noauth.starts_with("HTTP/1.1 401"), "expected 401 when replaying session without auth, got:\n{r_noauth}");
+        assert!(
+            r_noauth.starts_with("HTTP/1.1 401"),
+            "expected 401 when replaying session without auth, got:\n{r_noauth}"
+        );
 
         // 7b. Mcp-Session-Id replayed by different authenticated principal (bob) -> 403
-        let bob_jwt = sign("bob", "https://auth.example.internal", "https://mcp.example.internal/mcp", now + 300, "skelly:read");
+        let bob_jwt = sign(
+            "bob",
+            "https://auth.example.internal",
+            "https://mcp.example.internal/mcp",
+            now + 300,
+            "skelly:read",
+        );
         let r_hijack = raw_send(addr, &format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nAuthorization: Bearer {bob_jwt}\r\nMcp-Session-Id: {sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{notif_body}",
             addr.port(), notif_body.len()
         )).await;
-        assert!(r_hijack.starts_with("HTTP/1.1 403"), "expected 403 on cross-principal Mcp-Session-Id reuse, got:\n{r_hijack}");
+        assert!(
+            r_hijack.starts_with("HTTP/1.1 403"),
+            "expected 403 on cross-principal Mcp-Session-Id reuse, got:\n{r_hijack}"
+        );
 
         // 7c. Mcp-Session-Id used by legitimate owner (alice) -> 200 or 202
         let r_owner = raw_send(addr, &format!(
@@ -1009,14 +1392,56 @@ mod tests {
         let app = build_http_mcp_router(&opts).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
         let big_body = "x".repeat(128);
         let resp = raw_send(addr, &format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer body-limit-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
             addr.port(), big_body.len()
         )).await;
-        assert!(resp.starts_with("HTTP/1.1 413"), "expected 413 Payload Too Large, got:\n{resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large, got:\n{resp}"
+        );
         handle.abort();
+    }
+
+    #[test]
+    fn rate_limit_evicts_oldest_without_clearing_active_bucket() {
+        let st = SecurityState {
+            allowed_hosts: Arc::new(HashSet::new()),
+            auth: AuthMode::Disabled,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            rate_limit_rpm: 1,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            audit_log: None,
+            audit_lock: Arc::new(Mutex::new(())),
+        };
+        // Exhaust hot bucket
+        assert!(st.check_rate_limit("hot-attacker"));
+        assert!(!st.check_rate_limit("hot-attacker"));
+        // Insert oldest dummy key and fill to capacity
+        {
+            let mut m = st.buckets.lock().unwrap();
+            let old = Instant::now() - Duration::from_secs(60);
+            for i in 0..MAX_TRACKED_RATE_KEYS {
+                m.insert(
+                    format!("flood-{i}"),
+                    RateBucket {
+                        tokens: 1.0,
+                        last: old,
+                    },
+                );
+            }
+        }
+        // New key triggers single-entry oldest eviction, preserving hot-attacker's exhausted bucket
+        assert!(st.check_rate_limit("brand-new-key"));
+        assert!(
+            !st.check_rate_limit("hot-attacker"),
+            "hot bucket must not be reset by key flood"
+        );
     }
 }

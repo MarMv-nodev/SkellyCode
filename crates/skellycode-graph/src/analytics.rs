@@ -27,7 +27,10 @@ pub struct TransientGraph {
 }
 
 impl TransientGraph {
-    fn from_bridge_snapshot(nodes: Vec<BridgeNodeLite>, edges: Vec<(u32, u32, CompactEdge)>) -> Self {
+    fn from_bridge_snapshot(
+        nodes: Vec<BridgeNodeLite>,
+        edges: Vec<(u32, u32, CompactEdge)>,
+    ) -> Self {
         let n = nodes.len();
         let mut id_to_idx = HashMap::with_capacity(n);
         for (i, node) in nodes.iter().enumerate() {
@@ -60,9 +63,21 @@ impl TransientGraph {
         }
 
         let mut out_targets = vec![0u32; valid_edges];
-        let mut out_edges = vec![CompactEdge { kind: EdgeKind::Imports, confidence: skellycode_core::Confidence::HeuristicName }; valid_edges];
+        let mut out_edges = vec![
+            CompactEdge {
+                kind: EdgeKind::Imports,
+                confidence: skellycode_core::Confidence::HeuristicName
+            };
+            valid_edges
+        ];
         let mut in_sources = vec![0u32; valid_edges];
-        let mut in_edges = vec![CompactEdge { kind: EdgeKind::Imports, confidence: skellycode_core::Confidence::HeuristicName }; valid_edges];
+        let mut in_edges = vec![
+            CompactEdge {
+                kind: EdgeKind::Imports,
+                confidence: skellycode_core::Confidence::HeuristicName
+            };
+            valid_edges
+        ];
         let mut out_cur = out_offsets[..n].to_vec();
         let mut in_cur = in_offsets[..n].to_vec();
 
@@ -80,7 +95,10 @@ impl TransientGraph {
                 in_cur[vi] = ip + 1;
             }
         }
-        let deg_penalties: Vec<f64> = in_degrees.iter().map(|&d| 0.65 * (1.0 + d as f64).ln()).collect();
+        let deg_penalties: Vec<f64> = in_degrees
+            .iter()
+            .map(|&d| 0.65 * (1.0 + d as f64).ln())
+            .collect();
         Self {
             nodes,
             id_to_idx,
@@ -111,7 +129,12 @@ impl TransientGraph {
 }
 
 /// Compact CSR PageRank on raw `(u32, u32)` non-contains edges.
-fn compute_pagerank_csr(n: usize, edges: &[(u32, u32)], hub_damps: &[f64], iterations: usize) -> Vec<f64> {
+fn compute_pagerank_csr(
+    n: usize,
+    edges: &[(u32, u32)],
+    hub_damps: &[f64],
+    iterations: usize,
+) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
@@ -253,7 +276,11 @@ pub fn run_transient_analytics(store: &mut SkellyStore) -> Result<AnalyticsSumma
 
     let mut updates = Vec::new();
     let mut top_hub_idxs: Vec<(usize, f64)> = Vec::with_capacity(9);
-    let inv_k = if max_k_core > 0 { 0.25 / max_k_core as f64 } else { 0.0 };
+    let inv_k = if max_k_core > 0 {
+        0.25 / max_k_core as f64
+    } else {
+        0.0
+    };
     for (i, node) in nodes.iter().enumerate() {
         let mut score = (0.75 * pr[i] + kcore[i] as f64 * inv_k).clamp(0.0, 1.0);
         if node.is_test {
@@ -301,7 +328,10 @@ pub fn run_transient_analytics(store: &mut SkellyStore) -> Result<AnalyticsSumma
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skellycode_core::{Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, resolve_project_identity};
+    use skellycode_core::{
+        Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
+        resolve_project_identity,
+    };
 
     #[test]
     fn preserves_defining_subsystem_and_deprioritizes_test_nodes() {
@@ -309,38 +339,170 @@ mod tests {
         let id = resolve_project_identity(tmp.path()).unwrap();
         let mut store = SkellyStore::open(&tmp.path().join("g.db")).unwrap();
         let files = vec![
-            FileRecord { path: "crates/cli/src/ops.rs".into(), language: "rust".into(), content_hash: "h1".into(), size_bytes: 50, line_count: 10, mtime_secs: 0 },
-            FileRecord { path: "crates/core/src/store.rs".into(), language: "rust".into(), content_hash: "h2".into(), size_bytes: 50, line_count: 10, mtime_secs: 0 },
+            FileRecord {
+                path: "crates/cli/src/ops.rs".into(),
+                language: "rust".into(),
+                content_hash: "h1".into(),
+                size_bytes: 50,
+                line_count: 10,
+                mtime_secs: 0,
+            },
+            FileRecord {
+                path: "crates/core/src/store.rs".into(),
+                language: "rust".into(),
+                content_hash: "h2".into(),
+                size_bytes: 50,
+                line_count: 10,
+                mtime_secs: 0,
+            },
         ];
-        let mut test_fn = NodeRecord::simple("sym:crates/cli/src/ops.rs#test_runner", NodeKind::Callable, "test_runner", "crates/cli/src/ops.rs", "rust", "ht", 0.25, "crates/cli");
+        let mut test_fn = NodeRecord::simple(
+            "sym:crates/cli/src/ops.rs#test_runner",
+            NodeKind::Callable,
+            "test_runner",
+            "crates/cli/src/ops.rs",
+            "rust",
+            "ht",
+            0.25,
+            "crates/cli",
+        );
         test_fn.is_test = true;
         let nodes = vec![
-            NodeRecord::simple("file:crates/cli/src/ops.rs", NodeKind::File, "ops.rs", "crates/cli/src/ops.rs", "rust", "h1", 0.7, "crates/cli"),
-            NodeRecord::simple("sym:crates/cli/src/ops.rs#run_cmd", NodeKind::Callable, "run_cmd", "crates/cli/src/ops.rs", "rust", "hc", 0.6, "crates/cli"),
+            NodeRecord::simple(
+                "file:crates/cli/src/ops.rs",
+                NodeKind::File,
+                "ops.rs",
+                "crates/cli/src/ops.rs",
+                "rust",
+                "h1",
+                0.7,
+                "crates/cli",
+            ),
+            NodeRecord::simple(
+                "sym:crates/cli/src/ops.rs#run_cmd",
+                NodeKind::Callable,
+                "run_cmd",
+                "crates/cli/src/ops.rs",
+                "rust",
+                "hc",
+                0.6,
+                "crates/cli",
+            ),
             test_fn,
-            NodeRecord::simple("file:crates/core/src/store.rs", NodeKind::File, "store.rs", "crates/core/src/store.rs", "rust", "h2", 0.7, "crates/core"),
-            NodeRecord::simple("sym:crates/core/src/store.rs#open_db", NodeKind::Callable, "open_db", "crates/core/src/store.rs", "rust", "ho", 0.6, "crates/core"),
-            NodeRecord::simple("sym:crates/core/src/store.rs#query_db", NodeKind::Callable, "query_db", "crates/core/src/store.rs", "rust", "hq", 0.6, "crates/core"),
+            NodeRecord::simple(
+                "file:crates/core/src/store.rs",
+                NodeKind::File,
+                "store.rs",
+                "crates/core/src/store.rs",
+                "rust",
+                "h2",
+                0.7,
+                "crates/core",
+            ),
+            NodeRecord::simple(
+                "sym:crates/core/src/store.rs#open_db",
+                NodeKind::Callable,
+                "open_db",
+                "crates/core/src/store.rs",
+                "rust",
+                "ho",
+                0.6,
+                "crates/core",
+            ),
+            NodeRecord::simple(
+                "sym:crates/core/src/store.rs#query_db",
+                NodeKind::Callable,
+                "query_db",
+                "crates/core/src/store.rs",
+                "rust",
+                "hq",
+                0.6,
+                "crates/core",
+            ),
         ];
         let edges = vec![
-            EdgeRecord::new("file:crates/cli/src/ops.rs", "sym:crates/cli/src/ops.rs#run_cmd", EdgeKind::Contains, Confidence::ResolvedAst, ""),
-            EdgeRecord::new("file:crates/cli/src/ops.rs", "sym:crates/cli/src/ops.rs#test_runner", EdgeKind::Contains, Confidence::ResolvedAst, ""),
-            EdgeRecord::new("file:crates/core/src/store.rs", "sym:crates/core/src/store.rs#open_db", EdgeKind::Contains, Confidence::ResolvedAst, ""),
-            EdgeRecord::new("file:crates/core/src/store.rs", "sym:crates/core/src/store.rs#query_db", EdgeKind::Contains, Confidence::ResolvedAst, ""),
-            EdgeRecord::new("sym:crates/cli/src/ops.rs#run_cmd", "sym:crates/core/src/store.rs#open_db", EdgeKind::Calls, Confidence::HeuristicName, "open_db"),
-            EdgeRecord::new("sym:crates/cli/src/ops.rs#run_cmd", "sym:crates/core/src/store.rs#query_db", EdgeKind::Calls, Confidence::HeuristicName, "query_db"),
-            EdgeRecord::new("sym:crates/cli/src/ops.rs#test_runner", "sym:crates/core/src/store.rs#open_db", EdgeKind::Calls, Confidence::HeuristicName, "open_db"),
-            EdgeRecord::new("sym:crates/cli/src/ops.rs#test_runner", "sym:crates/core/src/store.rs#query_db", EdgeKind::Calls, Confidence::HeuristicName, "query_db"),
+            EdgeRecord::new(
+                "file:crates/cli/src/ops.rs",
+                "sym:crates/cli/src/ops.rs#run_cmd",
+                EdgeKind::Contains,
+                Confidence::ResolvedAst,
+                "",
+            ),
+            EdgeRecord::new(
+                "file:crates/cli/src/ops.rs",
+                "sym:crates/cli/src/ops.rs#test_runner",
+                EdgeKind::Contains,
+                Confidence::ResolvedAst,
+                "",
+            ),
+            EdgeRecord::new(
+                "file:crates/core/src/store.rs",
+                "sym:crates/core/src/store.rs#open_db",
+                EdgeKind::Contains,
+                Confidence::ResolvedAst,
+                "",
+            ),
+            EdgeRecord::new(
+                "file:crates/core/src/store.rs",
+                "sym:crates/core/src/store.rs#query_db",
+                EdgeKind::Contains,
+                Confidence::ResolvedAst,
+                "",
+            ),
+            EdgeRecord::new(
+                "sym:crates/cli/src/ops.rs#run_cmd",
+                "sym:crates/core/src/store.rs#open_db",
+                EdgeKind::Calls,
+                Confidence::HeuristicName,
+                "open_db",
+            ),
+            EdgeRecord::new(
+                "sym:crates/cli/src/ops.rs#run_cmd",
+                "sym:crates/core/src/store.rs#query_db",
+                EdgeKind::Calls,
+                Confidence::HeuristicName,
+                "query_db",
+            ),
+            EdgeRecord::new(
+                "sym:crates/cli/src/ops.rs#test_runner",
+                "sym:crates/core/src/store.rs#open_db",
+                EdgeKind::Calls,
+                Confidence::HeuristicName,
+                "open_db",
+            ),
+            EdgeRecord::new(
+                "sym:crates/cli/src/ops.rs#test_runner",
+                "sym:crates/core/src/store.rs#query_db",
+                EdgeKind::Calls,
+                Confidence::HeuristicName,
+                "query_db",
+            ),
         ];
-        store.apply_incremental_update(&id, &[], &files, &nodes, &edges).unwrap();
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &edges)
+            .unwrap();
         run_transient_analytics(&mut store).unwrap();
 
         let (snap, _) = store.export_graph_snapshot().unwrap();
-        let run_cmd = snap.iter().find(|n| n.id == "sym:crates/cli/src/ops.rs#run_cmd").unwrap();
-        let open_db = snap.iter().find(|n| n.id == "sym:crates/core/src/store.rs#open_db").unwrap();
-        let runner = snap.iter().find(|n| n.id == "sym:crates/cli/src/ops.rs#test_runner").unwrap();
+        let run_cmd = snap
+            .iter()
+            .find(|n| n.id == "sym:crates/cli/src/ops.rs#run_cmd")
+            .unwrap();
+        let open_db = snap
+            .iter()
+            .find(|n| n.id == "sym:crates/core/src/store.rs#open_db")
+            .unwrap();
+        let runner = snap
+            .iter()
+            .find(|n| n.id == "sym:crates/cli/src/ops.rs#test_runner")
+            .unwrap();
         assert_eq!(run_cmd.subsystem, "crates/cli");
         assert_eq!(open_db.subsystem, "crates/core");
-        assert!(runner.rank_score < run_cmd.rank_score, "test rank {} >= prod rank {}", runner.rank_score, run_cmd.rank_score);
+        assert!(
+            runner.rank_score < run_cmd.rank_score,
+            "test rank {} >= prod rank {}",
+            runner.rank_score,
+            run_cmd.rank_score
+        );
     }
 }

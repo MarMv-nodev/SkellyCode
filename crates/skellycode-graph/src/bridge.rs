@@ -93,7 +93,9 @@ struct PrevEdge {
 fn edge_base_cost(kind: EdgeKind, forward: bool) -> f64 {
     let base = match kind {
         EdgeKind::Contains => 0.25,
-        EdgeKind::Emits | EdgeKind::Subscribes | EdgeKind::ReadsWrites | EdgeKind::Configures => 0.70,
+        EdgeKind::Emits | EdgeKind::Subscribes | EdgeKind::ReadsWrites | EdgeKind::Configures => {
+            0.70
+        }
         EdgeKind::Calls | EdgeKind::Implements | EdgeKind::Extends => 1.00,
         EdgeKind::Imports => 1.20,
     };
@@ -111,8 +113,16 @@ fn run_dijkstra(
 ) -> (Vec<f64>, Vec<Option<PrevEdge>>, Vec<u32>) {
     let n = tg.node_count();
     let mut dist = vec![f64::INFINITY; n];
-    let mut prev = if track_prev { vec![None; n] } else { Vec::new() };
-    let mut touched = if track_prev { Vec::with_capacity(64) } else { Vec::new() };
+    let mut prev = if track_prev {
+        vec![None; n]
+    } else {
+        Vec::new()
+    };
+    let mut touched = if track_prev {
+        Vec::with_capacity(64)
+    } else {
+        Vec::new()
+    };
     let mut heap = BinaryHeap::with_capacity(64);
 
     for &s in seeds {
@@ -122,7 +132,11 @@ fn run_dijkstra(
             if track_prev {
                 touched.push(s);
             }
-            heap.push(QueueState { cost: 0.0, hops: 0, node: s });
+            heap.push(QueueState {
+                cost: 0.0,
+                hops: 0,
+                node: s,
+            });
         }
     }
 
@@ -145,9 +159,17 @@ fn run_dijkstra(
                 }
                 dist[ni] = nc;
                 if track_prev {
-                    prev[ni] = Some(PrevEdge { prev: node, edge, forward: true });
+                    prev[ni] = Some(PrevEdge {
+                        prev: node,
+                        edge,
+                        forward: true,
+                    });
                 }
-                heap.push(QueueState { cost: nc, hops: hops + 1, node: next });
+                heap.push(QueueState {
+                    cost: nc,
+                    hops: hops + 1,
+                    node: next,
+                });
             }
         }
         // Incoming CSR edges
@@ -164,9 +186,17 @@ fn run_dijkstra(
                 }
                 dist[ni] = nc;
                 if track_prev {
-                    prev[ni] = Some(PrevEdge { prev: node, edge, forward: false });
+                    prev[ni] = Some(PrevEdge {
+                        prev: node,
+                        edge,
+                        forward: false,
+                    });
                 }
-                heap.push(QueueState { cost: nc, hops: hops + 1, node: next });
+                heap.push(QueueState {
+                    cost: nc,
+                    hops: hops + 1,
+                    node: next,
+                });
             }
         }
     }
@@ -204,7 +234,9 @@ fn resolve_seeds_with<R: SeedResolver>(
 ) -> Result<(Vec<u32>, Vec<SeedSummary>)> {
     let (mut idxs, mut sums, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
     let mut add = |id: &str| -> bool {
-        let Some(&idx) = tg.id_to_idx.get(id) else { return false; };
+        let Some(&idx) = tg.id_to_idx.get(id) else {
+            return false;
+        };
         if !seen.insert(idx) {
             return false;
         }
@@ -223,16 +255,25 @@ fn resolve_seeds_with<R: SeedResolver>(
             add(&exact_id);
         }
         let hits = resolver.search_hits(q, per_q + 4)?;
-        let has_code = hits.iter().any(|h| matches!(h.kind.as_str(), "file" | "type" | "callable"));
-        let has_prod = hits
+        let has_code = hits
             .iter()
-            .any(|h| tg.id_to_idx.get(&h.id).is_some_and(|&i| !tg.nodes[i as usize].is_test));
+            .any(|h| matches!(h.kind.as_str(), "file" | "type" | "callable"));
+        let has_prod = hits.iter().any(|h| {
+            tg.id_to_idx
+                .get(&h.id)
+                .is_some_and(|&i| !tg.nodes[i as usize].is_test)
+        });
         let mut added = 0;
         for h in hits {
             if (has_code && h.kind == "data_channel") || added >= per_q {
                 continue;
             }
-            if has_prod && tg.id_to_idx.get(&h.id).is_some_and(|&i| tg.nodes[i as usize].is_test) {
+            if has_prod
+                && tg
+                    .id_to_idx
+                    .get(&h.id)
+                    .is_some_and(|&i| tg.nodes[i as usize].is_test)
+            {
                 continue;
             }
             if add(&h.id) {
@@ -255,12 +296,20 @@ fn resolve_seeds_with<R: SeedResolver>(
     Ok((idxs, sums))
 }
 
-fn reconstruct_path(tg: &TransientGraph, prev: &[Option<PrevEdge>], target: u32, total_cost: f64) -> (BridgePath, bool) {
+fn reconstruct_path(
+    tg: &TransientGraph,
+    prev: &[Option<PrevEdge>],
+    target: u32,
+    total_cost: f64,
+) -> (BridgePath, bool) {
     let (mut chain, mut cur, mut uncertain) = (Vec::new(), target, false);
     for _ in 0..33 {
         let pe = prev[cur as usize];
         if let Some(p) = pe
-            && !matches!(p.edge.confidence, Confidence::ResolvedAst | Confidence::ExactScip)
+            && !matches!(
+                p.edge.confidence,
+                Confidence::ResolvedAst | Confidence::ExactScip
+            )
         {
             uncertain = true;
         }
@@ -314,8 +363,16 @@ fn run_bridge_core<R: SeedResolver>(
     }
     let fset_all: HashSet<u32> = from_idxs.iter().copied().collect();
     let tset_all: HashSet<u32> = to_idxs.iter().copied().collect();
-    let from_distinct: Vec<u32> = from_idxs.iter().copied().filter(|n| !tset_all.contains(n)).collect();
-    let to_distinct: Vec<u32> = to_idxs.iter().copied().filter(|n| !fset_all.contains(n)).collect();
+    let from_distinct: Vec<u32> = from_idxs
+        .iter()
+        .copied()
+        .filter(|n| !tset_all.contains(n))
+        .collect();
+    let to_distinct: Vec<u32> = to_idxs
+        .iter()
+        .copied()
+        .filter(|n| !fset_all.contains(n))
+        .collect();
     let active_from: &[u32] = if !from_distinct.is_empty() && !to_distinct.is_empty() {
         &from_distinct
     } else {
@@ -356,7 +413,12 @@ fn run_bridge_core<R: SeedResolver>(
     );
     let mut substrates: Vec<SharedSubstrate> = touched_from
         .into_iter()
-        .filter(|n| !fset.contains(n) && !tset.contains(n) && tg.in_degrees[*n as usize] < 50 && dist_to[*n as usize].is_finite())
+        .filter(|n| {
+            !fset.contains(n)
+                && !tset.contains(n)
+                && tg.in_degrees[*n as usize] < 50
+                && dist_to[*n as usize].is_finite()
+        })
         .map(|node| {
             let ni = node as usize;
             let (df, dt, n) = (dist_from[ni], dist_to[ni], &tg.nodes[ni]);
@@ -378,7 +440,8 @@ fn run_bridge_core<R: SeedResolver>(
             }
         })
         .collect();
-    substrates.sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
+    substrates
+        .sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
     substrates.truncate(5);
 
     if fallback_common_dir
@@ -386,8 +449,18 @@ fn run_bridge_core<R: SeedResolver>(
         && substrates.is_empty()
         && let (Some(fs), Some(ts)) = (from_seeds.first(), to_seeds.first())
     {
-        let common: Vec<&str> = fs.path.split('/').zip(ts.path.split('/')).take_while(|(a, b)| a == b).map(|(a, _)| a).collect();
-        let anc = if common.is_empty() { ".".into() } else { common.join("/") };
+        let common: Vec<&str> = fs
+            .path
+            .split('/')
+            .zip(ts.path.split('/'))
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a)
+            .collect();
+        let anc = if common.is_empty() {
+            ".".into()
+        } else {
+            common.join("/")
+        };
         substrates.push(SharedSubstrate {
             node_id: format!("dir:{anc}"),
             name: anc.clone(),
@@ -450,8 +523,18 @@ pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
     if r.has_uncertain_edges {
         header.push_str("! note: includes heuristic/name-based edges\n");
     }
-    let clean_from = r.from_queries.iter().map(|s| sanitize_inline_untrusted(s)).collect::<Vec<_>>().join(", ");
-    let clean_to = r.to_queries.iter().map(|s| sanitize_inline_untrusted(s)).collect::<Vec<_>>().join(", ");
+    let clean_from = r
+        .from_queries
+        .iter()
+        .map(|s| sanitize_inline_untrusted(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let clean_to = r
+        .to_queries
+        .iter()
+        .map(|s| sanitize_inline_untrusted(s))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut body = format!("query: [{}] <-> [{}]\n", clean_from, clean_to);
     if !r.direct_paths.is_empty() {
         body.push_str("direct_paths:\n");
@@ -460,9 +543,15 @@ pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
             for h in &p.hops {
                 let clean_path = sanitize_inline_untrusted(&h.path);
                 let clean_name = sanitize_inline_untrusted(&h.name);
-                let loc = if h.start_line > 0 { format!("{clean_path}:{}", h.start_line) } else { clean_path };
+                let loc = if h.start_line > 0 {
+                    format!("{clean_path}:{}", h.start_line)
+                } else {
+                    clean_path
+                };
                 match (&h.via_edge, &h.direction, &h.confidence) {
-                    (Some(ek), Some(dir), Some(cf)) => blk.push_str(&format!("    {dir} [{ek}|{cf}] {clean_name} ({loc})\n")),
+                    (Some(ek), Some(dir), Some(cf)) => {
+                        blk.push_str(&format!("    {dir} [{ek}|{cf}] {clean_name} ({loc})\n"))
+                    }
                     _ => blk.push_str(&format!("    * {clean_name} ({loc})\n")),
                 }
             }

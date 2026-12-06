@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const KNOWN_REF_EXTENSIONS: &[&str] = &[
-    "rs", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "sh", "bash", "c", "h", "cc", "cpp",
-    "cxx", "hpp", "hh", "cs", "go", "java", "rb", "php", "kt", "kts", "swift", "scala", "sc",
-    "sql", "toml", "json", "yaml", "yml", "md", "proto", "thrift", "graphql", "gql", "hlsl",
-    "glsl", "wgsl", "tf", "tfvars", "hcl", "bzl", "cmake", "gradle", "xml",
+    "rs", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "sh", "bash", "c", "h", "cc", "cpp", "cxx",
+    "hpp", "hh", "cs", "go", "java", "rb", "php", "kt", "kts", "swift", "scala", "sc", "sql",
+    "toml", "json", "yaml", "yml", "md", "proto", "thrift", "graphql", "gql", "hlsl", "glsl",
+    "wgsl", "tf", "tfvars", "hcl", "bzl", "cmake", "gradle", "xml",
 ];
 
 fn normalize_rel_ref_path(raw: &str) -> String {
@@ -79,7 +79,18 @@ pub fn extract_note_references(text: &str) -> Vec<String> {
                     c.is_whitespace()
                         || matches!(
                             c,
-                            '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+                            '`' | '"'
+                                | '\''
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '{'
+                                | '}'
+                                | ','
+                                | ';'
+                                | '<'
+                                | '>'
                         )
                 })
                 .unwrap_or(candidate_slice.len());
@@ -132,7 +143,11 @@ pub fn extract_note_references(text: &str) -> Vec<String> {
         }
         if let Some(e) = end {
             let inner = text[start..e].trim();
-            if inner.starts_with("file:") || inner.starts_with("dir:") || inner.starts_with("sym:") || inner.starts_with("chan:") {
+            if inner.starts_with("file:")
+                || inner.starts_with("dir:")
+                || inner.starts_with("sym:")
+                || inner.starts_with("chan:")
+            {
                 continue;
             }
             if looks_like_repo_file_path(inner) {
@@ -186,7 +201,11 @@ pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
     }
 
     // 1. Explicit entity ID
-    if r.starts_with("file:") || r.starts_with("dir:") || r.starts_with("sym:") || r.starts_with("chan:") {
+    if r.starts_with("file:")
+        || r.starts_with("dir:")
+        || r.starts_with("sym:")
+        || r.starts_with("chan:")
+    {
         if store.lookup_node_as_hit(r)?.is_some() {
             return Ok(true);
         }
@@ -271,12 +290,30 @@ mod tests {
             and `auth::verify_token`. Ignores `https://example.com/a.rs`, `--strict`, \
             `src/*.rs`, and plain `helper`.";
         let refs = extract_note_references(text);
-        assert!(refs.contains(&"file:crates/core/src/auth.rs".to_string()), "got: {refs:?}");
-        assert!(refs.contains(&"dir:crates/core".to_string()), "got: {refs:?}");
-        assert!(refs.contains(&"sym:crates/core/src/auth.rs::verify_token".to_string()), "got: {refs:?}");
-        assert!(refs.contains(&"crates/cli/src/ops.rs".to_string()), "got: {refs:?}");
-        assert!(refs.contains(&"auth::verify_token".to_string()), "got: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("example.com") || r.contains("--strict") || r.contains('*') || r == "helper"));
+        assert!(
+            refs.contains(&"file:crates/core/src/auth.rs".to_string()),
+            "got: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"dir:crates/core".to_string()),
+            "got: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"sym:crates/core/src/auth.rs::verify_token".to_string()),
+            "got: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"crates/cli/src/ops.rs".to_string()),
+            "got: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"auth::verify_token".to_string()),
+            "got: {refs:?}"
+        );
+        assert!(!refs.iter().any(|r| r.contains("example.com")
+            || r.contains("--strict")
+            || r.contains('*')
+            || r == "helper"));
     }
 
     #[test]
@@ -307,10 +344,30 @@ mod tests {
             mtime_secs: 0,
         }];
         let nodes = vec![
-            NodeRecord::simple("file:src/auth.rs", NodeKind::File, "auth.rs", "src/auth.rs", "rust", "h1", 0.9, "src"),
-            NodeRecord::simple("sym:src/auth.rs::verify_token", NodeKind::Callable, "verify_token", "src/auth.rs", "rust", "h1", 0.9, "src"),
+            NodeRecord::simple(
+                "file:src/auth.rs",
+                NodeKind::File,
+                "auth.rs",
+                "src/auth.rs",
+                "rust",
+                "h1",
+                0.9,
+                "src",
+            ),
+            NodeRecord::simple(
+                "sym:src/auth.rs::verify_token",
+                NodeKind::Callable,
+                "verify_token",
+                "src/auth.rs",
+                "rust",
+                "h1",
+                0.9,
+                "src",
+            ),
         ];
-        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
 
         assert!(reference_exists(&store, "file:src/auth.rs").unwrap());
         assert!(reference_exists(&store, "dir:src").unwrap());

@@ -94,9 +94,9 @@ fn is_uuid(s: &str) -> bool {
         && b[13] == b'-'
         && b[18] == b'-'
         && b[23] == b'-'
-        && b.iter().enumerate().all(|(i, &c)| {
-            matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit()
-        })
+        && b.iter()
+            .enumerate()
+            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
 fn is_benign_placeholder_or_hash(val: &str) -> bool {
@@ -110,9 +110,16 @@ fn is_benign_placeholder_or_hash(val: &str) -> bool {
     if (val.starts_with('<') && val.ends_with('>')) || val.starts_with("${") {
         return true;
     }
-    if ["changeme", "placeholder", "dummy", "your_", "xxxx", "redacted"]
-        .iter()
-        .any(|p| low.contains(p))
+    if [
+        "changeme",
+        "placeholder",
+        "dummy",
+        "your_",
+        "xxxx",
+        "redacted",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
         || low == "example"
         || low.starts_with("example_")
         || low.ends_with("_example")
@@ -122,7 +129,9 @@ fn is_benign_placeholder_or_hash(val: &str) -> bool {
     if (val.starts_with("./") || val.starts_with("../") || val.starts_with('/'))
         && !val.contains('@')
         && !val.contains('+')
-        && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
     {
         return true;
     }
@@ -131,16 +140,32 @@ fn is_benign_placeholder_or_hash(val: &str) -> bool {
 
 fn is_benign_hash_key(key: &str) -> bool {
     let low = key.to_ascii_lowercase();
-    ["commit", "sha", "hash", "checksum", "integrity", "digest", "rev", "oid", "uuid", "etag", "version", "request_id", "trace_id"]
-        .iter()
-        .any(|k| low.contains(k))
+    [
+        "commit",
+        "sha",
+        "hash",
+        "checksum",
+        "integrity",
+        "digest",
+        "rev",
+        "oid",
+        "uuid",
+        "etag",
+        "version",
+        "request_id",
+        "trace_id",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
 }
 
 fn is_sensitive_key(key: &str) -> bool {
     let low = key.to_ascii_lowercase();
-    ["key", "secret", "token", "pass", "pwd", "auth", "cred", "dsn", "salt"]
-        .iter()
-        .any(|k| low.contains(k))
+    [
+        "key", "secret", "token", "pass", "pwd", "auth", "cred", "dsn", "salt",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
 }
 
 struct RedactRules {
@@ -254,8 +279,12 @@ mod tests {
 
     #[test]
     fn strips_private_blocks_and_tokens() {
-        let clean = redact_sensitive("Summary <private>my secret note\nline2</private> token ghp_1234567890abcdefghijklmno and AIzaSyDummyKeyValue1234567890abcdef");
-        assert!(!clean.contains("my secret note") && !clean.contains("ghp_") && !clean.contains("AIza"));
+        let clean = redact_sensitive(
+            "Summary <private>my secret note\nline2</private> token ghp_1234567890abcdefghijklmno and AIzaSyDummyKeyValue1234567890abcdef",
+        );
+        assert!(
+            !clean.contains("my secret note") && !clean.contains("ghp_") && !clean.contains("AIza")
+        );
         assert!(clean.contains("[redacted]") && clean.contains("[REDACTED_TOKEN]"));
     }
 
@@ -270,15 +299,40 @@ mod tests {
         let samples = [
             ("aws", "AKIAIOSFODNN7EXAMPLE", "[REDACTED_TOKEN]"),
             ("gitlab", "glpat-AbCdEf1234567890_xyz", "[REDACTED_TOKEN]"),
-            ("stripe", "sk_live_51AbCdEfGhIjKlMnOpQrStUv", "[REDACTED_TOKEN]"),
-            ("slack_wh", "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX", "[REDACTED_WEBHOOK]"),
-            ("jwt", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "[REDACTED_JWT]"),
-            ("pg", "postgres://admin:S3cr3tPassWord!@db.internal:5432/prod", "postgres://[REDACTED_CREDENTIALS]@db.internal:5432/prod"),
+            (
+                "stripe",
+                "sk_live_51AbCdEfGhIjKlMnOpQrStUv",
+                "[REDACTED_TOKEN]",
+            ),
+            (
+                "slack_wh",
+                "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+                "[REDACTED_WEBHOOK]",
+            ),
+            (
+                "jwt",
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+                "[REDACTED_JWT]",
+            ),
+            (
+                "pg",
+                "postgres://admin:S3cr3tPassWord!@db.internal:5432/prod",
+                "postgres://[REDACTED_CREDENTIALS]@db.internal:5432/prod",
+            ),
         ];
         for (lbl, raw, expected) in samples {
             let clean = redact_sensitive(raw);
-            assert!(clean.contains(expected), "{lbl}: expected '{expected}' in '{clean}'");
-            assert!(!clean.contains("S3cr3tPassWord") && !clean.contains("AKIAIOSFODNN7EXAMPLE") && !clean.contains("glpat-") && !clean.contains("sk_live_"), "{lbl}: leaked secret in '{clean}'");
+            assert!(
+                clean.contains(expected),
+                "{lbl}: expected '{expected}' in '{clean}'"
+            );
+            assert!(
+                !clean.contains("S3cr3tPassWord")
+                    && !clean.contains("AKIAIOSFODNN7EXAMPLE")
+                    && !clean.contains("glpat-")
+                    && !clean.contains("sk_live_"),
+                "{lbl}: leaked secret in '{clean}'"
+            );
         }
     }
 
@@ -286,7 +340,11 @@ mod tests {
     fn redacts_high_entropy_generic_assignments_without_false_positives() {
         let secret_line = "my_custom_token = \"v9$K2mPq8Lx4Rn7Tz1Wb6Yc3Hf5Jd0\"";
         let clean_secret = redact_sensitive(secret_line);
-        assert!(!clean_secret.contains("v9$K2mPq8Lx4Rn7Tz1Wb6Yc3Hf5Jd0") && clean_secret.contains("[REDACTED_SECRET]"), "got: {clean_secret}");
+        assert!(
+            !clean_secret.contains("v9$K2mPq8Lx4Rn7Tz1Wb6Yc3Hf5Jd0")
+                && clean_secret.contains("[REDACTED_SECRET]"),
+            "got: {clean_secret}"
+        );
 
         let benign = [
             "request_id = \"550e8400-e29b-41d4-a716-446655440000\"",
@@ -295,7 +353,11 @@ mod tests {
             "api_key = \"changeme_example_placeholder\"",
         ];
         for line in benign {
-            assert_eq!(redact_sensitive(line), line, "false positive on benign line: {line}");
+            assert_eq!(
+                redact_sensitive(line),
+                line,
+                "false positive on benign line: {line}"
+            );
         }
     }
 
@@ -303,10 +365,17 @@ mod tests {
     fn redacts_json_quoted_keys_aws_slash_secrets_pgp_and_unclosed_private() {
         let json_secret = r#"{"api_key": "supersecretvalue1234", "aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#;
         let clean = redact_sensitive(json_secret);
-        assert!(!clean.contains("supersecretvalue1234"), "leaked json api_key: {clean}");
-        assert!(!clean.contains("wJalrXUtnFEMI"), "leaked aws secret with slash: {clean}");
+        assert!(
+            !clean.contains("supersecretvalue1234"),
+            "leaked json api_key: {clean}"
+        );
+        assert!(
+            !clean.contains("wJalrXUtnFEMI"),
+            "leaked aws secret with slash: {clean}"
+        );
 
-        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----";
+        let pgp =
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----";
         assert_eq!(redact_sensitive(pgp), "[REDACTED_PRIVATE_KEY]");
 
         let unclosed = "visible <private>secret_never_closed";
