@@ -9,8 +9,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use skellycode_core::{
     LocalEmbedder, ModelDownloadOptions, PersistenceMode, base_data_dir, builtin_pinned_models,
-    configured_local_model_id, default_vault_dir, dir_size_bytes, is_offline_mode,
-    models_cache_dir, vault_init, vault_status, vault_sync,
+    configured_local_model_id, default_local_model_id, default_vault_dir, dir_size_bytes,
+    is_offline_mode, models_cache_dir, resolve_local_model_id, vault_init, vault_status,
+    vault_sync,
 };
 use std::{io::Read, path::PathBuf};
 
@@ -30,9 +31,9 @@ enum ModelsAction {
     Status,
     /// Explicitly download/verify a pinned local CPU embedding model into ~/.cache/skellycode/models/.
     Prefetch {
-        /// Model ID defined in SKELLYCODE_MODEL_MANIFEST.
+        /// Model ID defined in SKELLYCODE_MODEL_MANIFEST (or set via SKELLYCODE_MODEL_ID).
         #[arg(long)]
-        model: String,
+        model: Option<String>,
         /// Optional pre-downloaded local directory (air-gap import with SHA-256 verification).
         #[arg(long)]
         from_dir: Option<PathBuf>,
@@ -305,7 +306,7 @@ async fn main() -> Result<()> {
         Commands::Models { action } => match action {
             ModelsAction::Status => {
                 let dir = models_cache_dir()?;
-                let configured = configured_local_model_id();
+                let configured = resolve_local_model_id(None);
                 let cached = configured
                     .as_deref()
                     .and_then(|m| LocalEmbedder::load_cached_only(m).ok().flatten())
@@ -320,9 +321,13 @@ async fn main() -> Result<()> {
                 );
             }
             ModelsAction::Prefetch { model, from_dir, base_url, ca_bundle } => {
-                println!("Prefetching and verifying pinned local CPU model '{model}' (SHA-256 streaming)...");
+                let target_model = model
+                    .or_else(configured_local_model_id)
+                    .or_else(default_local_model_id)
+                    .ok_or_else(|| anyhow::anyhow!("no model specified and no built-in pinned model available; pass --model <id> or set SKELLYCODE_MODEL_ID"))?;
+                println!("Prefetching and verifying pinned local CPU model '{target_model}' (SHA-256 streaming)...");
                 let opts = ModelDownloadOptions { base_url, ca_bundle, from_dir };
-                let emb = LocalEmbedder::prefetch(&model, &opts)?;
+                let emb = LocalEmbedder::prefetch(&target_model, &opts)?;
                 let dir = models_cache_dir()?;
                 println!("MODEL READY: {} (cache: {}, {:.1} MB)", emb.model_id, dir.display(), dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0));
             }

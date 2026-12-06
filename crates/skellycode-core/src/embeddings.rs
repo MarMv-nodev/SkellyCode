@@ -51,12 +51,41 @@ pub fn builtin_pinned_models() -> Vec<PinnedModelSpec> {
     Vec::new()
 }
 
+/// Returns the first official built-in pinned model ID, if any.
+pub fn default_local_model_id() -> Option<String> {
+    builtin_pinned_models().into_iter().next().map(|s| s.model_id)
+}
+
 /// Returns the explicitly configured local semantic model ID (`SKELLYCODE_MODEL_ID`), if any.
 pub fn configured_local_model_id() -> Option<String> {
     std::env::var("SKELLYCODE_MODEL_ID")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Resolves the effective local embedding model ID with explicit precedence:
+/// `SKELLYCODE_MODEL_ID` (env) > `config.toml` (`embeddings_model`) > built-in default (if any).
+pub fn resolve_local_model_id(config_model: Option<&str>) -> Option<String> {
+    if let Some(env_id) = configured_local_model_id() {
+        return Some(env_id);
+    }
+    if let Some(cfg_id) = config_model.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(cfg_id.to_string());
+    }
+    default_local_model_id()
+}
+
+/// Resolves the effective embeddings activation policy with explicit precedence:
+/// `SKELLYCODE_EMBEDDINGS` (env: `on` | `off` | `auto`) > `config.toml` (`embeddings`).
+pub fn resolve_embeddings_policy(config_policy: &str) -> String {
+    if let Ok(env_val) = std::env::var("SKELLYCODE_EMBEDDINGS") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    config_policy.to_string()
 }
 
 pub fn lookup_pinned_model(model_id: &str) -> Result<Option<PinnedModelSpec>> {
@@ -674,7 +703,7 @@ impl LocalEmbedder {
             )
         })?;
         let dir = models_cache_dir()?.join(model_slug(model_id));
-        fs::create_dir_all(&dir)?;
+        create_dir_all_private(&dir)?;
 
         if let Some(ref src_dir) = opts.from_dir {
             ensure_no_disallowed_model_files(src_dir)?;
@@ -693,6 +722,7 @@ impl LocalEmbedder {
                     let _ = fs::remove_file(&tmp);
                     bail!("SHA-256 verification failed for {}: expected {exp_sha}, got {got_sha}", src.display());
                 }
+                harden_file_mode_private(&tmp);
                 fs::rename(&tmp, &dst)?;
             }
             verify_model_dir_against_spec(&dir, &spec)?;
@@ -774,22 +804,46 @@ impl LocalEmbedder {
 
     pub fn dims(&self) -> usize { self.dims }
 
+    fn tokenize_word(&self, lower: &str) -> Option<Vec<usize>> {
+        if let Some(&id) = self.vocab.get(lower) {
+            return Some(vec![id]);
+        }
+        let chars: Vec<char> = lower.chars().collect();
+        let (mut start, mut word_ids) = (0, Vec::new());
+        while start < chars.len() {
+            let found = (start + 1..=chars.len()).rev().find_map(|end| {
+                let piece: String = chars[start..end].iter().collect();
+                let cand = if start == 0 { piece } else { format!("{}{piece}", self.subword_prefix) };
+                self.vocab.get(&cand).map(|&id| (id, end))
+            });
+            if let Some((id, next)) = found {
+                word_ids.push(id);
+                start = next;
+            } else {
+                return None;
+            }
+        }
+        Some(word_ids)
+    }
+
     fn tokenize_ids(&self, text: &str) -> Vec<usize> {
         let mut ids = Vec::new();
         for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-            let lower = w.to_ascii_lowercase();
-            if let Some(&id) = self.vocab.get(&lower) { ids.push(id); continue; }
-            let chars: Vec<char> = lower.chars().collect();
-            let (mut start, mut word_ids, mut ok) = (0, Vec::new(), true);
-            while start < chars.len() {
-                let found = (start + 1..=chars.len()).rev().find_map(|end| {
-                    let piece: String = chars[start..end].iter().collect();
-                    let cand = if start == 0 { piece } else { format!("{}{piece}", self.subword_prefix) };
-                    self.vocab.get(&cand).map(|&id| (id, end))
-                });
-                if let Some((id, next)) = found { word_ids.push(id); start = next; } else { ok = false; break; }
+            let lower = w.to_lowercase();
+            if let Some(word_ids) = self.tokenize_word(&lower) {
+                ids.extend(word_ids);
+            } else if !lower.is_ascii() {
+                let folded: String = lower.chars().map(fold_latin_diacritic).collect();
+                if folded != lower
+                    && let Some(word_ids) = self.tokenize_word(&folded)
+                {
+                    ids.extend(word_ids);
+                } else if let Some(u) = self.unk_id {
+                    ids.push(u);
+                }
+            } else if let Some(u) = self.unk_id {
+                ids.push(u);
             }
-            if ok { ids.extend(word_ids); } else if let Some(u) = self.unk_id { ids.push(u); }
         }
         ids
     }
@@ -821,6 +875,29 @@ impl Embedder for LocalEmbedder {
     fn dims(&self) -> usize { self.dims }
     fn embed_one(&self, text: &str) -> Vec<f32> { LocalEmbedder::embed_one(self, text) }
     fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> { LocalEmbedder::embed_batch(self, texts) }
+}
+
+#[inline]
+fn fold_latin_diacritic(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        'ý' | 'ÿ' => 'y',
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
+        'É' | 'È' | 'Ê' | 'Ë' => 'e',
+        'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
+        'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+        'Ñ' => 'n',
+        'Ç' => 'c',
+        'Ý' => 'y',
+        _ => c,
+    }
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {
@@ -1142,5 +1219,213 @@ mod tests {
         unsafe { std::env::set_var("SKELLYCODE_OFFLINE", "1"); }
         assert!(HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false).is_err());
         unsafe { std::env::remove_var("SKELLYCODE_OFFLINE"); }
+    }
+
+    #[test]
+    fn resolve_local_model_id_and_embeddings_policy_env_precedence() {
+        let _g = EMB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::remove_var("SKELLYCODE_MODEL_ID");
+            std::env::remove_var("SKELLYCODE_EMBEDDINGS");
+        }
+
+        // Clean empty slot: no built-in pinned model by default
+        assert!(builtin_pinned_models().is_empty());
+        assert_eq!(default_local_model_id(), None);
+        assert_eq!(resolve_local_model_id(None), None);
+        assert_eq!(resolve_local_model_id(Some("   ")), None);
+
+        // config.toml overrides empty built-in
+        assert_eq!(resolve_local_model_id(Some("org/from-config")).as_deref(), Some("org/from-config"));
+
+        // SKELLYCODE_MODEL_ID overrides config.toml
+        unsafe { std::env::set_var("SKELLYCODE_MODEL_ID", "org/from-env"); }
+        assert_eq!(resolve_local_model_id(Some("org/from-config")).as_deref(), Some("org/from-env"));
+        assert_eq!(resolve_local_model_id(None).as_deref(), Some("org/from-env"));
+
+        // Whitespace-only env falls through to config.toml
+        unsafe { std::env::set_var("SKELLYCODE_MODEL_ID", "  "); }
+        assert_eq!(resolve_local_model_id(Some("org/from-config")).as_deref(), Some("org/from-config"));
+
+        // SKELLYCODE_EMBEDDINGS overrides config.toml embeddings policy
+        assert_eq!(resolve_embeddings_policy("auto"), "auto");
+        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "on"); }
+        assert_eq!(resolve_embeddings_policy("auto"), "on");
+        assert!(should_activate_embeddings(ScaleTier::Micro, &resolve_embeddings_policy("auto")));
+        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "off"); }
+        assert_eq!(resolve_embeddings_policy("on"), "off");
+        assert!(!should_activate_embeddings(ScaleTier::Massive, &resolve_embeddings_policy("on")));
+        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "   "); }
+        assert_eq!(resolve_embeddings_policy("on"), "on");
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_MODEL_ID");
+            std::env::remove_var("SKELLYCODE_EMBEDDINGS");
+        }
+    }
+
+    #[test]
+    fn unicode_lowercase_and_oov_diacritic_fallback_preserve_spanish_parity() {
+        // Part A: Vocab WITH native Spanish accented & ñ tokens (F16 parity)
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tok_a = serde_json::json!({
+            "model": {
+                "type": "WordPiece",
+                "continuing_subword_prefix": "##",
+                "vocab": {
+                    "[UNK]": 0,
+                    "validación": 1,
+                    "diseño": 2,
+                    "ñ": 3,
+                    "ano": 4,
+                    "año": 5
+                }
+            }
+        });
+        atomic_write(&tmp_a.path().join("tokenizer.json"), tok_a.to_string().as_bytes()).unwrap();
+        let rows_a: [[f32; 4]; 6] = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.9, 0.2, 0.1, 0.0],
+            [0.8, 0.4, 0.2, 0.0],
+            [0.1, 0.9, 0.3, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ];
+        let tensor_a: Vec<u8> = rows_a
+            .into_iter()
+            .flatten()
+            .flat_map(|x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let hdr_a = serde_json::json!({
+            "embeddings": {"dtype": "F16", "shape": [6, 4], "data_offsets": [0, tensor_a.len()]}
+        })
+        .to_string();
+        let mut bytes_a = (hdr_a.len() as u64).to_le_bytes().to_vec();
+        bytes_a.extend_from_slice(hdr_a.as_bytes());
+        bytes_a.extend_from_slice(&tensor_a);
+        atomic_write(&tmp_a.path().join("model.safetensors"), &bytes_a).unwrap();
+
+        let emb_a = LocalEmbedder::load_from_dir("test-es-native", tmp_a.path()).unwrap();
+        let v_upper = emb_a.embed_one("VALIDACIÓN DISEÑO Ñ");
+        let v_lower = emb_a.embed_one("validación diseño ñ");
+        assert!(cosine_similarity(&v_upper, &v_lower) > 0.9999);
+
+        let py_ref = [0.7442084f32, 0.6201737, 0.2480695, 0.0];
+        for (got, exp) in v_upper.iter().zip(py_ref.iter()) {
+            assert!((got - exp).abs() < 1e-3, "F16 parity mismatch: got {got}, expected {exp}");
+        }
+        assert!(cosine_similarity(&v_upper, &py_ref) > 0.9999);
+
+        // Native ñ distinction preserved when vocab has both `ano` and `año`
+        let v_anio_upper = emb_a.embed_one("AÑO");
+        let v_anio_lower = emb_a.embed_one("año");
+        let v_ano = emb_a.embed_one("ano");
+        assert!(cosine_similarity(&v_anio_upper, &v_anio_lower) > 0.9999);
+        assert!(cosine_similarity(&v_anio_upper, &v_ano) < 0.01);
+
+        // Part B: Vocab with ASCII-folded Spanish stems resolves accented OOV cleanly
+        let tmp_b = tempfile::tempdir().unwrap();
+        let tok_b = serde_json::json!({
+            "model": {
+                "type": "WordPiece",
+                "continuing_subword_prefix": "##",
+                "vocab": {
+                    "[UNK]": 0,
+                    "valida": 1,
+                    "##cion": 2,
+                    "diseno": 3,
+                    "contras": 4,
+                    "##ena": 5
+                }
+            }
+        });
+        atomic_write(&tmp_b.path().join("tokenizer.json"), tok_b.to_string().as_bytes()).unwrap();
+        let rows_b: [[f32; 4]; 6] = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.9, 0.1, 0.0, 0.0],
+            [0.8, 0.2, 0.0, 0.0],
+            [0.1, 0.9, 0.0, 0.0],
+            [0.0, 0.2, 0.9, 0.0],
+            [0.0, 0.1, 0.8, 0.0],
+        ];
+        let tensor_b: Vec<u8> = rows_b
+            .into_iter()
+            .flatten()
+            .flat_map(|x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let hdr_b = serde_json::json!({
+            "embeddings": {"dtype": "F16", "shape": [6, 4], "data_offsets": [0, tensor_b.len()]}
+        })
+        .to_string();
+        let mut bytes_b = (hdr_b.len() as u64).to_le_bytes().to_vec();
+        bytes_b.extend_from_slice(hdr_b.as_bytes());
+        bytes_b.extend_from_slice(&tensor_b);
+        atomic_write(&tmp_b.path().join("model.safetensors"), &bytes_b).unwrap();
+
+        let emb_b = LocalEmbedder::load_from_dir("test-es-folded", tmp_b.path()).unwrap();
+        let v_acc = emb_b.embed_one("VALIDACIÓN diseño contraseña");
+        let v_ascii = emb_b.embed_one("validacion diseno contrasena");
+        assert!(cosine_similarity(&v_acc, &v_ascii) > 0.9999);
+        assert!(v_acc[3].abs() < 1e-4, "must not fall back to [UNK] for accented Spanish words");
+    }
+
+    #[test]
+    fn prefetch_from_dir_enforces_private_perms_and_sha256_fail_closed() {
+        let _g = EMB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src_model");
+        fs::create_dir_all(&src_dir).unwrap();
+        let (tok_bytes, st_bytes) = make_synthetic_model_bytes();
+        fs::write(src_dir.join("tokenizer.json"), &tok_bytes).unwrap();
+        fs::write(src_dir.join("model.safetensors"), &st_bytes).unwrap();
+        let tok_sha = sha256_file_streaming(&src_dir.join("tokenizer.json")).unwrap();
+        let st_sha = sha256_file_streaming(&src_dir.join("model.safetensors")).unwrap();
+
+        let manifest_path = tmp.path().join("manifest.json");
+        let manifest = serde_json::json!([{
+            "model_id": "org/local-dir-model",
+            "commit_sha": "3333333333333333333333333333333333333333",
+            "artifacts": [
+                {"filename": "tokenizer.json", "sha256": tok_sha, "size_bytes": tok_bytes.len()},
+                {"filename": "model.safetensors", "sha256": st_sha, "size_bytes": st_bytes.len()}
+            ]
+        }]);
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+        let cache_dir = tmp.path().join("cache");
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache_dir);
+            std::env::set_var("SKELLYCODE_MODEL_MANIFEST", &manifest_path);
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+        }
+
+        let opts = ModelDownloadOptions {
+            from_dir: Some(src_dir.clone()),
+            ..Default::default()
+        };
+        let emb = LocalEmbedder::prefetch("org/local-dir-model", &opts).unwrap();
+        assert_eq!(emb.dims(), 4);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dst_dir = cache_dir.join("models/org_local-dir-model");
+            let dmode = fs::metadata(&dst_dir).unwrap().permissions().mode() & 0o777;
+            let fmode = fs::metadata(dst_dir.join("model.safetensors")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "model cache dir must be 0700");
+            assert_eq!(fmode, 0o600, "imported model artifact must be 0600");
+        }
+
+        // Tamper source artifact -> must fail closed
+        let mut bad_st = st_bytes;
+        bad_st[0] ^= 0xff;
+        fs::write(src_dir.join("model.safetensors"), &bad_st).unwrap();
+        assert!(LocalEmbedder::prefetch("org/local-dir-model", &opts).is_err());
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+            std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+        }
     }
 }

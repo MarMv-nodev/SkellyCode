@@ -29,13 +29,21 @@ pub struct ProjectConfig {
     #[serde(default = "default_mode")] pub mode: PersistenceMode,
     #[serde(default)] pub visual: VisualConfig,
     #[serde(default = "default_embeddings")] pub embeddings: String,
+    #[serde(default)] pub embeddings_model: Option<String>,
 }
 
 fn default_mode() -> PersistenceMode { PersistenceMode::Solo }
 fn default_embeddings() -> String { "auto".into() }
 
 impl Default for ProjectConfig {
-    fn default() -> Self { Self { mode: PersistenceMode::Solo, visual: VisualConfig::default(), embeddings: default_embeddings() } }
+    fn default() -> Self {
+        Self {
+            mode: PersistenceMode::Solo,
+            visual: VisualConfig::default(),
+            embeddings: default_embeddings(),
+            embeddings_model: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,4 +267,25 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(&tmp, bytes).with_context(|| format!("failed writing temp file {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("failed renaming temp file into {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_config_embeddings_model_is_optional_and_backwards_compatible() {
+        assert_eq!(ProjectConfig::default().embeddings_model, None);
+
+        let legacy: ProjectConfig = toml::from_str("mode = \"solo\"\nembeddings = \"auto\"\n").unwrap();
+        assert_eq!(legacy.embeddings, "auto");
+        assert_eq!(legacy.embeddings_model, None);
+
+        let with_model: ProjectConfig = toml::from_str(
+            "mode = \"team\"\nembeddings = \"on\"\nembeddings_model = \"org/custom-v1\"\n",
+        )
+        .unwrap();
+        assert_eq!(with_model.mode, PersistenceMode::Team);
+        assert_eq!(with_model.embeddings_model.as_deref(), Some("org/custom-v1"));
+    }
 }

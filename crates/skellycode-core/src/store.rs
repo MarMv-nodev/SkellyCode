@@ -1774,6 +1774,8 @@ impl SkellyStore {
         }
         if !idx.entries.is_empty() {
             idx.save_to_file(&self.vector_index_path())?;
+        } else {
+            let _ = std::fs::remove_file(self.vector_index_path());
         }
         Ok(())
     }
@@ -1800,9 +1802,7 @@ impl SkellyStore {
             if existing.get(&id).is_some_and(|(m, h)| m == model_id && h == &hash) { continue; }
             let syms = file_syms.get(&path).map(|v| v.join(" ")).unwrap_or_default();
             let ann_txt = anns.get(&id).map(|a| format!(" {} {}", a.summary, a.tags.join(" "))).unwrap_or_default();
-            let card = tokenize_code(&format!("{path} {syms}{ann_txt}")).split_whitespace()
-                .filter(|w| !matches!(*w, "src"|"rs"|"py"|"js"|"ts"|"tsx"|"cpp"|"hpp"|"hlsl"|"go"|"java"|"cs"|"rb"|"php"|"sh"|"md"|"toml"|"json"|"yaml"))
-                .collect::<Vec<_>>().join(" ");
+            let card = build_semantic_card(&path, &syms, &ann_txt);
             pending.push((id, hash, card));
         }
         let mut total = 0usize;
@@ -1819,7 +1819,11 @@ impl SkellyStore {
             }
             tx.commit()?;
         }
-        if total > 0 || (!existing.is_empty() && !self.vector_index_path().is_file()) {
+        let stale_q8 = !self.vector_index_path().is_file()
+            || crate::embeddings::QuantizedVectorIndex::load_from_file(&self.vector_index_path())
+                .ok()
+                .is_none_or(|idx| idx.model_id != model_id || idx.dims != embedder.dims());
+        if total > 0 || (!existing.is_empty() && stale_q8) {
             let _ = self.rebuild_quantized_vector_index(model_id, embedder.dims());
         }
         Ok(total)
@@ -1923,6 +1927,54 @@ fn truncate_word_boundary(s: &str, max_chars: usize) -> String {
         _ => prefix.as_str(),
     };
     format!("{}…", trimmed.trim_end_matches([' ', ',', ';', ':']))
+}
+
+/// Builds the normalized semantic card text for a file node, stripping noisy extension tokens
+/// across all 17 supported languages, build systems, IDL contracts, and shaders.
+pub fn build_semantic_card(path: &str, syms: &str, ann_txt: &str) -> String {
+    tokenize_code(&format!("{path} {syms}{ann_txt}"))
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "src"
+                    | "rs"
+                    | "py"
+                    | "js"
+                    | "ts"
+                    | "tsx"
+                    | "cpp"
+                    | "hpp"
+                    | "hlsl"
+                    | "go"
+                    | "java"
+                    | "cs"
+                    | "rb"
+                    | "php"
+                    | "sh"
+                    | "md"
+                    | "toml"
+                    | "json"
+                    | "yaml"
+                    | "kt"
+                    | "kts"
+                    | "swift"
+                    | "scala"
+                    | "sql"
+                    | "proto"
+                    | "thrift"
+                    | "graphql"
+                    | "gql"
+                    | "tf"
+                    | "tfvars"
+                    | "bzl"
+                    | "cmake"
+                    | "wgsl"
+                    | "glsl"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> String {
@@ -2683,6 +2735,93 @@ mod tests {
 
         let q = crate::embeddings::Embedder::embed_one(&emb, "payment");
         let ranked = store.vector_search(&q, "mock-emb-v1", None, false, 2).unwrap();
+        assert_eq!(ranked[0].0, "file:src/payments.rs");
+    }
+
+    #[test]
+    fn semantic_card_filter_strips_phase3_extensions_and_keeps_domain_terms() {
+        let card = build_semantic_card(
+            "services/billing/invoice.kt schema.kts client.swift core.scala query.sql api.proto rpc.thrift schema.graphql ops.gql infra.tf prod.tfvars rules.bzl build.cmake water.wgsl fog.glsl",
+            "chargeInvoice",
+            " billing",
+        );
+        for ext in [
+            "kt", "kts", "swift", "scala", "sql", "proto", "thrift",
+            "graphql", "gql", "tf", "tfvars", "bzl", "cmake", "wgsl", "glsl",
+        ] {
+            assert!(
+                !card.split_whitespace().any(|w| w == ext),
+                "extension '{ext}' should be filtered from semantic card: {card}"
+            );
+        }
+        for keep in ["services", "billing", "invoice", "charge", "water", "fog"] {
+            assert!(
+                card.split_whitespace().any(|w| w == keep),
+                "domain token '{keep}' should be kept in semantic card: {card}"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_semantic_card_embeddings_cleanly_invalidates_on_model_id_change() {
+        struct MockEmbA;
+        impl crate::embeddings::Embedder for MockEmbA {
+            fn model_id(&self) -> &str { "model-a" }
+            fn dims(&self) -> usize { 4 }
+            fn embed_one(&self, text: &str) -> Vec<f32> {
+                let mut v = if text.contains("payment") { vec![1.0, 0.0, 0.0, 0.0] } else { vec![0.0, 1.0, 0.0, 0.0] };
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            }
+        }
+        struct MockEmbB;
+        impl crate::embeddings::Embedder for MockEmbB {
+            fn model_id(&self) -> &str { "model-b" }
+            fn dims(&self) -> usize { 8 }
+            fn embed_one(&self, text: &str) -> Vec<f32> {
+                let mut v = if text.contains("payment") {
+                    vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+                };
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("switch.db")).unwrap();
+        let files = vec![
+            mk_file("src/payments.rs", "rust", "h1"),
+            mk_file("src/graphics.rs", "rust", "h2"),
+        ];
+        let nodes = vec![
+            NodeRecord::simple("file:src/payments.rs", NodeKind::File, "payments.rs", "src/payments.rs", "rust", "h1", 0.8, "src"),
+            NodeRecord::simple("file:src/graphics.rs", NodeKind::File, "graphics.rs", "src/graphics.rs", "rust", "h2", 0.8, "src"),
+        ];
+        store.apply_incremental_update(&id, &[], &files, &nodes, &[]).unwrap();
+
+        assert_eq!(store.sync_semantic_card_embeddings(&MockEmbA).unwrap(), 2);
+        let q8_path = store.vector_index_path();
+        let idx_a = crate::embeddings::QuantizedVectorIndex::load_from_file(&q8_path).unwrap();
+        assert_eq!(idx_a.model_id, "model-a");
+        assert_eq!(idx_a.dims, 4);
+
+        // Switch model_id -> must re-embed all files and overwrite vectors.q8 (0600)
+        assert_eq!(store.sync_semantic_card_embeddings(&MockEmbB).unwrap(), 2);
+        let idx_b = crate::embeddings::QuantizedVectorIndex::load_from_file(&q8_path).unwrap();
+        assert_eq!(idx_b.model_id, "model-b");
+        assert_eq!(idx_b.dims, 8);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&q8_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let q = crate::embeddings::Embedder::embed_one(&MockEmbB, "payment");
+        let ranked = store.vector_search(&q, "model-b", None, false, 2).unwrap();
         assert_eq!(ranked[0].0, "file:src/payments.rs");
     }
 }

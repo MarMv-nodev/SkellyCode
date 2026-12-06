@@ -12,12 +12,13 @@ use constant_time_eq::constant_time_eq;
 use skellycode_core::{
     SkellyStore, EdgeKind, LocalEmbedder, NodeKind, OverviewReport, PersistenceMode,
     ProjectIdentity, ProjectPaths, ScaleTier, TraverseDirection, VfsMode, annotations_fingerprint,
-    atomic_write_private, configured_local_model_id, create_dir_all_private, detect_active_mode,
+    atomic_write_private, create_dir_all_private, detect_active_mode,
     format_overview_compact, format_search_compact, format_traverse_compact,
     frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_effective_config,
-    load_merged_annotations, notes::atomic_write, redact_sensitive, resolve_project_identity,
-    resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings,
-    switch_persistence_mode, write_annotation,
+    load_merged_annotations, notes::atomic_write, redact_sensitive, resolve_embeddings_policy,
+    resolve_local_model_id, resolve_project_identity, resolve_project_paths, rrf_fuse_hits,
+    sanitize_inline_untrusted, should_activate_embeddings, switch_persistence_mode,
+    write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
@@ -423,9 +424,10 @@ pub fn search_on(paths: &ProjectPaths, store: &mut SkellyStore, query: &str, sco
     let tier = ScaleTier::from_file_count(store.file_count()?);
     let allow_file_vectors = kind_parsed.is_none() || kind_parsed == Some(NodeKind::File);
     let mut missing_model_notice: Option<String> = None;
+    let embeddings_policy = resolve_embeddings_policy(&cfg.embeddings);
     let hits = if allow_file_vectors
-        && should_activate_embeddings(tier, &cfg.embeddings)
-        && let Some(model_id) = configured_local_model_id()
+        && should_activate_embeddings(tier, &embeddings_policy)
+        && let Some(model_id) = resolve_local_model_id(cfg.embeddings_model.as_deref())
     {
         match LocalEmbedder::load_cached_only_cached(&model_id)? {
             Some(emb) => {
@@ -1194,24 +1196,55 @@ mod tests {
             std::env::set_var("SKELLYCODE_DATA_DIR", &data);
             std::env::set_var("SKELLYCODE_OFFLINE", "1");
             std::env::remove_var("SKELLYCODE_MODEL_ID");
+            std::env::remove_var("SKELLYCODE_EMBEDDINGS");
         }
 
         let (_, paths, mut store, _) = open_and_refresh(Some(&repo)).unwrap();
         fs::create_dir_all(&paths.solo_data_dir).unwrap();
         fs::write(paths.solo_data_dir.join("config.toml"), "mode = \"solo\"\nembeddings = \"on\"\n").unwrap();
 
-        // With no model configured (default clean slot), runs pure BM25 with zero nag.
+        // 1. With no model configured (default clean slot), runs pure BM25 with zero nag.
         let out_default = search_on(&paths, &mut store, "zero_egress_target", None, None, 10, 1500, false).unwrap();
         assert!(out_default.contains("zero_egress_target"), "expected BM25 hit, got:\n{out_default}");
         assert!(!out_default.contains("skellycode models prefetch"), "unexpected hint when no model configured:\n{out_default}");
 
-        // With an explicit SKELLYCODE_MODEL_ID missing from cache, still zero-egress and emits hint.
+        // 2. config.toml embeddings_model activates zero-egress lookup and emits hint.
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"on\"\nembeddings_model = \"org/config-embed\"\n",
+        )
+        .unwrap();
+        let out_cfg = search_on(&paths, &mut store, "zero_egress_target", None, None, 10, 1500, false).unwrap();
+        assert!(out_cfg.contains("zero_egress_target"), "expected BM25 hit, got:\n{out_cfg}");
+        assert!(out_cfg.contains("skellycode models prefetch --model org/config-embed"), "expected config model hint, got:\n{out_cfg}");
+
+        // 3. SKELLYCODE_MODEL_ID overrides config.toml embeddings_model.
         unsafe { std::env::set_var("SKELLYCODE_MODEL_ID", "org/custom-embed"); }
         let out = search_on(&paths, &mut store, "zero_egress_target", None, None, 10, 1500, false).unwrap();
         assert!(out.contains("zero_egress_target"), "expected BM25 hit, got:\n{out}");
         assert!(out.contains("skellycode models prefetch --model org/custom-embed"), "expected prefetch hint, got:\n{out}");
 
+        // 4. SKELLYCODE_EMBEDDINGS overrides config.toml embeddings policy.
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"auto\"\nembeddings_model = \"org/config-embed\"\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "on"); }
+        let out_env_on = search_on(&paths, &mut store, "zero_egress_target", None, None, 10, 1500, false).unwrap();
+        assert!(out_env_on.contains("skellycode models prefetch --model org/custom-embed"), "expected SKELLYCODE_EMBEDDINGS=on to activate:\n{out_env_on}");
+
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"on\"\nembeddings_model = \"org/config-embed\"\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("SKELLYCODE_EMBEDDINGS", "off"); }
+        let out_env_off = search_on(&paths, &mut store, "zero_egress_target", None, None, 10, 1500, false).unwrap();
+        assert!(!out_env_off.contains("skellycode models prefetch"), "expected SKELLYCODE_EMBEDDINGS=off to suppress:\n{out_env_off}");
+
         unsafe {
+            std::env::remove_var("SKELLYCODE_EMBEDDINGS");
             std::env::remove_var("SKELLYCODE_MODEL_ID");
             std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
