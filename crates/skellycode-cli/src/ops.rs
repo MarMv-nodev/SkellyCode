@@ -822,6 +822,9 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
             && is_session_start
             && let Ok(ov) = store.overview(&identity, detect_active_mode(&paths).as_str(), 0, false)
         {
+            if ov.file_count == 0 && ov.annotated_count == 0 {
+                continue;
+            }
             let stale_cnt = ov.stale_annotations.len();
             let active_cnt = ov.annotated_count.saturating_sub(stale_cnt);
             let notes_part = if stale_cnt > 0 {
@@ -1053,6 +1056,35 @@ mod tests {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_DATA_DIR");
         }
+    }
+
+    #[test]
+    fn hook_stays_silent_on_empty_git_repo_session_start() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (empty_repo, cache, data) = (
+            tmp.path().join("empty_repo"),
+            tmp.path().join("cache"),
+            tmp.path().join("data"),
+        );
+        fs::create_dir_all(empty_repo.join(".git")).unwrap();
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data);
+        }
+
+        let start_in = serde_json::json!({
+            "hookEventName": "SessionStart",
+            "workspacePaths": [empty_repo.to_str().unwrap()]
+        }).to_string();
+        let out = run_hook_from_stdin(&start_in).unwrap();
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+        }
+
+        assert_eq!(out, "{}");
     }
 
     #[test]
