@@ -30,7 +30,7 @@ Use SkellyCode to understand project architecture with minimal context tokens in
    - Off by default (zero visual clutter). When the user asks to *visualize* the map:
      - Desktop/local: `skelly_view(format="html")` generates a self-contained offline interactive ELK.js + SVG viewer.
      - GitHub/chat summary: `skelly_view(format="mermaid")` emits a bounded vertical `flowchart TD` (≤ 25 nodes).
-     - Mobile/remote phone preview: run `skellycode view --serve` (binds `127.0.0.1:7878`, pair with `tailscale serve --bg 7878` or IDE port-forwarding).
+     - Mobile/remote phone preview: run `skellycode view --serve --allow-host <your-node>.ts.net` (binds `127.0.0.1:7878`, pair with `tailscale serve --bg 7878` or IDE port-forwarding).
    - Projects may opt into automatic HTML refreshes by setting `visual.auto_update = true` in `config.toml`.
 
 ## Project Modes

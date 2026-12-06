@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use skellycode_core::{atomic_write_private, base_data_dir, create_dir_all_private, harden_file_mode_private, notes::atomic_write};
+use skellycode_core::{atomic_write_private, base_data_dir, create_dir_all_private, notes::atomic_write};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
@@ -227,71 +227,9 @@ pub fn remove_marked_markdown(existing: &str) -> String {
 }
 
 /// Strips `//` line comments, `/* */` block comments (outside string literals), and trailing commas
-/// so JSONC files such as Zed's `settings.json` parse reliably with `serde_json`.
+/// so JSONC files such as Zed's `settings.json` parse reliably with `serde_json` (UTF-8 safe).
 pub(crate) fn strip_jsonc(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut no_comments = String::with_capacity(raw.len());
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if in_str {
-            no_comments.push(ch as char);
-            if esc {
-                esc = false;
-            } else if ch == b'\\' {
-                esc = true;
-            } else if ch == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == b'"' {
-            in_str = true;
-            no_comments.push('"');
-            i += 1;
-        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
-            i = (i + 2).min(bytes.len());
-        } else {
-            // Preserve UTF-8 scalar cleanly
-            let s = &raw[i..];
-            let c = s.chars().next().unwrap();
-            no_comments.push(c);
-            i += c.len_utf8();
-        }
-    }
-    // Strip trailing commas before `}` or `]` outside strings.
-    let chars: Vec<char> = no_comments.chars().collect();
-    let mut out = String::with_capacity(no_comments.len());
-    let (mut in_s, mut e) = (false, false);
-    for (idx, &c) in chars.iter().enumerate() {
-        if in_s {
-            out.push(c);
-            if e { e = false; } else if c == '\\' { e = true; } else if c == '"' { in_s = false; }
-            continue;
-        }
-        if c == '"' {
-            in_s = true;
-            out.push(c);
-        } else if c == ',' {
-            let mut j = idx + 1;
-            while j < chars.len() && chars[j].is_whitespace() { j += 1; }
-            if j < chars.len() && matches!(chars[j], '}' | ']') {
-                continue;
-            }
-            out.push(c);
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    skellycode_core::strip_jsonc(raw)
 }
 
 pub fn upsert_mcp_json_with_entry(existing: Option<&str>, root_key: &str, entry: serde_json::Value, jsonc: bool) -> Result<String> {
@@ -436,14 +374,21 @@ fn plan_setup_writes(paths: &HarnessPaths, bin: &str) -> Result<Vec<PlannedWrite
         Harness::Antigravity => {
             if let Some(ref m) = paths.plugin_manifest {
                 let s = serde_json::to_string_pretty(&serde_json::json!({
-                    "name": "skellycode", "author": "MarMV", "repository": "https://github.com/MarMV/skellycode"
+                    "name": "skellycode", "author": "MarMV", "repository": "https://github.com/MarMv-nodev/SkellyCode"
                 }))? + "\n";
                 w.push(PlannedWrite { path: m.clone(), content: s, kind: Kind::Json });
             }
             w.push(PlannedWrite { path: paths.config_file.clone(), content: upsert_antigravity_mcp_json(existing_cfg.as_deref(), bin)?, kind: Kind::Json });
             if let Some(ref h) = paths.hooks_file {
-                let start_hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 15 });
-                let edit_hook = serde_json::json!({ "type": "command", "command": format!("\"{bin}\" hook"), "timeout": 10 });
+                if bin.chars().any(|c| c.is_control()) {
+                    bail!("refusing to write hook command with control characters in binary path");
+                }
+                #[cfg(unix)]
+                let hook_cmd = format!("'{}' hook", bin.replace('\'', "'\\''"));
+                #[cfg(not(unix))]
+                let hook_cmd = format!("\"{}\" hook", bin.replace('"', "\\\""));
+                let start_hook = serde_json::json!({ "type": "command", "command": hook_cmd, "timeout": 15 });
+                let edit_hook = serde_json::json!({ "type": "command", "command": hook_cmd, "timeout": 10 });
                 let s = serde_json::to_string_pretty(&serde_json::json!({
                     "skellycode-refresh": {
                         "SessionStart": [start_hook],
@@ -515,8 +460,8 @@ pub fn run_setup(paths: &HarnessPaths, binary_path: &str, dry_run: bool, backups
         let backup_filename = if existed {
             let name = format!("file_{idx}.bak");
             let dst = backup_dir.join(&name);
-            fs::copy(&resolved, &dst)?;
-            harden_file_mode_private(&dst);
+            let orig_bytes = fs::read(&resolved)?;
+            atomic_write_private(&dst, &orig_bytes)?;
             Some(name)
         } else {
             None
@@ -537,7 +482,7 @@ pub fn run_setup(paths: &HarnessPaths, binary_path: &str, dry_run: bool, backups
     let apply = || -> Result<()> {
         for w in &planned {
             let resolved = resolve_write_target(&w.path);
-            atomic_write(&resolved, w.content.as_bytes())?;
+            skellycode_core::atomic_write_preserving_mode(&resolved, w.content.as_bytes())?;
             validate_written(&resolved, w.kind)?;
         }
         Ok(())
@@ -557,9 +502,15 @@ fn rollback_from_backup_dir(backup_dir: &Path) -> Result<usize> {
     let mut restored = 0usize;
     for e in &manifest.entries {
         let target = PathBuf::from(&e.resolved_target);
+        if !target.is_absolute() {
+            bail!("unsafe backup manifest target '{}'", e.resolved_target);
+        }
         if e.existed {
             if let Some(ref bname) = e.backup_filename {
-                atomic_write(&target, &fs::read(backup_dir.join(bname))?)?;
+                if bname.contains('/') || bname.contains('\\') || bname.contains("..") {
+                    bail!("unsafe backup filename '{bname}'");
+                }
+                skellycode_core::atomic_write_preserving_mode(&target, &fs::read(backup_dir.join(bname))?)?;
                 restored += 1;
             }
         } else if target.exists() {
@@ -591,7 +542,17 @@ pub fn run_restore(target_id: Option<&str>, list_only: bool) -> Result<String> {
     }
     let chosen = match target_id {
         Some("latest") => ids.first().cloned().context("no backups available to restore")?,
-        Some(id) => id.to_string(),
+        Some(id) => {
+            if id.is_empty()
+                || id.contains('/')
+                || id.contains('\\')
+                || id.contains("..")
+                || !ids.iter().any(|known| known == id)
+            {
+                bail!("backup '{id}' not found in {}", backups_root.display());
+            }
+            id.to_string()
+        }
         None => unreachable!(),
     };
     let dir = backups_root.join(&chosen);

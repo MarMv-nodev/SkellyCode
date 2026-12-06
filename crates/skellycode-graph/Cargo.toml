@@ -10,7 +10,6 @@ authors.workspace = true
 [dependencies]
 anyhow.workspace = true
 skellycode-core = { version = "0.1.0", path = "../skellycode-core" }
-petgraph.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

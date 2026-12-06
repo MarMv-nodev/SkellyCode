@@ -89,8 +89,14 @@ impl FederatedWorkspace {
         let mut seen_names = HashSet::new();
         for spec in manifest.repos {
             let name = spec.name.trim().to_string();
-            if name.is_empty() || !seen_names.insert(name.clone()) {
-                bail!("duplicate or empty federated repo name '{}'", spec.name);
+            if name.is_empty()
+                || name.contains("::")
+                || name.contains('/')
+                || name.contains('\\')
+                || name.chars().any(char::is_whitespace)
+                || !seen_names.insert(name.clone())
+            {
+                bail!("invalid or duplicate federated repo name '{}'", spec.name);
             }
             let raw_root = PathBuf::from(&spec.path);
             let root = if raw_root.is_absolute() { raw_root } else { base_dir.join(raw_root) };
@@ -98,7 +104,14 @@ impl FederatedWorkspace {
             let db_path = match spec.db_path {
                 Some(p) => {
                     let pb = PathBuf::from(&p);
-                    if pb.is_absolute() { pb } else { base_dir.join(pb) }
+                    let resolved = if pb.is_absolute() { pb } else { base_dir.join(pb) };
+                    let meta = fs::symlink_metadata(&resolved).with_context(|| {
+                        format!("failed inspecting federated db_path {}", resolved.display())
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        bail!("refusing non-regular or symlink federated db_path {}", resolved.display());
+                    }
+                    resolved
                 }
                 None => {
                     let id = resolve_project_identity(&root)?;
@@ -216,15 +229,15 @@ impl FederatedWorkspace {
             .map(|e| (e.direction.clone(), e.edge_kind.clone(), e.node_id.clone()))
             .collect();
         for (chan_id, chan_depth) in shared_channels {
-            let next_depth = chan_depth + 1;
-            if next_depth > max_hops {
+            let rem_hops = max_hops.saturating_sub(chan_depth);
+            if rem_hops == 0 {
                 continue;
             }
             for (idx, peer) in self.repos.iter().enumerate() {
                 if idx == target_repo_idx {
                     continue;
                 }
-                if let Some(peer_rep) = peer.store.traverse(&chan_id, TraverseDirection::Both, edge_kinds, 1, limit)? {
+                if let Some(peer_rep) = peer.store.traverse(&chan_id, direction, edge_kinds, rem_hops, limit)? {
                     report.has_uncertain_edges |= peer_rep.has_uncertain_edges;
                     for mut pe in peer_rep.items {
                         let fid = federated_node_id(&peer.name, &pe.node_id);
@@ -232,7 +245,7 @@ impl FederatedWorkspace {
                         if !seen_cross.insert(key) {
                             continue;
                         }
-                        pe.depth = next_depth;
+                        pe.depth += chan_depth;
                         pe.node_id = fid;
                         if !pe.path.is_empty() && !is_shared_federated_channel(&pe.node_id) {
                             pe.path = format!("{}/{}", peer.name, pe.path);

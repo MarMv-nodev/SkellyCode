@@ -639,7 +639,6 @@ fn extract_quoted(s: &str) -> Vec<String> {
     while i < b.len() {
         let q = b[i];
         if q == b'"' || q == b'\'' {
-            let mut buf = String::new();
             i += 1;
             let start = i;
             let mut has_escape = false;
@@ -650,13 +649,16 @@ fn extract_quoted(s: &str) -> Vec<String> {
             if !has_escape {
                 if i > start { out.push(s[start..i].to_string()); }
             } else {
+                let mut raw_bytes = Vec::with_capacity(i - start);
                 let mut j = start;
                 while j < i {
                     if b[j] == b'\\' && j + 1 < i { j += 1; }
-                    buf.push(b[j] as char);
+                    raw_bytes.push(b[j]);
                     j += 1;
                 }
-                if !buf.is_empty() { out.push(buf); }
+                if !raw_bytes.is_empty() {
+                    out.push(String::from_utf8_lossy(&raw_bytes).into_owned());
+                }
             }
         }
         i += 1;
@@ -664,72 +666,9 @@ fn extract_quoted(s: &str) -> Vec<String> {
     out
 }
 
-/// Strips JSONC `//` and `/* */` comments and trailing commas before `}` or `]`, preserving string literals.
+/// Strips JSONC `//` and `/* */` comments and trailing commas before `}` or `]`, preserving UTF-8 string literals.
 fn strip_jsonc(input: &str) -> String {
-    let b = input.as_bytes();
-    let mut no_comments = Vec::with_capacity(b.len());
-    let mut i = 0;
-    let mut in_str = false;
-    while i < b.len() {
-        if in_str {
-            no_comments.push(b[i]);
-            if b[i] == b'\\' && i + 1 < b.len() {
-                i += 1;
-                no_comments.push(b[i]);
-            } else if b[i] == b'"' {
-                in_str = false;
-            }
-            i += 1;
-        } else if b[i] == b'"' {
-            in_str = true;
-            no_comments.push(b[i]);
-            i += 1;
-        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            i += 2;
-            while i < b.len() && b[i] != b'\n' { i += 1; }
-        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
-            i = (i + 2).min(b.len());
-        } else {
-            no_comments.push(b[i]);
-            i += 1;
-        }
-    }
-    // Remove trailing commas before '}' or ']'
-    let mut out = Vec::with_capacity(no_comments.len());
-    let mut j = 0;
-    in_str = false;
-    while j < no_comments.len() {
-        let c = no_comments[j];
-        if in_str {
-            out.push(c);
-            if c == b'\\' && j + 1 < no_comments.len() {
-                j += 1;
-                out.push(no_comments[j]);
-            } else if c == b'"' {
-                in_str = false;
-            }
-            j += 1;
-        } else if c == b'"' {
-            in_str = true;
-            out.push(c);
-            j += 1;
-        } else if c == b',' {
-            let mut k = j + 1;
-            while k < no_comments.len() && matches!(no_comments[k], b' ' | b'\t' | b'\r' | b'\n') { k += 1; }
-            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
-                j += 1;
-                continue;
-            }
-            out.push(c);
-            j += 1;
-        } else {
-            out.push(c);
-            j += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
+    skellycode_core::strip_jsonc(input)
 }
 
 #[cfg(test)]

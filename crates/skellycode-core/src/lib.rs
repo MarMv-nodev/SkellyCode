@@ -26,13 +26,15 @@ pub use federation::{
     is_shared_federated_channel, parse_federated_node_id,
 };
 pub use fs_sec::{
-    atomic_write_private, create_dir_all_private, ensure_private_owned_dir,
-    harden_file_mode_private, harden_sqlite_permissions,
+    atomic_write, atomic_write_preserving_mode, atomic_write_private, create_dir_all_private,
+    ensure_private_owned_dir, harden_file_mode_private, harden_sqlite_permissions,
+    read_bounded_no_follow, read_to_string_bounded_no_follow,
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
     detect_unsafe_sqlite_fs, detect_vfs_mode, is_code_workspace, normalize_path_key,
-    resolve_project_identity, resolve_project_paths, resolve_safe_temp_cache_root,
+    resolve_project_identity, resolve_project_identity_read_only, resolve_project_paths,
+    resolve_safe_temp_cache_root, strip_url_credentials,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
@@ -47,7 +49,7 @@ pub use notes::{
 pub use redact::{redact_sensitive, redact_sensitive_cow};
 pub use sanitize::{
     UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, frame_untrusted_output, sanitize_inline_untrusted,
-    sanitize_untrusted_text,
+    sanitize_untrusted_text, strip_jsonc,
 };
 pub use store::{
     AnalyticsNodeLite, BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, GraphEdgeLite,

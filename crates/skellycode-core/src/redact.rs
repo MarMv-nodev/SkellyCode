@@ -4,7 +4,7 @@
 //! - Stage 2B: Shannon entropy detection for generic secret assignments with smart false-positive exclusions.
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexSet};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -24,6 +24,8 @@ const PREFILTER_ANCHORS: &[&str] = &[
     "glpat-",
     "xox",
     "hooks.slack.com",
+    "discord.com/api/webhooks/",
+    "discordapp.com/api/webhooks/",
     "sk_live_",
     "rk_live_",
     "sk_test_",
@@ -32,6 +34,15 @@ const PREFILTER_ANCHORS: &[&str] = &[
     "aiza",
     "ya29.",
     "eyj",
+    "hf_",
+    "npm_",
+    "pypi-",
+    "hvs.",
+    "hvb.",
+    "sg.",
+    "dapi",
+    "sbp_",
+    "lin_api_",
     "://",
     "bearer ",
     "basic ",
@@ -43,6 +54,7 @@ const PREFILTER_ANCHORS: &[&str] = &[
     "auth",
     "cred",
     "dsn",
+    "salt",
 ];
 
 fn prefilter() -> &'static AhoCorasick {
@@ -95,13 +107,23 @@ fn is_benign_placeholder_or_hash(val: &str) -> bool {
     if low.starts_with("sha256-") || low.starts_with("sha512-") || low.starts_with("blake3:") {
         return true;
     }
-    if ["changeme", "example", "placeholder", "dummy", "your_", "xxxx", "redacted", "<", "${"]
+    if (val.starts_with('<') && val.ends_with('>')) || val.starts_with("${") {
+        return true;
+    }
+    if ["changeme", "placeholder", "dummy", "your_", "xxxx", "redacted"]
         .iter()
         .any(|p| low.contains(p))
+        || low == "example"
+        || low.starts_with("example_")
+        || low.ends_with("_example")
     {
         return true;
     }
-    if val.contains('/') && !val.contains("://") && !val.contains('+') {
+    if (val.starts_with("./") || val.starts_with("../") || val.starts_with('/'))
+        && !val.contains('@')
+        && !val.contains('+')
+        && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
         return true;
     }
     false
@@ -122,6 +144,7 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 struct RedactRules {
+    high_conf_set: RegexSet,
     high_conf: Vec<(Regex, &'static str)>,
     kv_explicit: Regex,
     kv_generic: Regex,
@@ -130,36 +153,43 @@ struct RedactRules {
 fn rules() -> &'static RedactRules {
     static RULES: OnceLock<RedactRules> = OnceLock::new();
     RULES.get_or_init(|| {
-        let high_conf = [
-            (r"(?is)<private>.*?</private>", "[redacted]"),
-            (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]"),
+        let patterns: [(&str, &str); 9] = [
+            (r"(?is)<private>.*?(?:</private>|$)", "[redacted]"),
+            (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", "[REDACTED_PRIVATE_KEY]"),
             (r"https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]+", "[REDACTED_WEBHOOK]"),
+            (r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+", "[REDACTED_WEBHOOK]"),
             (
-                r"\b(?:(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{25,}|ya29\.[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})\b",
+                r"\b(?:(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{25,}|ya29\.[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hv[sb]\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|dapi[0-9a-f]{32}|sbp_[0-9a-f]{32,}|lin_api_[A-Za-z0-9]{24,})\b",
                 "[REDACTED_TOKEN]",
             ),
             (r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED_JWT]"),
             (
-                r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|mssql|https?)://)([^:\s/@"']+:[^@\s"']+)@"#,
+                r#"(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|mssql|cockroachdb|nats|kafka|ldaps?|smtps?|s?ftp|ssh|https?)://)([^:\s/@"']+:[^@\s"']+)@"#,
+                "${1}[REDACTED_CREDENTIALS]@",
+            ),
+            (
+                r#"(?i)\b(https?://)([A-Za-z0-9._~-]{16,})@"#,
                 "${1}[REDACTED_CREDENTIALS]@",
             ),
             (r"(?i)\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{16,}", "${1}[REDACTED_TOKEN]"),
-        ]
-        .into_iter()
-        .map(|(p, r)| (Regex::new(p).expect("valid high-confidence regex"), r))
-        .collect();
+        ];
+        let high_conf_set = RegexSet::new(patterns.iter().map(|(p, _)| *p)).expect("valid high_conf RegexSet");
+        let high_conf = patterns
+            .into_iter()
+            .map(|(p, r)| (Regex::new(p).expect("valid high-confidence regex"), r))
+            .collect();
 
         let kv_explicit = Regex::new(
-            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|password|passwd|auth[_-]?token|aws_secret_access_key)\s*[:=]\s*["']?)([^\s"']{8,})(["']?)"#,
+            r#"(?i)\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|password|passwd|auth[_-]?token|aws_secret_access_key)["']?\s*[:=]\s*["']?)([^\s"']{8,})(["']?)"#,
         )
         .expect("valid kv_explicit regex");
 
         let kv_generic = Regex::new(
-            r#"\b([A-Za-z_][A-Za-z0-9_-]{2,48})(\s*[:=]\s*["']?)([A-Za-z0-9+/=_~$!@#%^&*-]{16,})(["']?)"#,
+            r#"\b([A-Za-z_][A-Za-z0-9_-]{2,48})(["']?\s*[:=]\s*["']?)([A-Za-z0-9+/=_~$!@#%^&*-]{16,})(["']?)"#,
         )
         .expect("valid kv_generic regex");
 
-        RedactRules { high_conf, kv_explicit, kv_generic }
+        RedactRules { high_conf_set, high_conf, kv_explicit, kv_generic }
     })
 }
 
@@ -171,9 +201,13 @@ pub fn redact_sensitive_cow<'a>(input: &'a str) -> Cow<'a, str> {
     let r = rules();
     let mut cur = Cow::Borrowed(input);
 
-    for (re, rep) in &r.high_conf {
-        if let Cow::Owned(next) = re.replace_all(&cur, *rep) {
-            cur = Cow::Owned(next);
+    let matches = r.high_conf_set.matches(&cur);
+    if matches.matched_any() {
+        for idx in matches.iter() {
+            let (re, rep) = &r.high_conf[idx];
+            if let Cow::Owned(next) = re.replace_all(&cur, *rep) {
+                cur = Cow::Owned(next);
+            }
         }
     }
 
@@ -263,5 +297,24 @@ mod tests {
         for line in benign {
             assert_eq!(redact_sensitive(line), line, "false positive on benign line: {line}");
         }
+    }
+
+    #[test]
+    fn redacts_json_quoted_keys_aws_slash_secrets_pgp_and_unclosed_private() {
+        let json_secret = r#"{"api_key": "supersecretvalue1234", "aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#;
+        let clean = redact_sensitive(json_secret);
+        assert!(!clean.contains("supersecretvalue1234"), "leaked json api_key: {clean}");
+        assert!(!clean.contains("wJalrXUtnFEMI"), "leaked aws secret with slash: {clean}");
+
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----";
+        assert_eq!(redact_sensitive(pgp), "[REDACTED_PRIVATE_KEY]");
+
+        let unclosed = "visible <private>secret_never_closed";
+        let clean_unclosed = redact_sensitive(unclosed);
+        assert!(!clean_unclosed.contains("secret_never_closed"));
+        assert!(clean_unclosed.contains("[redacted]"));
+
+        let hf = "token hf_AbCdEfGhIjKlMnOpQrStUvWxYz";
+        assert!(redact_sensitive(hf).contains("[REDACTED_TOKEN]"));
     }
 }

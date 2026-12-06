@@ -3,7 +3,7 @@ use crate::setup::{Harness, HarnessPaths, resolve_harness_paths, resolve_write_t
 use anyhow::Result;
 use skellycode_core::{
     SkellyStore, VfsMode, base_cache_dir, default_vault_dir, detect_active_mode,
-    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_identity, resolve_project_paths,
+    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_paths,
     vault_status,
 };
 use std::{fs, path::Path};
@@ -14,6 +14,21 @@ fn extract_hook_binary(raw_json: &str) -> Option<String> {
     let trimmed = cmd.trim();
     if let Some(rest) = trimmed.strip_prefix('"') {
         rest.split('"').next().map(String::from)
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if rest[out.len()..].starts_with("'\\''") {
+                    out.push('\'');
+                    for _ in 0..3 { let _ = chars.next(); }
+                    continue;
+                }
+                break;
+            }
+            out.push(c);
+        }
+        (!out.is_empty()).then_some(out)
     } else {
         trimmed.split_whitespace().next().map(String::from)
     }
@@ -93,7 +108,7 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
     if let Ok(target) = ops::resolve_root(root) {
         if !is_code_workspace(&target) {
             out.push(format!("[INFO] workspace: {} is not a code project (SkellyCode stays silent)", target.display()));
-        } else if let Ok(id) = resolve_project_identity(&target) {
+        } else if let Ok(id) = skellycode_core::resolve_project_identity_read_only(&target) {
             out.push(format!("[OK]   project_id: {} (source={}, shallow={})", id.project_id, id.identity_source, id.is_shallow));
             if id.vfs_mode != VfsMode::Standard {
                 out.push(format!("[OK]   vfs: {} (VCS-driven incremental discovery; blind tree walk disabled)", id.vfs_mode.as_str()));
@@ -104,7 +119,7 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
             if let Ok(paths) = resolve_project_paths(&id) {
                 out.push(format!("[OK]   mode: {}", detect_active_mode(&paths).as_str()));
                 if paths.db_path.exists() {
-                    out.push(match SkellyStore::open(&paths.db_path) {
+                    out.push(match SkellyStore::open_read_only(&paths.db_path) {
                         Ok(s) => {
                             let notes_str = s.load_indexed_annotations().ok().map(|m| {
                                 let stale = m.values().filter(|a| a.stale).count();
@@ -131,9 +146,10 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
         && let Ok(st) = vault_status(&vdir)
     {
         out.push(if st.initialized {
+            let safe_remote = st.remote_url.as_deref().map(skellycode_core::strip_url_credentials);
             format!(
                 "[OK]   vault: {} (remote={}, projects={}, dirty={})",
-                st.vault_dir.display(), st.remote_url.as_deref().unwrap_or("none"), st.project_count, st.dirty
+                st.vault_dir.display(), safe_remote.as_deref().unwrap_or("none"), st.project_count, st.dirty
             )
         } else {
             "[INFO] vault: not configured (optional multi-PC sync: `skellycode vault init <private-repo>`)".into()

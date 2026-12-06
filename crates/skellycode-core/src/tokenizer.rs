@@ -65,28 +65,12 @@ pub fn tokenize_code(input: &str) -> String {
 }
 
 /// Converts a user search query into a safe FTS5 MATCH expression using prefix matching.
-pub fn build_fts_query(query: &str) -> Option<String> { build_fts_query_op(query, " OR ") }
+pub fn build_fts_query(query: &str) -> Option<String> { build_fts_query_op(query, " OR ", 1) }
 
 /// Same as `build_fts_query`, but joins multi-term queries with `AND` for fast exact-intersection first pass.
-pub fn build_fts_query_and(query: &str) -> Option<String> {
-    let mut terms: Vec<String> = Vec::new();
-    for raw in tokenize_code(query).split_whitespace() {
-        if raw.len() >= 2 && !terms.iter().any(|t| t == raw) {
-            terms.push(raw.to_string());
-            if terms.len() >= 12 { break; }
-        }
-    }
-    (terms.len() >= 2).then(|| {
-        let mut out = String::with_capacity(terms.len() * 13);
-        for (i, t) in terms.iter().enumerate() {
-            if i > 0 { out.push_str(" AND "); }
-            out.push('"'); out.push_str(t); out.push_str("\"*");
-        }
-        out
-    })
-}
+pub fn build_fts_query_and(query: &str) -> Option<String> { build_fts_query_op(query, " AND ", 2) }
 
-fn build_fts_query_op(query: &str, op: &str) -> Option<String> {
+fn build_fts_query_op(query: &str, op: &str, min_terms: usize) -> Option<String> {
     let mut terms: Vec<String> = Vec::new();
     for raw in tokenize_code(query).split_whitespace() {
         if raw.len() >= 2 && !terms.iter().any(|t| t == raw) {
@@ -94,8 +78,8 @@ fn build_fts_query_op(query: &str, op: &str) -> Option<String> {
             if terms.len() >= 12 { break; }
         }
     }
-    (!terms.is_empty()).then(|| {
-        let mut out = String::with_capacity(terms.len() * 12);
+    (terms.len() >= min_terms).then(|| {
+        let mut out = String::with_capacity(terms.len() * 13);
         for (i, t) in terms.iter().enumerate() {
             if i > 0 { out.push_str(op); }
             out.push('"'); out.push_str(t); out.push_str("\"*");

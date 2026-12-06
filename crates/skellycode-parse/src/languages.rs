@@ -60,8 +60,19 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
     if matches!(fl.as_str(), "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts") {
         return Some(FileCategory::Config(ConfigLang::Gradle));
     }
-    if matches!(fl.as_str(), "cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "poetry.lock")
-        || [".min.js", ".min.mjs", ".bundle.js", ".min.css"].iter().any(|s| fl.ends_with(s))
+    if matches!(
+        fl.as_str(),
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "poetry.lock"
+            | "composer.lock"
+            | "pipfile.lock"
+            | "flake.lock"
+            | "uv.lock"
+            | "packages.lock.json"
+    ) || [".min.js", ".min.mjs", ".bundle.js"].iter().any(|s| fl.ends_with(s))
     {
         return None;
     }
@@ -86,7 +97,7 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
         "sql" => FileCategory::Code(CodeLang::Sql),
         "bzl" => FileCategory::Config(ConfigLang::Bazel),
         "cmake" => FileCategory::Config(ConfigLang::CMake),
-        "tf" | "tfvars" => FileCategory::Config(ConfigLang::Terraform),
+        "tf" => FileCategory::Config(ConfigLang::Terraform),
         "proto" => FileCategory::Config(ConfigLang::Proto),
         "thrift" => FileCategory::Config(ConfigLang::Thrift),
         "graphql" | "gql" => FileCategory::Config(ConfigLang::GraphQl),

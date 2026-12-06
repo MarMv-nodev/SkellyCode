@@ -1,11 +1,9 @@
 //! Owner-only filesystem permissions (`0700` dirs, `0600` files on Unix; owner-only ACLs on Windows)
 //! and symlink-safe atomic private writes without TOCTOU permission windows.
 
-use anyhow::{Context, Result};
-#[cfg(unix)]
-use anyhow::bail;
+use anyhow::{Context, Result, bail};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use ulid::Ulid;
 
@@ -93,10 +91,69 @@ pub fn harden_file_mode_private(path: &Path) {
     }
 }
 
-/// Atomically writes `bytes` to `path` with `0600` permissions from file creation (zero TOCTOU window).
-pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Reads a regular, non-symlink file into memory up to `max_bytes` without TOCTOU symlink/FIFO races.
+pub fn read_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("failed stating {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("refusing to read non-regular or symlink file: {}", path.display());
+        }
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed opening {} without following symlinks", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed fstat on {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("refusing to read non-regular file: {}", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    let cap = (meta.len().min(max_bytes) as usize).min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "file {} grew beyond maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+/// UTF-8 variant of `read_bounded_no_follow`.
+pub fn read_to_string_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<String> {
+    let bytes = read_bounded_no_follow(path, max_bytes)?;
+    String::from_utf8(bytes).with_context(|| format!("file {} is not valid UTF-8", path.display()))
+}
+
+/// Atomically writes `bytes` to `path` with optional `0600` owner-only permissions.
+pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
-        create_dir_all_private(parent)?;
+        if private {
+            create_dir_all_private(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{fname}.{}.tmp", Ulid::generate()));
@@ -104,22 +161,80 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp).with_context(|| format!("failed creating private temp file {}", tmp.display()))?;
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("failed creating temp file {}", tmp.display()))?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     if let Err(e) = file.write_all(bytes) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("failed writing private temp file {}", tmp.display()));
+        return Err(e).with_context(|| format!("failed writing temp file {}", tmp.display()));
     }
     drop(file);
-    harden_file_mode_private(&tmp);
+    #[cfg(not(unix))]
+    if private {
+        harden_file_mode_private(&tmp);
+    }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("failed renaming temp file into {}", path.display()));
     }
     Ok(())
+}
+
+/// Atomically writes `bytes` to `path` with `0600` permissions from file creation (zero TOCTOU window).
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write(path, bytes, true)
+}
+
+/// Atomically writes `bytes` to `path` while preserving restrictive existing Unix file modes (e.g. `0600`),
+/// defaulting to `0600` when creating a new file.
+pub fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+    };
+    #[cfg(unix)]
+    let mode = existing_mode.unwrap_or(0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let tmp = path.with_file_name(format!(".{fname}.{}.tmp", Ulid::generate()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).mode(mode);
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("failed creating temp file {}", tmp.display()))?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        if let Err(e) = file.write_all(bytes) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed writing temp file {}", tmp.display()));
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed renaming temp file into {}", path.display()));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        atomic_write_private(path, bytes)
+    }
 }
 
 /// Enforces `0700` on the DB directory and `0600` on `graph.db`, `graph.db-wal`, `graph.db-shm`, and `index.lock`.
@@ -174,5 +289,14 @@ mod tests {
         let link = tmp.path().join("link_dir");
         std::os::unix::fs::symlink(&priv_dir, &link).unwrap();
         assert!(ensure_private_owned_dir(&link).is_err());
+
+        let link_file = priv_dir.join("link.txt");
+        std::os::unix::fs::symlink(&f, &link_file).unwrap();
+        assert!(read_bounded_no_follow(&link_file, 1024).is_err());
+        assert_eq!(read_bounded_no_follow(&f, 1024).unwrap(), b"top-secret");
+        assert!(read_bounded_no_follow(&f, 4).is_err());
+
+        atomic_write_preserving_mode(&f, b"updated").unwrap();
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

@@ -229,8 +229,14 @@ enum Commands {
     Doctor { #[arg(long)] root: Option<PathBuf> },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(fut)
+}
+
+fn main() -> Result<()> {
     match Cli::parse().command {
         Commands::Index { root } => println!("{}", ops::run_index(root.as_deref())?),
         Commands::IngestScip { file, root } => println!("{}", ops::run_ingest_scip(root.as_deref(), &file)?),
@@ -261,7 +267,7 @@ async fn main() -> Result<()> {
         }
         Commands::View { root, format, out, serve, port, allow_hosts, token, max_files, max_nodes } => {
             if serve {
-                ops::serve_view_http(root.as_deref(), port, max_files, allow_hosts, token).await?;
+                run_async(ops::serve_view_http(root.as_deref(), port, max_files, allow_hosts, token))?;
             } else {
                 println!("{}", ops::run_view(root.as_deref(), &format, out.as_deref(), max_files, max_nodes)?);
             }
@@ -336,7 +342,7 @@ async fn main() -> Result<()> {
             if let Some(env_roots) = std::env::var_os("SKELLYCODE_ALLOWED_ROOTS") {
                 allowed_roots.extend(std::env::split_paths(&env_roots).filter(|p| !p.as_os_str().is_empty()));
             }
-            mcp::serve_stdio(root, allowed_roots).await?;
+            run_async(mcp::serve_stdio(root, allowed_roots))?;
         }
         Commands::Serve {
             http, host, port, allow_hosts, auth_token, insecure_no_auth, root, mut allowed_roots,
@@ -347,7 +353,7 @@ async fn main() -> Result<()> {
                 allowed_roots.extend(std::env::split_paths(&env_roots).filter(|p| !p.as_os_str().is_empty()));
             }
             if !http {
-                mcp::serve_stdio(root, allowed_roots).await?;
+                run_async(mcp::serve_stdio(root, allowed_roots))?;
             } else {
                 let effective = auth_token.or_else(|| std::env::var("SKELLYCODE_TOKEN").ok()).filter(|s| !s.trim().is_empty());
                 let oauth = oauth_resource_uri.map(|resource_uri| http_mcp::OAuthResourceServerConfig {
@@ -357,15 +363,15 @@ async fn main() -> Result<()> {
                     jwks_json: None,
                     required_scopes: oauth_required_scopes,
                 });
-                http_mcp::serve_http_mcp(http_mcp::HttpMcpOptions {
+                run_async(http_mcp::serve_http_mcp(http_mcp::HttpMcpOptions {
                     host, port, allow_hosts, auth_token: effective, insecure_no_auth,
                     default_root: root, allowed_roots, max_body_bytes, rate_limit_rpm, audit_log, oauth,
-                }).await?;
+                }))?;
             }
         }
         Commands::Hook => {
             let mut buf = String::new();
-            let _ = std::io::stdin().read_to_string(&mut buf);
+            let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut buf);
             println!("{}", ops::run_hook_from_stdin(&buf)?);
         }
         Commands::Setup { harness, auto, dry_run, binary } => {

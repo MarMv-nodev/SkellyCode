@@ -12,6 +12,7 @@ use skellycode_core::{
     redact_sensitive, sanitize_inline_untrusted, sanitize_untrusted_text, subsystem_of,
 };
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -158,7 +159,7 @@ fn occ_start_line(occ: &ScipOccurrence) -> u32 {
 
 fn occ_end_line(occ: &ScipOccurrence) -> u32 {
     let sl = occ_start_line(occ);
-    if occ.enclosing_range.len() >= 3 {
+    if occ.enclosing_range.len() >= 4 {
         let el = occ.enclosing_range[2].max(0) as u32 + 1;
         return el.max(sl);
     }
@@ -170,9 +171,9 @@ fn occ_end_line(occ: &ScipOccurrence) -> u32 {
 }
 
 fn clean_scip_doc(docs: &[String]) -> String {
-    let joined = docs.join(" ");
-    let truncated: String = joined.chars().take(240).collect();
-    sanitize_untrusted_text(&redact_sensitive(truncated.trim()))
+    let joined: String = docs.join(" ").chars().take(4096).collect();
+    let redacted = sanitize_untrusted_text(&redact_sensitive(joined.trim()));
+    redacted.chars().take(240).collect()
 }
 
 fn clean_scip_sig(info: &ScipSymbolInformation) -> String {
@@ -181,8 +182,9 @@ fn clean_scip_sig(info: &ScipSymbolInformation) -> String {
         .as_ref()
         .map(|d| d.text.as_str())
         .unwrap_or("");
-    let line: String = raw.lines().next().unwrap_or("").trim().chars().take(120).collect();
-    sanitize_untrusted_text(&redact_sensitive(&line))
+    let line: String = raw.lines().next().unwrap_or("").trim().chars().take(4096).collect();
+    let redacted = sanitize_untrusted_text(&redact_sensitive(&line));
+    redacted.chars().take(120).collect()
 }
 
 fn external_node_id(scip_sym: &str) -> String {
@@ -397,7 +399,9 @@ pub fn ingest_scip_bytes(bytes: &[u8], store: &mut SkellyStore) -> Result<ScipIn
 }
 
 pub fn ingest_scip_file(path: &Path, store: &mut SkellyStore) -> Result<ScipIngestStats> {
-    let bytes = fs::read(path).with_context(|| format!("failed to read SCIP file {}", path.display()))?;
+    const MAX_SCIP_BYTES: u64 = 256 * 1024 * 1024;
+    let bytes = skellycode_core::read_bounded_no_follow(path, MAX_SCIP_BYTES)
+        .with_context(|| format!("failed to read SCIP file {}", path.display()))?;
     ingest_scip_bytes(&bytes, store)
 }
 

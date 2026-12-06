@@ -1,15 +1,14 @@
+use crate::fs_sec::{atomic_write as fs_atomic_write, atomic_write_private, create_dir_all_private};
 use crate::identity::{ProjectIdentity, ProjectPaths, get_or_create_machine_id};
 use crate::model::SemanticAnnotation;
 use crate::redact::redact_sensitive;
 use crate::sanitize::{sanitize_inline_untrusted, sanitize_untrusted_text};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use ulid::Ulid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,17 +58,21 @@ pub(crate) struct DomainFrontmatter {
     pub lamport: u64, pub machine_id: String, pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AnnotationEvent {
-    ulid: String, action: String, target_id: String, content_hash: String,
-    lamport: u64, machine_id: String, updated_at: String,
-}
-
 pub(crate) fn parse_frontmatter_md(raw: &str) -> Option<(DomainFrontmatter, String)> {
-    let rest = raw.strip_prefix("---\n")?;
-    let end = rest.find("\n---\n")?;
-    let fm: DomainFrontmatter = serde_yaml_ng::from_str(&rest[..end]).ok()?;
-    Some((fm, rest[end + 5..].trim().to_string()))
+    let norm = if raw.contains('\r') {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let rest = norm.strip_prefix("---\n")?;
+    let (fm_str, body) = if let Some(end) = rest.find("\n---\n") {
+        (&rest[..end], rest[end + 5..].trim())
+    } else {
+        let fm_only = rest.strip_suffix("\n---")?;
+        (fm_only, "")
+    };
+    let fm: DomainFrontmatter = serde_yaml_ng::from_str(fm_str).ok()?;
+    Some((fm, body.to_string()))
 }
 
 pub(crate) fn render_frontmatter_md(fm: &DomainFrontmatter, body: &str) -> Result<String> {
@@ -77,13 +80,22 @@ pub(crate) fn render_frontmatter_md(fm: &DomainFrontmatter, body: &str) -> Resul
 }
 
 pub fn detect_active_mode(paths: &ProjectPaths) -> PersistenceMode {
-    if let Ok(cfg) = fs::read_to_string(paths.solo_data_dir.join("config.toml"))
+    if let Some(cfg) = fs::read_to_string(paths.solo_data_dir.join("config.toml"))
         .ok()
         .and_then(|s| toml::from_str::<ProjectConfig>(&s).ok())
-        .ok_or(())
     {
-        if cfg.mode == PersistenceMode::Team { return PersistenceMode::Team; }
-        if cfg.mode == PersistenceMode::Solo && paths.team_data_dir.exists() { return PersistenceMode::Solo; }
+        if cfg.mode == PersistenceMode::Team {
+            return PersistenceMode::Team;
+        }
+        if cfg.mode == PersistenceMode::Solo && paths.team_data_dir.exists() {
+            return PersistenceMode::Solo;
+        }
+    }
+    if let Some(cfg) = fs::read_to_string(paths.team_data_dir.join("config.toml"))
+        .ok()
+        .and_then(|s| toml::from_str::<ProjectConfig>(&s).ok())
+    {
+        return cfg.mode;
     }
     if paths.team_data_dir.exists() { PersistenceMode::Team } else { PersistenceMode::Solo }
 }
@@ -122,7 +134,7 @@ pub fn slug_for_target(target_id: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' })
         .collect();
     let prefix: String = slug.trim_matches('_').chars().take(48).collect();
-    format!("{prefix}_{}", &blake3::hash(target_id.as_bytes()).to_hex()[..6])
+    format!("{prefix}_{}", &blake3::hash(target_id.as_bytes()).to_hex()[..16])
 }
 
 fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation> {
@@ -190,14 +202,31 @@ pub fn write_annotation(
         PersistenceMode::Solo if crate::vault::is_vault_initialized(vault_root) => (&paths.vault_project_dir, "vault"),
         PersistenceMode::Solo => (&paths.solo_data_dir, "solo"),
     };
+    let is_private = layer_label != "team";
+    if is_private {
+        create_dir_all_private(base_dir)?;
+    }
     ensure_manifest(identity, base_dir)?;
-    let (domains_dir, events_dir) = (base_dir.join("domains"), base_dir.join("events"));
-    fs::create_dir_all(&domains_dir)?; fs::create_dir_all(&events_dir)?;
+    let domains_dir = base_dir.join("domains");
+    if is_private {
+        create_dir_all_private(&domains_dir)?;
+    } else {
+        fs::create_dir_all(&domains_dir)?;
+    }
 
-    let md_path = domains_dir.join(format!("{}.md", slug_for_target(target_id)));
-    let lamport = fs::read_to_string(&md_path).ok().and_then(|r| parse_frontmatter_md(&r)).map(|(f, _)| f.lamport).unwrap_or(0) + 1;
+    let slug = slug_for_target(target_id);
+    let md_path = domains_dir.join(format!("{slug}.md"));
+    let max_existing_lamport = [&paths.team_data_dir, &paths.vault_project_dir, &paths.solo_data_dir]
+        .iter()
+        .filter_map(|d| fs::read_to_string(d.join("domains").join(format!("{slug}.md"))).ok())
+        .filter_map(|r| parse_frontmatter_md(&r))
+        .map(|(f, _)| f.lamport)
+        .max()
+        .unwrap_or(0);
+    let lamport = max_existing_lamport + 1;
     let machine_id = get_or_create_machine_id()?;
     let updated_at = Utc::now().to_rfc3339();
+    let clean_target_id = sanitize_inline_untrusted(target_id);
     let clean_summary = sanitize_untrusted_text(&redact_sensitive(summary));
     let clean_vec = |xs: &[String]| -> Vec<String> {
         xs.iter().map(|s| sanitize_inline_untrusted(&redact_sensitive(s))).filter(|s| !s.is_empty()).collect()
@@ -205,22 +234,13 @@ pub fn write_annotation(
     let (clean_tags, clean_invariants) = (clean_vec(tags), clean_vec(invariants));
 
     let fm = DomainFrontmatter {
-        target_id: target_id.into(), tags: clean_tags.clone(), invariants: clean_invariants.clone(),
+        target_id: clean_target_id.clone(), tags: clean_tags.clone(), invariants: clean_invariants.clone(),
         content_hash: content_hash.into(), lamport, machine_id: machine_id.clone(), updated_at: updated_at.clone(),
     };
-    atomic_write(&md_path, render_frontmatter_md(&fm, &clean_summary)?.as_bytes())?;
-
-    let event = AnnotationEvent {
-        ulid: Ulid::generate().to_string().to_ascii_lowercase(), action: "upsert_annotation".into(),
-        target_id: target_id.into(), content_hash: content_hash.into(), lamport,
-        machine_id: machine_id.clone(), updated_at: updated_at.clone(),
-    };
-    let mut line = serde_json::to_string(&event)?;
-    line.push('\n');
-    fs::OpenOptions::new().create(true).append(true).open(events_dir.join(format!("{machine_id}.jsonl")))?.write_all(line.as_bytes())?;
+    fs_atomic_write(&md_path, render_frontmatter_md(&fm, &clean_summary)?.as_bytes(), is_private)?;
 
     Ok((SemanticAnnotation {
-        target_id: target_id.into(), source_layer: layer_label.into(), summary: clean_summary,
+        target_id: clean_target_id, source_layer: layer_label.into(), summary: clean_summary,
         tags: clean_tags, invariants: clean_invariants, content_hash: content_hash.into(),
         lamport, machine_id, updated_at, stale: false,
     }, md_path))
@@ -252,21 +272,16 @@ pub fn switch_persistence_mode(identity: &ProjectIdentity, paths: &ProjectPaths,
             Ok(format!("Switched to TEAM mode at {} (migrated {copied} annotation file(s); graph.db remains local in {}).", paths.team_data_dir.display(), paths.db_path.display()))
         }
         PersistenceMode::Solo => {
-            fs::create_dir_all(&paths.solo_data_dir)?;
+            create_dir_all_private(&paths.solo_data_dir)?;
             ensure_manifest(identity, &paths.solo_data_dir)?;
-            atomic_write(&paths.solo_data_dir.join("config.toml"), cfg_str.as_bytes())?;
+            atomic_write_private(&paths.solo_data_dir.join("config.toml"), cfg_str.as_bytes())?;
             Ok(format!("Switched to SOLO mode at {} (new annotations stay local; existing repo files untouched).", paths.solo_data_dir.display()))
         }
     }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", Ulid::generate()));
-    fs::write(&tmp, bytes).with_context(|| format!("failed writing temp file {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed renaming temp file into {}", path.display()))?;
-    Ok(())
+    fs_atomic_write(path, bytes, false)
 }
 
 #[cfg(test)]

@@ -1,9 +1,10 @@
 //! Tier 2 Solo-Synced persistence ("SkellyCode Vault"): private plain-text Git sync with Lamport merging.
 
-use crate::fs_sec::create_dir_all_private;
-use crate::identity::{base_data_dir, get_or_create_machine_id};
+use crate::fs_sec::{atomic_write_private, create_dir_all_private};
+use crate::identity::{base_data_dir, get_or_create_machine_id, strip_url_credentials};
 use crate::model::base64_encode;
-use crate::notes::{DomainFrontmatter, atomic_write, parse_frontmatter_md, render_frontmatter_md};
+use crate::notes::{DomainFrontmatter, parse_frontmatter_md, render_frontmatter_md};
+use crate::redact::redact_sensitive;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -48,12 +49,24 @@ pub fn merge_domain_markdown(local_raw: &str, remote_raw: &str) -> Result<MergeO
         lamport: w_fm.lamport.max(los_fm.lamport) + 1, machine_id: w_fm.machine_id.clone(), updated_at: Utc::now().to_rfc3339(),
     };
     let merged_markdown = render_frontmatter_md(&merged_fm, &w_body)?;
-    let conflict_note = (w_body.trim() != los_body.trim() && !los_body.trim().is_empty()).then(|| {
-        format!(
-            "---\ntarget_id: {}\nlost_from_machine: {}\nlost_lamport: {}\nrecorded_at: {}\n---\n\n{}\n",
-            w_fm.target_id, los_fm.machine_id, los_fm.lamport, Utc::now().to_rfc3339(), los_body.trim()
-        )
-    });
+    #[derive(Serialize)]
+    struct ConflictFrontmatter<'a> {
+        target_id: &'a str,
+        lost_from_machine: &'a str,
+        lost_lamport: u64,
+        recorded_at: String,
+    }
+    let conflict_note = (w_body.trim() != los_body.trim() && !los_body.trim().is_empty())
+        .then(|| -> Result<String> {
+            let cfm = ConflictFrontmatter {
+                target_id: &w_fm.target_id,
+                lost_from_machine: &los_fm.machine_id,
+                lost_lamport: los_fm.lamport,
+                recorded_at: Utc::now().to_rfc3339(),
+            };
+            Ok(format!("---\n{}---\n\n{}\n", serde_yaml_ng::to_string(&cfm)?, los_body.trim()))
+        })
+        .transpose()?;
     Ok(MergeOutcome { merged_markdown, conflict_note, winner_machine: w_fm.machine_id })
 }
 
@@ -72,13 +85,16 @@ pub fn validate_vault_remote_url(raw: &str) -> Result<()> {
     let low = url.to_ascii_lowercase();
     if low.starts_with("https://") || low.starts_with("ssh://") {
         let rest = url.split_once("://").map(|(_, r)| r).unwrap_or("");
-        if rest.is_empty() || rest.starts_with('/') {
-            bail!("invalid remote_url: missing host");
+        let authority = rest.split('/').next().unwrap_or("");
+        let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or("");
+        if host.is_empty() || host.starts_with('-') {
+            bail!("invalid remote_url: missing or unsafe host");
         }
         return Ok(());
     }
     if low.starts_with("file:///") {
-        if url.contains("..") {
+        if url.contains("..") || low.contains("%2e") {
             bail!("invalid file:// remote_url: path traversal '..' is forbidden");
         }
         return Ok(());
@@ -115,10 +131,18 @@ pub(crate) fn build_git_command(vault_dir: &Path, args: &[&str]) -> Command {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    // Enforce deterministic LF line endings across Windows/macOS/Linux vaults.
-    cmd.env(format!("GIT_CONFIG_KEY_{cfg_idx}"), "core.autocrlf")
-        .env(format!("GIT_CONFIG_VALUE_{cfg_idx}"), "false");
-    cfg_idx += 1;
+    // Enforce deterministic LF line endings and disable untrusted hooks/fsmonitor/ext protocol.
+    for (k, v) in [
+        ("core.autocrlf", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("core.quotePath", "false"),
+        ("protocol.ext.allow", "never"),
+    ] {
+        cmd.env(format!("GIT_CONFIG_KEY_{cfg_idx}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{cfg_idx}"), v);
+        cfg_idx += 1;
+    }
     if let Ok(tok) = std::env::var("SKELLYCODE_VAULT_TOKEN") {
         let t = tok.trim();
         if !t.is_empty() {
@@ -143,8 +167,26 @@ fn git_raw(vault_dir: &Path, args: &[&str]) -> Result<Output> {
 
 fn git_ok(vault_dir: &Path, args: &[&str], label: &str) -> Result<Output> {
     let out = git_raw(vault_dir, args)?;
-    if !out.status.success() { bail!("vault git `{label}` failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+    if !out.status.success() {
+        bail!(
+            "vault git `{label}` failed: {}",
+            redact_sensitive(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
     Ok(out)
+}
+
+fn validate_vault_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\0') {
+        bail!("unsafe vault path '{rel}'");
+    }
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => bail!("unsafe vault path component in '{rel}'"),
+        }
+    }
+    Ok(())
 }
 
 pub fn vault_init(vault_dir: &Path, remote_url: &str) -> Result<String> {
@@ -165,9 +207,9 @@ pub fn vault_init(vault_dir: &Path, remote_url: &str) -> Result<String> {
         pulled = true;
     }
     if !vault_dir.join(".gitignore").exists() {
-        atomic_write(&vault_dir.join(".gitignore"), b"*.db\n*.db-wal\n*.db-shm\n*.sqlite\n*.sqlite-wal\n*.sqlite-shm\n*.html\n")?;
+        atomic_write_private(&vault_dir.join(".gitignore"), b"*.db\n*.db-wal\n*.db-shm\n*.sqlite\n*.sqlite-wal\n*.sqlite-shm\n*.html\n")?;
     }
-    Ok(format!("VAULT INITIALIZED at {} -> {} (pulled_existing={pulled})", vault_dir.display(), clean_url))
+    Ok(format!("VAULT INITIALIZED at {} -> {} (pulled_existing={pulled})", vault_dir.display(), strip_url_credentials(clean_url)))
 }
 
 pub fn vault_sync(vault_dir: &Path) -> Result<String> {
@@ -189,25 +231,32 @@ pub fn vault_sync(vault_dir: &Path) -> Result<String> {
         } else {
             let merge = git_raw(vault_dir, &["merge", "--no-edit", "--allow-unrelated-histories", "origin/main"])?;
             if !merge.status.success() {
-                let unmerged = git_raw(vault_dir, &["diff", "--name-only", "--diff-filter=U"])?;
-                let files: Vec<String> = String::from_utf8_lossy(&unmerged.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-                if files.is_empty() { bail!("vault git `merge origin/main` failed: {}", String::from_utf8_lossy(&merge.stderr).trim()); }
+                let unmerged = git_raw(vault_dir, &["diff", "--name-only", "-z", "--diff-filter=U"])?;
+                let files: Vec<String> = unmerged
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                if files.is_empty() { bail!("vault git `merge origin/main` failed: {}", redact_sensitive(String::from_utf8_lossy(&merge.stderr).trim())); }
                 for rel in files {
+                    validate_vault_rel_path(&rel)?;
                     let ours = String::from_utf8_lossy(&git_raw(vault_dir, &["show", &format!(":2:{rel}")])?.stdout).into_owned();
                     let theirs = String::from_utf8_lossy(&git_raw(vault_dir, &["show", &format!(":3:{rel}")])?.stdout).into_owned();
                     if rel.contains("/domains/") && rel.ends_with(".md") {
                         let out = merge_domain_markdown(&ours, &theirs)?;
-                        atomic_write(&vault_dir.join(&rel), out.merged_markdown.as_bytes())?;
+                        atomic_write_private(&vault_dir.join(&rel), out.merged_markdown.as_bytes())?;
                         git_ok(vault_dir, &["add", "--", &rel], "add merged domain")?;
                         if let Some(body) = out.conflict_note {
                             let prefix = rel.split("/domains/").next().unwrap_or("projects/unknown");
                             let cname = format!("{prefix}/notes/conflict-{}.md", Ulid::generate().to_string().to_ascii_lowercase());
-                            atomic_write(&vault_dir.join(&cname), body.as_bytes())?;
+                            validate_vault_rel_path(&cname)?;
+                            atomic_write_private(&vault_dir.join(&cname), body.as_bytes())?;
                             git_ok(vault_dir, &["add", "--", &cname], "add conflict note")?;
                         }
                     } else if rel.ends_with(".jsonl") {
                         let lines: BTreeSet<String> = ours.lines().chain(theirs.lines()).map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-                        atomic_write(&vault_dir.join(&rel), (lines.into_iter().collect::<Vec<_>>().join("\n") + "\n").as_bytes())?;
+                        atomic_write_private(&vault_dir.join(&rel), (lines.into_iter().collect::<Vec<_>>().join("\n") + "\n").as_bytes())?;
                         git_ok(vault_dir, &["add", "--", &rel], "add jsonl")?;
                     } else {
                         git_ok(vault_dir, &["checkout", "--theirs", "--", &rel], "checkout theirs")?;
@@ -230,7 +279,10 @@ pub fn vault_status(vault_dir: &Path) -> Result<VaultStatus> {
         return Ok(VaultStatus { initialized: false, vault_dir: vault_dir.into(), remote_url: None, project_count: 0, dirty: false });
     }
     let rem = git_raw(vault_dir, &["remote", "get-url", "origin"])?;
-    let remote_url = rem.status.success().then(|| String::from_utf8_lossy(&rem.stdout).trim().to_string()).filter(|s| !s.is_empty());
+    let remote_url = rem.status.success()
+        .then(|| String::from_utf8_lossy(&rem.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|u| strip_url_credentials(&u));
     let dirty = !String::from_utf8_lossy(&git_raw(vault_dir, &["status", "--porcelain"])?.stdout).trim().is_empty();
     let project_count = fs::read_dir(vault_dir.join("projects")).ok().map(|rd| rd.flatten().filter(|e| e.path().is_dir()).count()).unwrap_or(0);
     Ok(VaultStatus { initialized: true, vault_dir: vault_dir.into(), remote_url, project_count, dirty })
@@ -321,6 +373,8 @@ mod tests {
 
     #[test]
     fn vault_never_puts_token_in_git_argv() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let tok = "ghp_VaultSuperSecretToken1234567890";
         unsafe { std::env::set_var("SKELLYCODE_VAULT_TOKEN", tok); }

@@ -19,7 +19,7 @@ authors = ["MarMV"]
 [workspace.dependencies]
 aho-corasick = "1.1"
 anyhow = "1.0"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.23"
 blake3 = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -32,7 +32,6 @@ ignore = "0.4"
 jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 libc = "0.2"
 notify-debouncer-mini = "0.8"
-petgraph = "0.8"
 prost = "0.14"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"
@@ -70,9 +69,10 @@ ulid = "3.0"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"
 
 [workspace.metadata.dist]
 cargo-dist-version = "0.28.0"

@@ -9,16 +9,14 @@ authors.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
 skellycode-core = { version = "0.1.0", path = "../skellycode-core" }
 flate2.workspace = true
-petgraph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [build-dependencies]
 flate2.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

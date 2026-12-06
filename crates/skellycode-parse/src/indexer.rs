@@ -78,33 +78,53 @@ struct ParsedBundle {
 pub fn is_sensitive_file(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
     let fname = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    if fname == ".env" || fname.starts_with(".env.") {
+    if fname == ".env" || fname == ".envrc" || fname.starts_with(".env.") || fname.ends_with(".env") {
         return true;
     }
     if matches!(
         fname,
-        ".netrc" | "_netrc" | ".npmrc" | ".pypirc" | ".dockercfg" | ".htpasswd"
-            | ".git-credentials" | "credentials.json" | "application_default_credentials.json"
-            | "secrets.json" | "secrets.yml" | "secrets.yaml"
+        ".netrc" | "_netrc" | ".npmrc" | ".pypirc" | ".yarnrc.yml" | ".dockercfg" | ".htpasswd"
+            | ".git-credentials" | ".pgpass" | ".my.cnf" | ".s3cfg" | ".boto"
+            | "credentials.json" | "application_default_credentials.json"
+            | "secrets.json" | "secrets.yml" | "secrets.yaml" | "secrets.toml"
+            | "secret.json" | "secret.yml" | "secret.yaml" | "secret.toml"
+            | "auth.json" | "token.json" | "tokens.json"
+            | "appsettings.secrets.json" | "local.settings.json" | "terraform.tfvars"
     ) {
         return true;
     }
-    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+    if ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk", "id_ecdsa_sk"]
         .iter()
         .any(|k| fname == *k || fname.starts_with(&format!("{k}.")))
     {
         return true;
     }
-    if [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk"]
-        .iter()
-        .any(|ext| fname.ends_with(ext))
+    if [
+        ".pem", ".key", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".kdbx", ".ppk",
+        ".asc", ".gpg", ".tfvars", ".tfstate", ".tfstate.backup", ".kubeconfig",
+    ]
+    .iter()
+    .any(|ext| fname.ends_with(ext))
+        || fname.contains(".sops.")
     {
         return true;
     }
-    if (fname.contains("service-account") || fname.contains("service_account")) && fname.ends_with(".json") {
+    if (fname.contains("service-account")
+        || fname.contains("service_account")
+        || fname.contains("credentials")
+        || fname.starts_with("firebase-adminsdk"))
+        && fname.ends_with(".json")
+    {
         return true;
     }
-    if norm.contains(".aws/credentials") || norm.starts_with(".ssh/") || norm.contains("/.ssh/") {
+    if norm.contains(".aws/credentials")
+        || norm.contains(".aws/config")
+        || norm.contains(".cargo/credentials")
+        || norm.contains(".docker/config.json")
+        || norm.contains(".kube/config")
+        || norm.starts_with(".ssh/")
+        || norm.contains("/.ssh/")
+    {
         return true;
     }
     false
@@ -114,6 +134,7 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
     let mut files = Vec::new();
     let mut go_mods = Vec::new();
     let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut parent_ok_cache: HashMap<PathBuf, bool> = HashMap::new();
     for e in WalkBuilder::new(root)
         .hidden(false)
         .follow_links(false)
@@ -132,27 +153,36 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
         if e.path_is_symlink() { continue; }
         if e.file_type().is_none_or(|ft| !ft.is_file()) { continue; }
         let abs = e.path().to_path_buf();
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) { continue; }
-        let Ok(canon_abs) = dunce::canonicalize(&abs) else { continue };
-        if !canon_abs.starts_with(&canon_root) { continue; }
         let Ok(rel) = abs.strip_prefix(root) else { continue };
         let rel_path = rel.to_string_lossy().replace('\\', "/");
         if is_sensitive_file(&rel_path) { continue; }
-        if e.file_name() == "go.mod" {
+        let is_go_mod = e.file_name() == "go.mod";
+        let category = if is_go_mod {
+            None
+        } else {
+            let Some(cat) = classify_file(&abs) else { continue };
+            Some(cat)
+        };
+        let Ok(meta) = fs::symlink_metadata(&abs) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FILE_BYTES { continue; }
+        if let Some(parent) = abs.parent() {
+            let ok = *parent_ok_cache.entry(parent.to_path_buf()).or_insert_with(|| {
+                dunce::canonicalize(parent).is_ok_and(|c| c.starts_with(&canon_root))
+            });
+            if !ok { continue; }
+        }
+        if is_go_mod {
             go_mods.push(rel_path);
             continue;
         }
-        let Some(category) = classify_file(&abs) else { continue };
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.len() > MAX_FILE_BYTES { continue; }
         let mtime_secs = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-        files.push(DiscoveredFile { abs_path: abs, rel_path, category, size_bytes: meta.len(), mtime_secs });
+        files.push(DiscoveredFile { abs_path: abs, rel_path, category: category.unwrap(), size_bytes: meta.len(), mtime_secs });
     }
     (files, go_mods)
 }
 
 fn parse_one(df: &DiscoveredFile, existing: &HashMap<String, (String, u64, i64)>) -> Option<ParsedBundle> {
-    let bytes = fs::read(&df.abs_path).ok()?;
+    let bytes = skellycode_core::read_bounded_no_follow(&df.abs_path, MAX_FILE_BYTES).ok()?;
     if bytes.iter().take(4096).any(|&b| b == 0) { return None; }
     let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
     if existing.get(&df.rel_path).is_some_and(|(h, _, _)| h == &hash) { return None; }
@@ -304,7 +334,11 @@ fn discover_files_vcs(root: &Path, vfs_mode: VfsMode, delta_only: bool) -> (Vec<
     if has_git {
         if !delta_only {
             // Tracked materialized files ONLY (`git ls-files -v` prefixes skip-worktree files outside sparse cone with `S ` / `s `).
-            if let Ok(out) = Command::new("git").current_dir(root).args(["ls-files", "-v", "-z"]).output()
+            if let Ok(out) = Command::new("git")
+                .current_dir(root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "--no-optional-locks", "ls-files", "-v", "-z"])
+                .output()
                 && out.status.success()
             {
                 for entry in out.stdout.split(|&b| b == 0) {
@@ -319,7 +353,11 @@ fn discover_files_vcs(root: &Path, vfs_mode: VfsMode, delta_only: bool) -> (Vec<
             }
         }
         // Working-tree modified, added, deleted, and untracked files (also handles delta_only over CI snapshots).
-        if let Ok(out) = Command::new("git").current_dir(root).args(["status", "--porcelain=v1", "-z", "-uall"]).output()
+        if let Ok(out) = Command::new("git")
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"])
+            .output()
             && out.status.success()
         {
             let mut parts = out.stdout.split(|&b| b == 0);
@@ -328,8 +366,9 @@ fn discover_files_vcs(root: &Path, vfs_mode: VfsMode, delta_only: bool) -> (Vec<
                 let (x, y) = (entry[0], entry[1]);
                 let Ok(rel) = std::str::from_utf8(&entry[3..]) else { continue };
                 if matches!(x, b'R' | b'C') {
-                    // Rename/copy in `-z` emits `new_path\0old_path\0`
+                    // Rename/copy in `-z` emits `new_path\0old_path\0`; only `R` deletes `old_path`.
                     if let Some(old_raw) = parts.next()
+                        && x == b'R'
                         && let Ok(old_rel) = std::str::from_utf8(old_raw)
                         && !old_rel.is_empty()
                     {
@@ -654,7 +693,7 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
             }
         }
     }
-    let mut finalized = false;
+    let finalized = false;
 
     if !changed_all.is_empty() {
         let mut meta: Vec<(String, String, String)> = discovered.iter()
@@ -705,29 +744,18 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
         }
         let idl_tokens = build_idl_token_map(&idl_channels);
 
-        if is_cold && changed_all.len() <= STREAMING_CHUNK_SIZE && removed_paths.is_empty() {
-            let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if changed_all.len() >= 16 {
-                parse_pool().install(|| changed_all.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect())
-            } else {
-                changed_all.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect()
-            };
-            let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
-            for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
-            store.apply_cold_bulk_load(identity, PARSER_VERSION, &all_files, &all_nodes, &all_edges)?;
-            finalized = true;
-        } else {
-            let mut iter = changed_all.into_iter();
-            let mut removed_pending = removed_paths.clone();
-            loop {
-                let chunk: Vec<ParsedBundle> = iter.by_ref().take(STREAMING_CHUNK_SIZE).collect();
-                if chunk.is_empty() { break; }
+        let mut iter = changed_all.into_iter();
+        let mut removed_pending = removed_paths.clone();
+        loop {
+            let chunk: Vec<ParsedBundle> = iter.by_ref().take(STREAMING_CHUNK_SIZE).collect();
+            if chunk.is_empty() { break; }
 
-                let existing_dirty: Vec<String> = removed_pending.drain(..)
-                    .chain(chunk.iter().filter(|b| existing.contains_key(&b.file.path)).map(|b| b.file.path.clone()))
-                    .collect();
-                let dirty_refs: Vec<&str> = existing_dirty.iter().map(String::as_str).collect();
+            let existing_dirty: Vec<String> = removed_pending.drain(..)
+                .chain(chunk.iter().filter(|b| existing.contains_key(&b.file.path)).map(|b| b.file.path.clone()))
+                .collect();
+            let dirty_refs: Vec<&str> = existing_dirty.iter().map(String::as_str).collect();
 
-                let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if chunk.len() >= 16 {
+            let resolved: Vec<(FileRecord, Vec<NodeRecord>, Vec<EdgeRecord>)> = if chunk.len() >= 16 {
                     parse_pool().install(|| chunk.into_par_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect())
                 } else {
                     chunk.into_iter().map(|b| resolve_bundle(b, &resolver, &symbol_candidates, &idl_tokens)).collect()
@@ -736,7 +764,6 @@ pub fn index_repository(identity: &ProjectIdentity, paths: &ProjectPaths, store:
                 let (mut all_files, mut all_nodes, mut all_edges) = (Vec::with_capacity(resolved.len()), Vec::new(), Vec::new());
                 for (f, ns, es) in resolved { all_files.push(f); all_nodes.extend(ns); all_edges.extend(es); }
                 store.apply_indexed_batch(&dirty_refs, &all_files, &all_nodes, &all_edges)?;
-            }
         }
     } else if !removed_paths.is_empty() {
         let dirty_refs: Vec<&str> = removed_paths.iter().map(String::as_str).collect();

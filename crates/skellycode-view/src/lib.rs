@@ -1,13 +1,12 @@
 //! On-demand compact, vertical Mermaid, and self-contained offline ELK.js + SVG viewers.
 
 use anyhow::{Context, Result};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
-use skellycode_core::{SkellyStore, ProjectIdentity, ScaleTier, is_test_entity, redact_sensitive, sanitize_untrusted_text};
 use flate2::read::GzDecoder;
-use petgraph::algo::kosaraju_scc;
-use petgraph::graph::{DiGraph, NodeIndex};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Serialize;
+use skellycode_core::{
+    ProjectIdentity, ScaleTier, SkellyStore, base64_encode, is_test_entity, redact_sensitive,
+    sanitize_untrusted_text,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::OnceLock;
@@ -18,39 +17,135 @@ pub const MAX_MERMAID_BYTES: usize = 10_000;
 
 static VIEWER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.js.gz"));
 static VIEWER_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.bundle.css.gz"));
-static ELK_WORKER_B64: &str = include_str!(concat!(env!("OUT_DIR"), "/elk-worker.min.js.gz.b64"));
-static VIEWER_ASSETS: OnceLock<(String, String, String)> = OnceLock::new();
+static VIEWER_JS_SHA256_B64: &str = include_str!(concat!(env!("OUT_DIR"), "/viewer.bundle.js.sha256"));
+static ELK_WORKER_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elk-worker.min.js.gz"));
+static ELK_WORKER_B64: OnceLock<String> = OnceLock::new();
+static VIEWER_ASSETS: OnceLock<(String, String)> = OnceLock::new();
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_false(b: &bool) -> bool { !*b }
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ViewerNode {
-    pub id: String, pub parent: Option<String>, pub label: String, pub kind: String,
-    pub path: String, pub subsystem: String, pub language: String, pub subtitle: String,
-    pub role: String, pub connectivity_status: String, pub connectivity_note: String,
-    pub in_dock: bool, pub file_count: usize, pub in_degree: usize, pub out_degree: usize,
-    pub internal_edges: usize, pub rank_score: f64, pub symbols: Vec<String>,
-    pub annotation: Option<String>, pub tags: Vec<String>, pub invariants: Vec<String>, pub stale: bool,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub label: String, pub kind: String,
+    pub path: String,
+    #[serde(skip_serializing)]
+    pub subsystem: String,
+    pub language: String, pub subtitle: String,
+    pub role: String,
+    #[serde(skip_serializing)]
+    pub connectivity_status: String,
+    pub connectivity_note: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub in_dock: bool,
+    pub file_count: usize, pub in_degree: usize, pub out_degree: usize,
+    pub internal_edges: usize,
+    #[serde(skip_serializing)]
+    pub rank_score: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub stale: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ViewerEdge {
     pub id: String, pub source: String, pub target: String, pub kind: String,
-    pub layer: String, pub confidence: String, pub weight: usize,
+    pub layer: String,
+    #[serde(skip_serializing)]
+    pub confidence: String,
+    pub weight: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct OverviewEdge {
     pub id: String, pub source: String, pub target: String, pub layer: String,
     pub primary_kind: String, pub weight: usize, pub reverse_weight: usize,
-    pub bidirectional: bool, pub in_cycle: bool, pub transitive: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bidirectional: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub in_cycle: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub transitive: bool,
     pub kinds_breakdown: Vec<(String, usize)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ViewerPayload {
-    pub project_id: String, pub root_name: String, pub scale_tier: String,
-    pub persistence_mode: String, pub file_count: usize, pub total_nodes: usize,
-    pub total_edges: usize, pub auto_promote_files: bool, pub shared_hubs: Vec<String>,
+    #[serde(skip_serializing)]
+    pub project_id: String,
+    #[serde(skip_serializing)]
+    pub root_name: String,
+    pub scale_tier: String,
+    pub persistence_mode: String, pub file_count: usize,
+    #[serde(skip_serializing)]
+    pub total_nodes: usize,
+    #[serde(skip_serializing)]
+    pub total_edges: usize,
+    pub auto_promote_files: bool,
+    #[serde(skip_serializing)]
+    pub shared_hubs: Vec<String>,
     pub nodes: Vec<ViewerNode>, pub edges: Vec<ViewerEdge>, pub overview_edges: Vec<OverviewEdge>,
+}
+
+/// Compact Tarjan SCC (replaces `petgraph::algo::kosaraju_scc`, dropping `petgraph` from the workspace).
+fn tarjan_scc_indices(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        adj: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+        for &w in &st.adj[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+        if st.lowlink[v] == st.indices[v].unwrap() {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                comp.push(w);
+                if w == v { break; }
+            }
+            st.sccs.push(comp);
+        }
+    }
+    let mut st = State {
+        adj,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::with_capacity(n),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.sccs
 }
 
 fn gunzip_to_string(bytes: &[u8]) -> Result<String> {
@@ -124,7 +219,7 @@ fn classify_subsystem_role(sub: &str, lang: &str, in_d: usize, out_d: usize, int
 /// (cross-subsystem channel filter, multi-kind/bidirectional merging, SCC + transitive reduction,
 /// role & dock classification) while leaving SQLite untouched for AI agents.
 pub fn build_viewer_payload(store: &SkellyStore, identity: &ProjectIdentity, persistence_mode: &str, max_files: usize) -> Result<ViewerPayload> {
-    let (raw_nodes, raw_edges) = store.export_graph_snapshot()?;
+    let (raw_nodes, raw_edges) = store.export_viewer_subgraph(max_files.max(1))?;
     let annotations = store.load_indexed_annotations()?;
     let file_count = store.file_count()?;
     let scale_tier = ScaleTier::from_file_count(file_count);
@@ -251,14 +346,21 @@ pub fn build_viewer_payload(store: &SkellyStore, identity: &ProjectIdentity, per
     }
 
     // Stage 3: SCC Condensation + Transitive Reduction on backbone subsystem DAG
-    let mut g = DiGraph::<String, ()>::new();
-    let sub_to_idx: HashMap<String, NodeIndex> = sub_rank_cnt.keys().map(|s| { let id = format!("sub:{s}"); (id.clone(), g.add_node(id)) }).collect();
+    let sub_ids: Vec<String> = sub_rank_cnt.keys().map(|s| format!("sub:{s}")).collect();
+    let sub_to_idx: HashMap<&str, usize> = sub_ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); sub_ids.len()];
     for (u, v) in backbone_dir.keys() {
-        if let (Some(&ui), Some(&vi)) = (sub_to_idx.get(u), sub_to_idx.get(v)) { g.add_edge(ui, vi, ()); }
+        if let (Some(&ui), Some(&vi)) = (sub_to_idx.get(u.as_str()), sub_to_idx.get(v.as_str())) {
+            adj[ui].push(vi);
+        }
     }
-    let sccs = kosaraju_scc(&g);
-    let mut node_to_scc = HashMap::new();
-    for (sid, comp) in sccs.iter().enumerate() { for &ni in comp { node_to_scc.insert(g[ni].clone(), sid); } }
+    let sccs = tarjan_scc_indices(sub_ids.len(), &adj);
+    let mut node_to_scc = HashMap::with_capacity(sub_ids.len());
+    for (sid, comp) in sccs.iter().enumerate() {
+        for &ni in comp {
+            node_to_scc.insert(sub_ids[ni].clone(), sid);
+        }
+    }
     let mut scc_adj = vec![HashSet::new(); sccs.len()];
     let (mut sub_in, mut sub_out) = (HashMap::<String, usize>::new(), HashMap::<String, usize>::new());
     for (u, v) in backbone_dir.keys() {
@@ -385,11 +487,13 @@ pub fn build_viewer_payload(store: &SkellyStore, identity: &ProjectIdentity, per
     }
     bb_ch_edges.extend(detail_edges);
 
-    let root_name = identity.worktree_root.file_name().and_then(|n| n.to_str()).unwrap_or(&identity.project_id).to_string();
+    let root_name_raw = identity.worktree_root.file_name().and_then(|n| n.to_str()).unwrap_or(&identity.project_id);
+    let root_name = sanitize_untrusted_text(&redact_sensitive(root_name_raw));
     // Defense-in-depth output redaction + Unicode sanitization before HTML/Mermaid serialization
     for n in &mut nodes_out {
         n.label = sanitize_untrusted_text(&redact_sensitive(&n.label));
         n.subtitle = sanitize_untrusted_text(&redact_sensitive(&n.subtitle));
+        n.path = sanitize_untrusted_text(&redact_sensitive(&n.path));
         if let Some(ref mut a) = n.annotation {
             *a = sanitize_untrusted_text(&redact_sensitive(a));
         }
@@ -422,18 +526,25 @@ pub fn render_mermaid(payload: &ViewerPayload, max_nodes: usize) -> String {
     let (mut aliases, mut out) = (HashMap::new(), String::from("flowchart TD\n"));
     for (i, n) in top.iter().enumerate() {
         let a = format!("N{i}");
-        aliases.insert(n.id.as_str(), a.clone());
         let lbl = sanitize_mermaid_label(&n.label);
         let line = if n.kind == "data_channel" { format!("  {a}{{\"{lbl}\"}}\n") } else { format!("  {a}[\"{lbl}\"]\n") };
-        if out.len() + line.len() < MAX_MERMAID_BYTES - 256 { out.push_str(&line); }
+        if out.len() + line.len() < MAX_MERMAID_BYTES - 256 {
+            out.push_str(&line);
+            aliases.insert(n.id.as_str(), a);
+        }
     }
     let has_direct = payload.overview_edges.iter().any(|e| e.layer == "backbone" && !e.transitive);
     let mut edges: Vec<&OverviewEdge> = payload.overview_edges.iter()
-        .filter(|e| (e.layer == "backbone" && (!has_direct || !e.transitive)) || e.layer == "channel").collect();
+        .filter(|e| {
+            aliases.contains_key(e.source.as_str())
+                && aliases.contains_key(e.target.as_str())
+                && ((e.layer == "backbone" && (!has_direct || !e.transitive)) || e.layer == "channel")
+        })
+        .collect();
     edges.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.source.cmp(&b.source)).then_with(|| a.target.cmp(&b.target)));
 
     for e in edges.into_iter().take(MAX_MERMAID_EDGES) {
-        let (Some(sa), Some(da)) = (aliases.get(e.source.as_str()), aliases.get(e.target.as_str())) else { continue };
+        let (sa, da) = (&aliases[e.source.as_str()], &aliases[e.target.as_str()]);
         let line = if e.bidirectional { format!("  {sa} <-->|\"{} / {}\"| {da}\n", e.weight, e.reverse_weight) }
             else if e.weight > 1 { format!("  {sa} -->|\"{} refs\"| {da}\n", e.weight) }
             else { format!("  {sa} --> {da}\n") };
@@ -467,20 +578,18 @@ fn escape_json_for_script_tag(json: &str) -> String {
     out
 }
 
-fn viewer_assets() -> Result<&'static (String, String, String)> {
+fn viewer_assets() -> Result<&'static (String, String)> {
     if let Some(cached) = VIEWER_ASSETS.get() {
         return Ok(cached);
     }
     let js = gunzip_to_string(VIEWER_JS_GZ)?;
     let css = gunzip_to_string(VIEWER_CSS_GZ)?;
-    let digest = Sha256::digest(js.as_bytes());
-    let js_sha256_b64 = BASE64_STD.encode(digest);
-    Ok(VIEWER_ASSETS.get_or_init(|| (js, css, js_sha256_b64)))
+    Ok(VIEWER_ASSETS.get_or_init(|| (js, css)))
 }
 
 /// Strict CSP policy for `<meta http-equiv="Content-Security-Policy">` in offline `view.html`.
 pub fn viewer_csp_meta_value() -> Result<String> {
-    let (_, _, js_hash) = viewer_assets()?;
+    let js_hash = VIEWER_JS_SHA256_B64.trim();
     Ok(format!(
         "default-src 'none'; script-src 'sha256-{js_hash}'; worker-src blob:; child-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none';"
     ))
@@ -492,17 +601,17 @@ pub fn viewer_csp_http_header() -> Result<String> {
 }
 
 pub fn render_html(payload: &ViewerPayload) -> Result<String> {
-    let (js, css, _) = viewer_assets()?;
+    let (js, css) = viewer_assets()?;
     let csp_meta = viewer_csp_meta_value()?;
-    let worker_b64 = ELK_WORKER_B64;
+    let worker_b64 = ELK_WORKER_B64.get_or_init(|| base64_encode(ELK_WORKER_GZ));
     let safe_json = escape_json_for_script_tag(&serde_json::to_string(payload)?);
-    let title = payload.root_name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let title = payload.root_name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
 
     Ok(format!(
         r##"<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{csp_meta}">
 <link rel="icon" href="data:,"><title>SkellyCode — {title}</title><style>{css}</style>
 </head>

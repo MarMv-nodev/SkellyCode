@@ -11,15 +11,13 @@
     },
     "repo": {
       "type": "string",
-      "default": "MarMV/skellycode",
+      "default": "MarMv-nodev/SkellyCode",
       "description": "GitHub owner/repo hosting SkellyCode releases."
+    },
+    "verifyCosign": {
+      "type": "boolean",
+      "default": false,
+      "description": "Verify SHA256SUMS Sigstore Cosign bundle before installing."
     }
-  },
-  "mounts": [
-    {
-      "source": "skellycode-cache-${devcontainerId}",
-      "target": "/home/vscode/.cache/skellycode",
-      "type": "volume"
-    }
-  ]
+  }
 }

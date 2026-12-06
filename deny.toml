@@ -19,6 +19,7 @@ targets = [
 
 [advisories]
 version = 2
+yanked = "deny"
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = [

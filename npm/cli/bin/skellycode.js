@@ -2,6 +2,8 @@
 "use strict";
 
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const PLATFORM_PACKAGES = {
   "linux-x64": { pkg: "@skellycode/cli-linux-x64-musl", bin: "bin/skellycode" },
@@ -14,7 +16,20 @@ const PLATFORM_PACKAGES = {
 
 function resolveBinary() {
   if (process.env.SKELLYCODE_BIN_OVERRIDE) {
-    return process.env.SKELLYCODE_BIN_OVERRIDE;
+    const override = process.env.SKELLYCODE_BIN_OVERRIDE;
+    if (!path.isAbsolute(override)) {
+      console.error(`skellycode: SKELLYCODE_BIN_OVERRIDE must be an absolute path: '${override}'`);
+      process.exit(1);
+    }
+    try {
+      if (!fs.statSync(override).isFile()) {
+        throw new Error("not a regular file");
+      }
+    } catch (err) {
+      console.error(`skellycode: invalid SKELLYCODE_BIN_OVERRIDE '${override}': ${err.message}`);
+      process.exit(1);
+    }
+    return override;
   }
   const key = `${process.platform}-${process.arch}`;
   const entry = PLATFORM_PACKAGES[key];
@@ -42,6 +57,9 @@ if (res.error) {
   process.exit(1);
 }
 if (res.signal) {
-  process.kill(process.pid, res.signal);
+  if (process.platform !== "win32") {
+    process.kill(process.pid, res.signal);
+  }
+  process.exit(1);
 }
 process.exit(res.status ?? 0);

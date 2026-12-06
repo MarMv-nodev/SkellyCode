@@ -216,7 +216,16 @@ impl SkellyCodeMcp {
     }
 
     pub fn with_policy(default_root: Option<PathBuf>, allowed_roots: Vec<PathBuf>, remote_mode: bool) -> Self {
-        Self { default_root, allowed_roots: Arc::new(allowed_roots), remote_mode, cache: Arc::new(RepoSessionCache::default()) }
+        Self::with_policy_and_cache(default_root, allowed_roots, remote_mode, Arc::new(RepoSessionCache::default()))
+    }
+
+    pub fn with_policy_and_cache(
+        default_root: Option<PathBuf>,
+        allowed_roots: Vec<PathBuf>,
+        remote_mode: bool,
+        cache: Arc<RepoSessionCache>,
+    ) -> Self {
+        Self { default_root, allowed_roots: Arc::new(allowed_roots), remote_mode, cache }
     }
 
     fn effective_root(&self, arg_root: Option<&str>) -> Result<Option<PathBuf>, McpError> {
@@ -232,8 +241,21 @@ impl SkellyCodeMcp {
         let canon = dunce::canonicalize(&candidate).map_err(|_| {
             McpError::invalid_params("project_root does not exist or cannot be resolved within allowed roots", None)
         })?;
+        if !canon.is_dir() {
+            return Err(McpError::invalid_params("project_root must be a directory", None));
+        }
         if !self.allowed_roots.iter().any(|allowed| canon.starts_with(allowed)) {
             return Err(McpError::invalid_params("project_root is outside the server's allowed roots", None));
+        }
+        // Prevent upward `.git` discovery from escaping `--allowed-root`.
+        if let Ok(id) = skellycode_core::resolve_project_identity_read_only(&canon)
+            && let Ok(wt_canon) = dunce::canonicalize(&id.worktree_root)
+            && !self.allowed_roots.iter().any(|allowed| wt_canon.starts_with(allowed))
+        {
+            return Err(McpError::invalid_params(
+                "enclosing repository worktree escapes the server's allowed roots",
+                None,
+            ));
         }
         Ok(Some(canon))
     }
@@ -244,29 +266,64 @@ impl SkellyCodeMcp {
     #[tool(name = "skelly_overview", description = "Get a compact architectural atlas of the project (scale tier, languages, directory/module tree, and semantic annotations). Always pass project_root set to the active workspace path.")]
     pub async fn skelly_overview(&self, Parameters(a): Parameters<OverviewArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
-        tool_ok(self.cache.overview_cached(root.as_deref(), a.max_dirs.unwrap_or(30), a.outlines.unwrap_or(false), a.token_budget.unwrap_or(1500), false))
+        let cache = Arc::clone(&self.cache);
+        let max_dirs = a.max_dirs.unwrap_or(30).clamp(1, 200);
+        let outlines = a.outlines.unwrap_or(false);
+        let budget = a.token_budget.unwrap_or(1500).clamp(200, 16_000);
+        let res = tokio::task::spawn_blocking(move || cache.overview_cached(root.as_deref(), max_dirs, outlines, budget, false))
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tool_ok(res)
     }
 
     #[tool(name = "skelly_search", description = "Search code symbols, files, config channels, and agent domain notes using code-aware camelCase/snake_case BM25 within a strict token budget. Always pass project_root.")]
     pub async fn skelly_search(&self, Parameters(a): Parameters<SearchArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
-        tool_ok(self.cache.with_repo(root.as_deref(), |_, p, s| {
-            ops::search_on(p, s, &a.query, a.scope.as_deref(), a.kind.as_deref(), a.limit.unwrap_or(15), a.token_budget.unwrap_or(1500), false)
-        }))
+        let cache = Arc::clone(&self.cache);
+        let limit = a.limit.unwrap_or(15).clamp(1, 200);
+        let budget = a.token_budget.unwrap_or(1500).clamp(200, 16_000);
+        let res = tokio::task::spawn_blocking(move || {
+            cache.with_repo(root.as_deref(), |_, p, s| {
+                ops::search_on(p, s, &a.query, a.scope.as_deref(), a.kind.as_deref(), limit, budget, false)
+            })
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tool_ok(res)
     }
 
     #[tool(name = "skelly_traverse", description = "Traverse callers, callees, imports, or config edges from any file, directory, or symbol with bounded hops, hub damping, and epistemic confidence markers. Always pass project_root.")]
     pub async fn skelly_traverse(&self, Parameters(a): Parameters<TraverseArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
-        tool_ok(self.cache.with_repo(root.as_deref(), |_, _, s| {
-            ops::traverse_on(s, &a.entity, a.direction.as_deref().unwrap_or("both"), a.edge_kinds.as_deref(), a.max_hops.unwrap_or(2), a.limit.unwrap_or(30), a.token_budget.unwrap_or(1500), false)
-        }))
+        let cache = Arc::clone(&self.cache);
+        let max_hops = a.max_hops.unwrap_or(2).clamp(1, 8);
+        let limit = a.limit.unwrap_or(30).clamp(1, 200);
+        let budget = a.token_budget.unwrap_or(1500).clamp(200, 16_000);
+        let res = tokio::task::spawn_blocking(move || {
+            cache.with_repo(root.as_deref(), |_, _, s| {
+                ops::traverse_on(s, &a.entity, a.direction.as_deref().unwrap_or("both"), a.edge_kinds.as_deref(), max_hops, limit, budget, false)
+            })
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tool_ok(res)
     }
 
     #[tool(name = "skelly_bridge", description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet. Always pass project_root.")]
     pub async fn skelly_bridge(&self, Parameters(a): Parameters<BridgeArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
-        tool_ok(self.cache.bridge_cached(root.as_deref(), &a.from_queries, &a.to_queries, a.max_hops.unwrap_or(5), a.max_paths.unwrap_or(5), a.token_budget.unwrap_or(1500), false))
+        let cache = Arc::clone(&self.cache);
+        let max_hops = a.max_hops.unwrap_or(5).clamp(1, 8);
+        let max_paths = a.max_paths.unwrap_or(5).clamp(1, 10);
+        let budget = a.token_budget.unwrap_or(1500).clamp(200, 16_000);
+        let from_q: Vec<String> = a.from_queries.into_iter().take(20).collect();
+        let to_q: Vec<String> = a.to_queries.into_iter().take(20).collect();
+        let res = tokio::task::spawn_blocking(move || {
+            cache.bridge_cached(root.as_deref(), &from_q, &to_q, max_hops, max_paths, budget, false)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tool_ok(res)
     }
 
     #[tool(name = "skelly_view", description = "On-demand visualization ONLY when requested by the user: generates a self-contained offline mobile-touch interactive HTML viewer, a compact vertical Mermaid flowchart TD (<=25 nodes), or a narrow ASCII tree. Always pass project_root.")]
@@ -274,17 +331,32 @@ impl SkellyCodeMcp {
         let root = self.effective_root(a.project_root.as_deref())?;
         let raw_out = a.output_path.map(PathBuf::from);
         let remote_mode = self.remote_mode;
-        tool_ok(self.cache.with_repo(root.as_deref(), |id, p, s| {
-            let safe_out = validate_mcp_view_output_path(raw_out.as_deref(), p, id, remote_mode)?;
-            ops::view_on(id, p, s, a.format.as_deref().unwrap_or("html"), safe_out.as_deref(), a.max_files.unwrap_or(600), a.max_nodes.unwrap_or(20))
-        }))
+        let cache = Arc::clone(&self.cache);
+        let max_files = a.max_files.unwrap_or(600).clamp(1, 2000);
+        let max_nodes = a.max_nodes.unwrap_or(20).clamp(1, 200);
+        let res = tokio::task::spawn_blocking(move || {
+            cache.with_repo(root.as_deref(), |id, p, s| {
+                let safe_out = validate_mcp_view_output_path(raw_out.as_deref(), p, id, remote_mode)?;
+                ops::view_on(id, p, s, a.format.as_deref().unwrap_or("html"), safe_out.as_deref(), max_files, max_nodes)
+            })
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tool_ok(res)
     }
 
     #[tool(name = "skelly_annotate", description = "Save or update a concise semantic summary and domain tags for a directory, file, or symbol. Anchored to content hash for automatic stale detection; redacts <private> blocks and secrets. Always pass project_root.")]
     pub async fn skelly_annotate(&self, Parameters(a): Parameters<AnnotateArgs>) -> Result<CallToolResult, McpError> {
         let root = self.effective_root(a.project_root.as_deref())?;
         let (tags, invs) = (a.tags.unwrap_or_default(), a.invariants.unwrap_or_default());
-        tool_ok(self.cache.annotate_cached(root.as_deref(), &a.target_id, &a.summary, &tags, &invs))
+        let summary: String = a.summary.chars().take(8192).collect();
+        let cache = Arc::clone(&self.cache);
+        let res = tokio::task::spawn_blocking(move || {
+            cache.annotate_cached(root.as_deref(), &a.target_id, &summary, &tags, &invs)
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        tool_ok(res)
     }
 }
 

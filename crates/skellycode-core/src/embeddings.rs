@@ -136,13 +136,27 @@ pub fn validate_artifact_filename(name: &str) -> Result<()> {
 fn ensure_no_disallowed_model_files(dir: &Path) -> Result<()> {
     let Ok(rd) = fs::read_dir(dir) else { return Ok(()); };
     for entry in rd.flatten() {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            bail!("disallowed symlink '{}' found in model directory {}", entry.file_name().to_string_lossy(), dir.display());
+        }
+        if !meta.is_file() {
+            bail!("disallowed non-file entry '{}' found in model directory {}", entry.file_name().to_string_lossy(), dir.display());
+        }
         let fname = entry.file_name();
         let low = fname.to_string_lossy().to_ascii_lowercase();
-        if [".pkl", ".pickle", ".bin", ".pt", ".pth", ".onnx", ".gguf", ".ckpt", ".joblib"]
-            .iter()
-            .any(|ext| low.ends_with(ext))
-        {
-            bail!("disallowed model file '{}' found in {} (only tokenizer.json and *.safetensors are permitted)", fname.to_string_lossy(), dir.display());
+        let allowed = low == "tokenizer.json"
+            || low == "config.json"
+            || low.ends_with(".safetensors")
+            || low.ends_with(".txt")
+            || low.ends_with(".md");
+        if !allowed {
+            bail!(
+                "disallowed model file '{}' found in {} (only tokenizer.json, config.json, *.safetensors, *.txt, *.md are permitted)",
+                fname.to_string_lossy(),
+                dir.display()
+            );
         }
     }
     Ok(())
@@ -206,49 +220,110 @@ pub fn resolve_model_dir(model_id: &str) -> Result<PathBuf> {
     Ok(models_cache_dir()?.join(model_slug(model_id)))
 }
 
+fn is_strict_loopback_http_url(trimmed: &str) -> bool {
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('\\') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_open.split_once(']') else { return false; };
+        if tail.is_empty() {
+            (h, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (h, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(p) = port_opt
+        && (p.is_empty() || p.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 fn validate_model_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("https://")
-        || low.starts_with("http://127.0.0.1:")
-        || low.starts_with("http://127.0.0.1/")
-        || low == "http://127.0.0.1"
-        || low.starts_with("http://localhost:")
-        || low.starts_with("http://localhost/")
-        || low == "http://localhost"
-        || low.starts_with("http://[::1]:")
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
+        bail!("unsafe model base URL '{}': invalid characters or userinfo", crate::identity::strip_url_credentials(raw));
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("https://") || is_strict_loopback_http_url(trimmed) {
         return Ok(trimmed.to_string());
     }
-    bail!("unsafe model base URL '{raw}': only https:// (or loopback http:// for local mirrors/tests) is allowed");
+    bail!("unsafe model base URL '{}': only https:// (or loopback http:// for local mirrors/tests) is allowed", crate::identity::strip_url_credentials(raw));
+}
+
+fn validate_model_id_and_sha(model_id: &str, commit_sha: &str) -> Result<()> {
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let parts: Vec<&str> = model_id.split('/').collect();
+    if !(1..=2).contains(&parts.len()) || !parts.iter().all(|p| valid_seg(p)) {
+        bail!("invalid model_id '{model_id}'");
+    }
+    if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid pinned commit_sha '{commit_sha}': expected 40-char hex SHA");
+    }
+    Ok(())
 }
 
 fn download_and_verify_atomic(
     url: &str, dest: &Path, expected_sha256: &str, expected_size: Option<u64>, ca_bundle: Option<&Path>,
 ) -> Result<()> {
     if let Some(p) = dest.parent() { create_dir_all_private(p)?; }
-    let tmp = dest.with_extension("download.tmp");
+    let fname = dest.file_name().and_then(|n| n.to_str()).unwrap_or("artifact");
+    let tmp = dest.with_file_name(format!(".{fname}.{}.download.tmp", ulid::Ulid::generate()));
     let _ = fs::remove_file(&tmp);
 
+    let safe_url_label = crate::identity::strip_url_credentials(url);
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--retry", "2", "--max-redirs", "5", "--connect-timeout", "15", "--max-time", "300"]);
+    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "300"]);
     if url.to_ascii_lowercase().starts_with("https://") {
-        cmd.args(["--proto", "=https"]);
+        cmd.args(["--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https"]);
+    } else {
+        cmd.args(["--max-redirs", "0", "--proto", "=http"]);
     }
     if let Some(ca) = ca_bundle {
         cmd.arg("--cacert").arg(ca);
     }
-    let out = cmd.arg("-o").arg(&tmp).arg(url)
+    let out = cmd.arg("-o").arg(&tmp).arg("--").arg(url)
         .output().context("failed to execute `curl` to download embedding model")?;
     if !out.status.success() {
         let _ = fs::remove_file(&tmp);
-        bail!("failed downloading {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("failed downloading {safe_url_label}: {}", crate::redact::redact_sensitive(String::from_utf8_lossy(&out.stderr).trim()));
     }
     if let Some(exp_sz) = expected_size {
         let got_sz = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         if got_sz != exp_sz {
             let _ = fs::remove_file(&tmp);
-            bail!("downloaded size mismatch for {url}: expected {exp_sz} bytes, got {got_sz} bytes");
+            bail!("downloaded size mismatch for {safe_url_label}: expected {exp_sz} bytes, got {got_sz} bytes");
         }
     }
     let got_sha = match sha256_file_streaming(&tmp) {
@@ -261,7 +336,7 @@ fn download_and_verify_atomic(
     let exp_sha = expected_sha256.trim().to_ascii_lowercase();
     if !constant_time_eq::constant_time_eq(got_sha.as_bytes(), exp_sha.as_bytes()) {
         let _ = fs::remove_file(&tmp);
-        bail!("SHA-256 verification failed for {url}: expected {exp_sha}, got {got_sha}");
+        bail!("SHA-256 verification failed for {safe_url_label}: expected {exp_sha}, got {got_sha}");
     }
     harden_file_mode_private(&tmp);
     fs::rename(&tmp, dest)?;
@@ -438,8 +513,34 @@ impl QuantizedVectorIndex {
         atomic_write_private(path, &buf)
     }
 
+    /// Reads only the header `(model_id, dims, count)` from `vectors.q8` without deserializing entries or codes.
+    pub fn read_header(path: &Path) -> Result<(String, usize, usize)> {
+        let mut f = File::open(path).with_context(|| format!("failed opening {}", path.display()))?;
+        let mut hdr = [0u8; 20];
+        f.read_exact(&mut hdr).context("truncated q8 header")?;
+        if &hdr[0..4] != Q8_MAGIC {
+            bail!("invalid quantized vector index magic");
+        }
+        let ver = u32::from_le_bytes(hdr[4..8].try_into()?);
+        if ver != Q8_VERSION {
+            bail!("unsupported quantized vector index version {ver}");
+        }
+        let dims = u32::from_le_bytes(hdr[8..12].try_into()?) as usize;
+        let count = u32::from_le_bytes(hdr[12..16].try_into()?) as usize;
+        let mid_len = u32::from_le_bytes(hdr[16..20].try_into()?) as usize;
+        if mid_len > 1024 {
+            bail!("q8 model_id exceeds maximum length");
+        }
+        let mut mid = vec![0u8; mid_len];
+        f.read_exact(&mut mid).context("truncated q8 model_id")?;
+        let model_id = String::from_utf8(mid).context("invalid UTF-8 in q8 model_id")?;
+        Ok((model_id, dims, count))
+    }
+
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let raw = fs::read(path).with_context(|| format!("failed reading quantized vector index {}", path.display()))?;
+        const MAX_Q8_BYTES: u64 = 512 * 1024 * 1024;
+        let raw = crate::fs_sec::read_bounded_no_follow(path, MAX_Q8_BYTES)
+            .with_context(|| format!("failed reading quantized vector index {}", path.display()))?;
         let mut pos = 0usize;
         let read_slice = |p: &mut usize, n: usize| -> Result<&[u8]> {
             let end = p.checked_add(n).context("q8 index offset overflow")?;
@@ -460,6 +561,12 @@ impl QuantizedVectorIndex {
         let mid_len = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
         let model_id = std::str::from_utf8(read_slice(&mut pos, mid_len)?)?.to_string();
 
+        // Guard against OOM from malicious/corrupt count header before allocating.
+        let min_entry_bytes = 4 + 4 + 1 + 4 + dims;
+        let remaining = raw.len().saturating_sub(pos);
+        if min_entry_bytes == 0 || count > remaining / min_entry_bytes {
+            bail!("corrupt q8 vector index: count {count} exceeds file size");
+        }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let id_len = u32::from_le_bytes(read_slice(&mut pos, 4)?.try_into()?) as usize;
@@ -476,17 +583,47 @@ impl QuantizedVectorIndex {
         Ok(Self { model_id, dims, entries, codes })
     }
 
+    /// Process-wide cached loader keyed by `(path, mtime_nanos, len)` (bounded to 4 entries).
+    pub fn load_cached(path: &Path) -> Result<Arc<Self>> {
+        type CacheKey = (PathBuf, u128, u64);
+        type CacheEntry = (CacheKey, Arc<QuantizedVectorIndex>);
+        static Q8_CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+        let meta = fs::symlink_metadata(path)?;
+        let mtime = meta.modified().ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = (path.to_path_buf(), mtime, meta.len());
+        let cache = Q8_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, idx)) = guard.iter().find(|(k, _)| k == &key) {
+                return Ok(Arc::clone(idx));
+            }
+        }
+        let loaded = Arc::new(Self::load_from_file(path)?);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(k, _)| k.0 != path);
+        if guard.len() >= 4 {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&loaded)));
+        Ok(loaded)
+    }
+
     pub fn search(&self, query_vec: &[f32], scope: Option<&str>, wants_tests: bool, limit: usize) -> Vec<(String, f32)> {
-        if query_vec.len() != self.dims || self.dims == 0 {
+        if query_vec.len() != self.dims || self.dims == 0 || limit == 0 {
             return Vec::new();
         }
         let mut q = query_vec.to_vec();
         l2_normalize(&mut q);
-        let scope_prefix = scope.map(|s| s.trim_start_matches("./"));
-        let mut scored = Vec::with_capacity(self.entries.len().min(limit * 4));
+        let scope_norm = scope.map(|s| s.trim_start_matches("./").trim_end_matches('/'));
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(limit + 1);
         for (i, e) in self.entries.iter().enumerate() {
-            if let Some(pref) = scope_prefix
-                && !e.path.starts_with(pref)
+            if let Some(pref) = scope_norm
+                && !pref.is_empty()
+                && e.path != pref
+                && !(e.path.starts_with(pref) && e.path.as_bytes().get(pref.len()) == Some(&b'/'))
             {
                 continue;
             }
@@ -496,12 +633,25 @@ impl QuantizedVectorIndex {
                 sim *= 0.35;
             }
             if sim > 0.08 {
-                scored.push((e.entity_id.clone(), sim));
+                if top.len() < limit {
+                    top.push((i, sim));
+                    if top.len() == limit {
+                        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    }
+                } else if sim > top[limit - 1].1 {
+                    top[limit - 1] = (i, sim);
+                    let mut j = limit - 1;
+                    while j > 0 && top[j].1 > top[j - 1].1 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
             }
         }
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored.truncate(limit);
-        scored
+        if top.len() < limit {
+            top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        top.into_iter().map(|(i, sim)| (self.entries[i].entity_id.clone(), sim)).collect()
     }
 }
 
@@ -520,12 +670,14 @@ impl HttpLocalEmbedder {
             bail!("offline mode enabled (SKELLYCODE_OFFLINE / HF_HUB_OFFLINE): refusing HTTP embedding provider");
         }
         let trimmed = endpoint.trim();
+        if trimmed.contains('@')
+            || trimmed.contains('\\')
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            bail!("unsafe HTTP embedder endpoint: invalid characters or userinfo");
+        }
         let low = trimmed.to_ascii_lowercase();
-        let is_loopback = low.starts_with("http://127.0.0.1:")
-            || low.starts_with("http://127.0.0.1/")
-            || low.starts_with("http://localhost:")
-            || low.starts_with("http://localhost/")
-            || low.starts_with("http://[::1]:");
+        let is_loopback = is_strict_loopback_http_url(trimmed);
         if !is_loopback {
             if !allow_remote {
                 bail!("HTTP embedder endpoint '{trimmed}' is non-loopback; pass allow_remote=true with https:// to opt in");
@@ -554,8 +706,25 @@ impl Embedder for HttpLocalEmbedder {
             return vec![vec![0.0; self.dims]; texts.len()];
         }
         let payload = serde_json::json!({ "model": self.model_id, "input": texts }).to_string();
+        let proto = if self.endpoint.to_ascii_lowercase().starts_with("https://") { "=https" } else { "=http" };
         let Ok(mut child) = Command::new("curl")
-            .args(["-fsS", "--max-time", "10", "-H", "Content-Type: application/json", "-X", "POST", "--data-binary", "@-", &self.endpoint])
+            .args([
+                "-fsS",
+                "--max-time",
+                "10",
+                "--max-redirs",
+                "0",
+                "--proto",
+                proto,
+                "-H",
+                "Content-Type: application/json",
+                "-X",
+                "POST",
+                "--data-binary",
+                "@-",
+                "--",
+                &self.endpoint,
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -580,16 +749,20 @@ impl Embedder for HttpLocalEmbedder {
             for item in data {
                 if let Some(arr) = item.get("embedding").and_then(|v| v.as_array()) {
                     let mut v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-                    l2_normalize(&mut v);
-                    result.push(v);
+                    if v.len() == self.dims {
+                        l2_normalize(&mut v);
+                        result.push(v);
+                    }
                 }
             }
         } else if let Some(embs) = val.get("embeddings").and_then(|v| v.as_array()) {
             for item in embs {
                 if let Some(arr) = item.as_array() {
                     let mut v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-                    l2_normalize(&mut v);
-                    result.push(v);
+                    if v.len() == self.dims {
+                        l2_normalize(&mut v);
+                        result.push(v);
+                    }
                 }
             }
         }
@@ -652,11 +825,17 @@ pub fn rrf_fuse_hits(
     fused
 }
 
+#[derive(Debug)]
+enum WeightStorage {
+    F32(Vec<f32>),
+    F16(Vec<u16>),
+}
+
 /// Pure-Rust static safetensors embedding engine (WordPiece tokenizer + F32/F16 lookup table).
 #[derive(Debug)]
 pub struct LocalEmbedder {
     pub model_id: String, vocab: HashMap<String, usize>, subword_prefix: String,
-    unk_id: Option<usize>, dims: usize, vocab_size: usize, weights: Vec<f32>,
+    unk_id: Option<usize>, dims: usize, vocab_size: usize, weights: WeightStorage,
 }
 
 impl LocalEmbedder {
@@ -675,21 +854,25 @@ impl LocalEmbedder {
         Self::load_from_dir(model_id, &dir).map(Some)
     }
 
-    /// Process-wide cached zero-egress loader keyed by `(resolved_model_dir, model_id)`.
+    /// Process-wide cached zero-egress loader keyed by `(resolved_model_dir, model_id)` (bounded to 2 models).
     pub fn load_cached_only_cached(model_id: &str) -> Result<Option<Arc<Self>>> {
-        type EmbedderCache = Mutex<HashMap<(PathBuf, String), Arc<LocalEmbedder>>>;
+        type EmbedderCache = Mutex<Vec<((PathBuf, String), Arc<LocalEmbedder>)>>;
         static CACHE: OnceLock<EmbedderCache> = OnceLock::new();
         let dir = resolve_model_dir(model_id)?;
         let key = (dir, model_id.to_string());
-        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(existing) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Some((_, existing)) = cache.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| k == &key) {
             return Ok(Some(Arc::clone(existing)));
         }
         let Some(loaded) = Self::load_cached_only(model_id)? else {
             return Ok(None);
         };
         let arc = Arc::new(loaded);
-        map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::clone(&arc));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 2 {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&arc)));
         Ok(Some(arc))
     }
 
@@ -739,6 +922,7 @@ impl LocalEmbedder {
         let env_base = std::env::var("SKELLYCODE_MODEL_BASE_URL").ok().filter(|s| !s.trim().is_empty());
         let base_raw = opts.base_url.as_deref().or(env_base.as_deref()).unwrap_or("https://huggingface.co");
         let base_url = validate_model_base_url(base_raw)?;
+        validate_model_id_and_sha(model_id, &spec.commit_sha)?;
         let env_ca = std::env::var("SKELLYCODE_CA_BUNDLE")
             .or_else(|_| std::env::var("SSL_CERT_FILE"))
             .or_else(|_| std::env::var("CURL_CA_BUNDLE"))
@@ -764,23 +948,36 @@ impl LocalEmbedder {
     }
 
     pub fn load_from_dir(model_id: &str, dir: &Path) -> Result<Self> {
+        use std::io::{Seek, SeekFrom};
+        const MAX_TOKENIZER_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_SAFETENSORS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         ensure_no_disallowed_model_files(dir)?;
-        let tok: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("tokenizer.json")).context("failed reading tokenizer.json")?).context("invalid tokenizer.json")?;
+        let tok_raw = crate::fs_sec::read_to_string_bounded_no_follow(&dir.join("tokenizer.json"), MAX_TOKENIZER_BYTES)
+            .context("failed reading tokenizer.json")?;
+        let tok: serde_json::Value = serde_json::from_str(&tok_raw).context("invalid tokenizer.json")?;
         let model_obj = tok.get("model").context("tokenizer.json missing `model` object")?;
         let subword_prefix = model_obj.get("continuing_subword_prefix").and_then(|v| v.as_str()).unwrap_or("##").to_string();
         let vocab_obj = model_obj.get("vocab").and_then(|v| v.as_object()).context("unsupported tokenizer.json vocab format")?;
         let vocab: HashMap<String, usize> = vocab_obj.iter().filter_map(|(k, v)| v.as_u64().map(|id| (k.clone(), id as usize))).collect();
         let unk_id = vocab.get("[UNK]").copied();
 
-        let raw = fs::read(dir.join("model.safetensors")).context("failed reading model.safetensors")?;
-        if raw.len() < 16 { bail!("corrupt model.safetensors (too small)"); }
-        let hdr_len = u64::from_le_bytes(raw[0..8].try_into()?) as usize;
-        if hdr_len > MAX_SAFETENSORS_HEADER_BYTES {
+        let st_path = dir.join("model.safetensors");
+        let mut st_file = File::open(&st_path).context("failed opening model.safetensors")?;
+        let file_len = st_file.metadata().context("failed stating model.safetensors")?.len();
+        if file_len < 16 { bail!("corrupt model.safetensors (too small)"); }
+        if file_len > MAX_SAFETENSORS_BYTES { bail!("model.safetensors exceeds 2 GiB safety limit"); }
+        let mut hdr_len_bytes = [0u8; 8];
+        st_file.read_exact(&mut hdr_len_bytes).context("failed reading safetensors header length")?;
+        let hdr_len_u64 = u64::from_le_bytes(hdr_len_bytes);
+        if hdr_len_u64 > MAX_SAFETENSORS_HEADER_BYTES as u64 {
             bail!("corrupt model.safetensors (header exceeds 10 MiB safety limit)");
         }
-        let data_start = 8usize.checked_add(hdr_len).context("safetensors header overflow")?;
-        if data_start > raw.len() { bail!("corrupt model.safetensors (header exceeds file size)"); }
-        let hdr: serde_json::Value = serde_json::from_slice(&raw[8..data_start]).context("invalid safetensors JSON header")?;
+        let hdr_len = usize::try_from(hdr_len_u64).context("safetensors header length overflow")?;
+        let data_start = 8u64.checked_add(hdr_len_u64).context("safetensors header overflow")?;
+        if data_start > file_len { bail!("corrupt model.safetensors (header exceeds file size)"); }
+        let mut hdr_buf = vec![0u8; hdr_len];
+        st_file.read_exact(&mut hdr_buf).context("failed reading safetensors header")?;
+        let hdr: serde_json::Value = serde_json::from_slice(&hdr_buf).context("invalid safetensors JSON header")?;
         let emb = hdr.get("embeddings").context("safetensors missing `embeddings` tensor")?;
         let dtype = emb.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
         let elem_bytes: usize = match dtype {
@@ -790,14 +987,31 @@ impl LocalEmbedder {
         };
         let shape = emb.get("shape").and_then(|v| v.as_array()).filter(|a| a.len() == 2).context("expected 2D embeddings tensor")?;
         let (vocab_size, dims) = (shape[0].as_u64().context("vocab_size")? as usize, shape[1].as_u64().context("dims")? as usize);
-        let offs = emb.get("data_offsets").and_then(|v| v.as_array()).context("missing data_offsets")?;
-        let (s, e) = (offs[0].as_u64().context("off0")? as usize, offs[1].as_u64().context("off1")? as usize);
+        if vocab_size == 0 || dims == 0 {
+            bail!("invalid embeddings tensor shape [{vocab_size}, {dims}]");
+        }
+        let offs = emb.get("data_offsets").and_then(|v| v.as_array()).filter(|a| a.len() == 2).context("missing or invalid data_offsets")?;
+        let (s, e) = (offs[0].as_u64().context("off0")?, offs[1].as_u64().context("off1")?);
+        if e < s { bail!("invalid safetensors data_offsets (end < start)"); }
         let start = data_start.checked_add(s).context("safetensors start offset overflow")?;
         let end = data_start.checked_add(e).context("safetensors end offset overflow")?;
-        let slice = raw.get(start..end).context("safetensors data_offsets out of bounds")?;
+        if end > file_len { bail!("safetensors data_offsets out of bounds"); }
         let expected_len = vocab_size.checked_mul(dims).and_then(|n| n.checked_mul(elem_bytes)).context("embeddings byte length overflow")?;
-        if slice.len() != expected_len { bail!("embeddings byte length mismatch"); }
-        let weights = if dtype == "F16" { decode_f16_blob(slice) } else { decode_f32_blob(slice) };
+        if (end - start) != expected_len as u64 { bail!("embeddings byte length mismatch"); }
+        st_file.seek(SeekFrom::Start(start)).context("failed seeking to embeddings tensor")?;
+        let mut tensor_bytes = vec![0u8; expected_len];
+        st_file.read_exact(&mut tensor_bytes).context("failed reading embeddings tensor")?;
+        let weights = if dtype == "F16" {
+            let u16s: Vec<u16> = tensor_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            WeightStorage::F16(u16s)
+        } else {
+            WeightStorage::F32(decode_f32_blob(&tensor_bytes))
+        };
 
         Ok(Self { model_id: model_id.into(), vocab, subword_prefix, unk_id, dims, vocab_size, weights })
     }
@@ -808,15 +1022,28 @@ impl LocalEmbedder {
         if let Some(&id) = self.vocab.get(lower) {
             return Some(vec![id]);
         }
-        let chars: Vec<char> = lower.chars().collect();
-        let (mut start, mut word_ids) = (0, Vec::new());
-        while start < chars.len() {
-            let found = (start + 1..=chars.len()).rev().find_map(|end| {
-                let piece: String = chars[start..end].iter().collect();
-                let cand = if start == 0 { piece } else { format!("{}{piece}", self.subword_prefix) };
-                self.vocab.get(&cand).map(|&id| (id, end))
-            });
-            if let Some((id, next)) = found {
+        let boundaries: Vec<usize> = lower.char_indices().map(|(i, _)| i).chain(std::iter::once(lower.len())).collect();
+        let n_chars = boundaries.len() - 1;
+        let (mut start, mut word_ids) = (0usize, Vec::new());
+        let mut cand = String::with_capacity(self.subword_prefix.len() + lower.len());
+        while start < n_chars {
+            let mut matched = None;
+            for end in (start + 1..=n_chars).rev() {
+                let piece = &lower[boundaries[start]..boundaries[end]];
+                let key: &str = if start == 0 {
+                    piece
+                } else {
+                    cand.clear();
+                    cand.push_str(&self.subword_prefix);
+                    cand.push_str(piece);
+                    &cand
+                };
+                if let Some(&id) = self.vocab.get(key) {
+                    matched = Some((id, end));
+                    break;
+                }
+            }
+            if let Some((id, next)) = matched {
                 word_ids.push(id);
                 start = next;
             } else {
@@ -853,7 +1080,20 @@ impl LocalEmbedder {
         let mut count = 0usize;
         for id in self.tokenize_ids(text) {
             if id < self.vocab_size {
-                for (a, &w) in acc.iter_mut().zip(&self.weights[id * self.dims..(id + 1) * self.dims]) { *a += w; }
+                let row_start = id * self.dims;
+                let row_end = row_start + self.dims;
+                match &self.weights {
+                    WeightStorage::F32(w) => {
+                        for (a, &val) in acc.iter_mut().zip(&w[row_start..row_end]) {
+                            *a += val;
+                        }
+                    }
+                    WeightStorage::F16(w) => {
+                        for (a, &bits) in acc.iter_mut().zip(&w[row_start..row_end]) {
+                            *a += f16_to_f32(bits);
+                        }
+                    }
+                }
                 count += 1;
             }
         }
@@ -888,14 +1128,6 @@ fn fold_latin_diacritic(c: char) -> char {
         'ñ' => 'n',
         'ç' => 'c',
         'ý' | 'ÿ' => 'y',
-        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
-        'É' | 'È' | 'Ê' | 'Ë' => 'e',
-        'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'o',
-        'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-        'Ñ' => 'n',
-        'Ç' => 'c',
-        'Ý' => 'y',
         _ => c,
     }
 }

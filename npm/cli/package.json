@@ -2,11 +2,11 @@
   "name": "@skellycode/cli",
   "version": "0.1.0",
   "description": "Adaptive-scale polyglot codebase graph & architectural navigation engine for AI coding agents",
-  "mcpName": "io.github.marmv/skellycode",
+  "mcpName": "io.github.marmv-nodev/skellycode",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/MarMV/skellycode.git"
+    "url": "https://github.com/MarMv-nodev/SkellyCode.git"
   },
   "bin": {
     "skellycode": "bin/skellycode.js"

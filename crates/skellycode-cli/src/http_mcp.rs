@@ -110,43 +110,68 @@ pub fn build_allowed_hosts(bind_host: &str, extra: &[String]) -> HashSet<String>
 }
 
 /// Extracts and normalizes the hostname (without port or brackets) from `Host` header or HTTP/2 `:authority`.
+/// Rejects duplicate `Host` headers, userinfo, backslashes, non-numeric ports, and HTTP/2 authority mismatches.
 pub fn extract_host_name(headers: &HeaderMap, uri: &Uri) -> Option<String> {
-    let raw = if let Some(h) = headers.get(header::HOST) {
-        h.to_str().ok()?.trim().to_string()
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    let first_host = host_iter.next();
+    if host_iter.next().is_some() {
+        return None;
+    }
+    let raw = if let Some(h) = first_host {
+        let s = h.to_str().ok()?.trim().to_string();
+        if let Some(auth) = uri.authority()
+            && !auth.as_str().eq_ignore_ascii_case(&s)
+        {
+            return None;
+        }
+        s
     } else {
         uri.authority()?.as_str().trim().to_string()
     };
-    if raw.is_empty() || raw.contains('/') || raw.contains('@') || raw.contains(' ') {
+    parse_authority_host(&raw)
+}
+
+fn parse_authority_host(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('@')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     if let Some(after) = raw.strip_prefix('[') {
         let end = after.find(']')?;
         let host = &after[..end];
         let rest = &after[end + 1..];
-        if !rest.is_empty() && !rest.starts_with(':') {
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    if let Some((host, port)) = raw.split_once(':') {
+        if port.is_empty() || port.parse::<u16>().is_err() {
             return None;
         }
         return (!host.is_empty()).then(|| host.to_ascii_lowercase());
     }
-    let host = raw.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    Some(raw.to_ascii_lowercase())
 }
 
 /// Extracts normalized hostname from an `http://` or `https://` `Origin` header (rejects `null`, `file://`, malformed).
 pub fn extract_origin_host(origin: &str) -> Option<String> {
     let t = origin.trim();
-    let rest = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://"))?;
-    let auth = rest.split('/').next()?;
-    if auth.is_empty() || auth.contains('@') || auth.contains(' ') {
+    if t.chars().any(|c| c.is_control() || c.is_whitespace()) || t.contains('\\') || t.contains('?') || t.contains('#') {
         return None;
     }
-    if let Some(after) = auth.strip_prefix('[') {
-        let end = after.find(']')?;
-        let host = &after[..end];
-        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
-    }
-    let host = auth.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    let rest = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://"))?;
+    let auth = rest.split('/').next()?;
+    parse_authority_host(auth)
 }
 
 fn hash_short(prefix: &str, value: &str) -> String {
@@ -372,12 +397,14 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
         return (StatusCode::FORBIDDEN, "Forbidden: untrusted or missing Host header").into_response();
     }
 
-    // 2. Strict Origin validation whenever Origin is present.
-    if let Some(origin) = req.headers().get(header::ORIGIN) {
-        let ok = origin
-            .to_str().ok()
-            .and_then(extract_origin_host)
-            .is_some_and(|h| st.allowed_hosts.contains(&h));
+    // 2. Strict Origin validation whenever Origin is present (reject duplicate Origin headers).
+    let mut origin_iter = req.headers().get_all(header::ORIGIN).iter();
+    if let Some(origin) = origin_iter.next() {
+        let ok = origin_iter.next().is_none()
+            && origin
+                .to_str().ok()
+                .and_then(extract_origin_host)
+                .is_some_and(|h| st.allowed_hosts.contains(&h));
         if !ok {
             st.write_audit(&method, &path, StatusCode::FORBIDDEN.as_u16(), "unauthenticated", proto_hdr.as_deref(), started.elapsed().as_millis());
             return (StatusCode::FORBIDDEN, "Forbidden: untrusted Origin header").into_response();
@@ -484,22 +511,28 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
         return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large: request body exceeds limit").into_response();
     }
 
-    // 8. Enforce Mcp-Session-Id <-> authenticated principal binding (prevents cross-principal session hijack).
+    // 8. Enforce Mcp-Session-Id <-> authenticated principal binding (FAIL CLOSED: prevents cross-principal session hijack).
     let session_hdr_name = HeaderName::from_static("mcp-session-id");
     if let Some(req_sid) = req.headers().get(&session_hdr_name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
         let mut map = st.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, (_, ts)| now.duration_since(*ts) < SESSION_TTL);
-        if let Some((owner, ts)) = map.get_mut(req_sid) {
-            if owner != &principal {
+        match map.get_mut(req_sid) {
+            Some((owner, ts)) if owner == &principal => {
+                *ts = now;
+            }
+            Some(_) => {
                 st.write_audit(&method, &path, StatusCode::FORBIDDEN.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
                 return (StatusCode::FORBIDDEN, "Forbidden: Mcp-Session-Id is bound to a different principal").into_response();
             }
-            *ts = now;
+            None => {
+                st.write_audit(&method, &path, StatusCode::NOT_FOUND.as_u16(), &principal, proto_hdr.as_deref(), started.elapsed().as_millis());
+                return (StatusCode::NOT_FOUND, "Session not found or expired").into_response();
+            }
         }
     }
 
-    let req = if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH) {
+    let req = if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
         let (parts, body) = req.into_parts();
         match axum::body::to_bytes(body, st.max_body_bytes).await {
             Ok(bytes) => Request::from_parts(parts, Body::from(bytes)),
@@ -514,14 +547,16 @@ async fn security_middleware(State(st): State<SecurityState>, req: Request, next
 
     let resp = next.run(req).await;
 
-    // Bind newly issued Mcp-Session-Id response header to the authenticated principal.
+    // Bind newly issued Mcp-Session-Id response header to the authenticated principal (evict oldest, never clear all).
     if let Some(resp_sid) = resp.headers().get(&session_hdr_name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
         let mut map = st.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if map.len() >= MAX_TRACKED_SESSIONS {
             map.retain(|_, (_, ts)| now.duration_since(*ts) < SESSION_TTL);
-            if map.len() >= MAX_TRACKED_SESSIONS {
-                map.clear();
+            if map.len() >= MAX_TRACKED_SESSIONS
+                && let Some(oldest_k) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
             }
         }
         map.entry(resp_sid.to_string()).or_insert_with(|| (principal.clone(), now));
@@ -568,8 +603,16 @@ pub fn build_http_mcp_router_with_info(opts: &HttpMcpOptions) -> Result<(Router,
     cfg.max_request_body_bytes = max_body;
 
     let default_root = opts.default_root.clone();
+    let shared_cache = Arc::new(crate::ops::RepoSessionCache::default());
     let mcp = StreamableHttpService::new(
-        move || Ok(SkellyCodeMcp::with_policy(default_root.clone(), effective_allowed_roots.clone(), true)),
+        move || {
+            Ok(SkellyCodeMcp::with_policy_and_cache(
+                default_root.clone(),
+                effective_allowed_roots.clone(),
+                true,
+                Arc::clone(&shared_cache),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         cfg,
     );
@@ -645,7 +688,11 @@ pub fn build_http_mcp_router(opts: &HttpMcpOptions) -> Result<Router> {
 
 pub async fn serve_http_mcp(opts: HttpMcpOptions) -> Result<()> {
     let (app, info) = build_http_mcp_router_with_info(&opts)?;
-    let bind = format!("{}:{}", opts.host, opts.port);
+    let bind = if opts.host.contains(':') && !opts.host.starts_with('[') {
+        format!("[{}]:{}", opts.host, opts.port)
+    } else {
+        format!("{}:{}", opts.host, opts.port)
+    };
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("failed to bind MCP Streamable HTTP server on {bind}"))?;

@@ -599,7 +599,7 @@ pub fn run_search_federated(workspace: &Path, query: &str, scope: Option<&str>, 
     let ws = skellycode_core::FederatedWorkspace::open(workspace)?;
     let nk = kind.and_then(NodeKind::parse);
     let hits = ws.federated_search(query, scope, nk, limit)?;
-    if json { Ok(serde_json::to_string_pretty(&hits)?) } else { Ok(format_search_compact(query, &hits, token_budget)) }
+    fmt_or_json(&hits, json, || format_search_compact(query, &hits, token_budget))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -612,11 +612,13 @@ pub fn run_traverse(root: Option<&Path>, entity: &str, direction: &str, edge_kin
 pub fn run_traverse_federated(workspace: &Path, entity: &str, direction: &str, edge_kinds: Option<&[String]>, max_hops: u32, limit: usize, token_budget: usize, json: bool) -> Result<String> {
     let ws = skellycode_core::FederatedWorkspace::open(workspace)?;
     let dir = TraverseDirection::parse(direction);
-    let eks: Option<Vec<EdgeKind>> = edge_kinds.map(|ks| ks.iter().filter_map(|s| EdgeKind::parse(s)).collect());
+    let eks: Option<Vec<EdgeKind>> = edge_kinds
+        .map(|ks| ks.iter().filter_map(|s| EdgeKind::parse(s)).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
     let Some(report) = ws.federated_traverse(entity, dir, eks.as_deref(), max_hops, limit)? else {
         return Ok(format!("TRAVERSE: entity '{entity}' not found in federated workspace.\n"));
     };
-    if json { Ok(serde_json::to_string_pretty(&report)?) } else { Ok(format_traverse_compact(&report, token_budget)) }
+    fmt_or_json(&report, json, || format_traverse_compact(&report, token_budget))
 }
 
 pub fn run_bridge(root: Option<&Path>, from_queries: &[String], to_queries: &[String], max_hops: usize, max_paths: usize, token_budget: usize, json: bool) -> Result<String> {
@@ -627,7 +629,7 @@ pub fn run_bridge(root: Option<&Path>, from_queries: &[String], to_queries: &[St
 pub fn run_bridge_federated(workspace: &Path, from_queries: &[String], to_queries: &[String], max_hops: usize, max_paths: usize, token_budget: usize, json: bool) -> Result<String> {
     let ws = skellycode_core::FederatedWorkspace::open(workspace)?;
     let report = skellycode_graph::find_bridge_federated(&ws, from_queries, to_queries, max_hops, max_paths)?;
-    if json { Ok(serde_json::to_string_pretty(&report)?) } else { Ok(format_bridge_compact(&report, token_budget)) }
+    fmt_or_json(&report, json, || format_bridge_compact(&report, token_budget))
 }
 
 pub fn run_annotate(root: Option<&Path>, target_id: &str, summary: &str, tags: &[String], invariants: &[String]) -> Result<String> {

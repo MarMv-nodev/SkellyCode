@@ -64,8 +64,8 @@ fn looks_like_qualified_symbol(token: &str) -> bool {
 pub fn extract_note_references(text: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
 
-    // 1. Explicit entity IDs anywhere in text: file:..., dir:..., sym:...
-    for prefix in ["file:", "dir:", "sym:"] {
+    // 1. Explicit entity IDs anywhere in text: file:..., dir:..., sym:..., chan:...
+    for prefix in ["file:", "dir:", "sym:", "chan:"] {
         let mut rest = text;
         while let Some(idx) = rest.find(prefix) {
             let before_ok = idx == 0
@@ -90,7 +90,7 @@ pub fn extract_note_references(text: &str) -> Vec<String> {
                 && !body.contains('*')
                 && !body.contains("..")
             {
-                if prefix == "sym:" {
+                if prefix == "sym:" || prefix == "chan:" {
                     out.insert(raw.to_string());
                 } else {
                     let norm = normalize_rel_ref_path(body);
@@ -132,7 +132,7 @@ pub fn extract_note_references(text: &str) -> Vec<String> {
         }
         if let Some(e) = end {
             let inner = text[start..e].trim();
-            if inner.starts_with("file:") || inner.starts_with("dir:") || inner.starts_with("sym:") {
+            if inner.starts_with("file:") || inner.starts_with("dir:") || inner.starts_with("sym:") || inner.starts_with("chan:") {
                 continue;
             }
             if looks_like_repo_file_path(inner) {
@@ -195,20 +195,14 @@ pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
                 return Ok(true);
             }
             if store.has_base_snapshot() {
-                let base_files = store.list_base_snapshot_file_meta()?;
                 if let Some(fp) = r.strip_prefix("file:") {
-                    let norm = normalize_rel_ref_path(fp);
-                    if base_files.iter().any(|(p, _, _)| p == &norm) {
+                    if store.base_snapshot_has_file(&normalize_rel_ref_path(fp))? {
                         return Ok(true);
                     }
-                } else if let Some(dp) = r.strip_prefix("dir:") {
-                    let norm = normalize_rel_ref_path(dp);
-                    let prefix = format!("{norm}/");
-                    if (norm == "." && !base_files.is_empty())
-                        || base_files.iter().any(|(p, _, _)| p == &norm || p.starts_with(&prefix))
-                    {
-                        return Ok(true);
-                    }
+                } else if let Some(dp) = r.strip_prefix("dir:")
+                    && store.base_snapshot_has_dir(&normalize_rel_ref_path(dp))?
+                {
+                    return Ok(true);
                 }
             }
         }
@@ -226,10 +220,18 @@ pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
         let cands = store.load_symbol_candidates_for(&[short])?;
         if let Some(list) = cands.get(short) {
             let suffix = format!("::{r}");
+            let seg_match = |hay: &str, hint: &str| -> bool {
+                !hint.is_empty()
+                    && (hay == hint
+                        || hay.starts_with(&format!("{hint}/"))
+                        || hay.starts_with(&format!("{hint}."))
+                        || hay.contains(&format!("/{hint}/"))
+                        || hay.contains(&format!("/{hint}.")))
+            };
             if list.iter().any(|c| {
                 c.id.ends_with(&suffix)
-                    || (!module_hint.is_empty()
-                        && (c.file_path.contains(module_hint) || c.subsystem.contains(module_hint)))
+                    || seg_match(&c.file_path, module_hint)
+                    || seg_match(&c.subsystem, module_hint)
             }) {
                 return Ok(true);
             }
@@ -250,11 +252,8 @@ pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
     {
         return Ok(true);
     }
-    if store.has_base_snapshot() {
-        let base_files = store.list_base_snapshot_file_meta()?;
-        if base_files.iter().any(|(p, _, _)| p == &norm) {
-            return Ok(true);
-        }
+    if store.has_base_snapshot() && store.base_snapshot_has_file(&norm)? {
+        return Ok(true);
     }
     Ok(false)
 }

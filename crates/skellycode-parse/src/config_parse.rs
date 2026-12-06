@@ -12,6 +12,22 @@ pub struct ParsedConfig {
     pub cargo_deps: Vec<CargoDepRaw>,
 }
 
+/// Guards against YAML alias-expansion ("Billion Laughs") DoS before invoking `serde_yaml_ng`.
+fn yaml_alias_count_safe(source: &str) -> bool {
+    let mut anchors = 0usize;
+    let mut aliases = 0usize;
+    for line in source.lines() {
+        let t = line.trim();
+        if t.starts_with('#') { continue; }
+        for tok in t.split_whitespace() {
+            if tok.starts_with('&') && tok.len() > 1 { anchors += 1; }
+            else if tok.starts_with('*') && tok.len() > 1 { aliases += 1; }
+            if anchors > 64 || aliases > 64 { return false; }
+        }
+    }
+    true
+}
+
 pub fn parse_config_file(lang: ConfigLang, rel_path: &str, source: &str, file_hash: &str, subsystem: &str) -> ParsedConfig {
     let mut out = ParsedConfig::default();
     let file_id = format!("file:{rel_path}");
@@ -19,8 +35,8 @@ pub fn parse_config_file(lang: ConfigLang, rel_path: &str, source: &str, file_ha
         let clean_name = sanitize_untrusted_text(&redact_sensitive(name));
         let id = format!("chan:{rel_path}#{clean_name}");
         let mut n = NodeRecord::simple(&id, NodeKind::DataChannel, &clean_name, rel_path, lang_s, file_hash, 0.7, subsystem);
-        let raw_sig: String = sig.chars().take(120).collect();
-        n.signature = sanitize_untrusted_text(&redact_sensitive(&raw_sig));
+        let bounded: String = sig.chars().take(4096).collect();
+        n.signature = sanitize_untrusted_text(&redact_sensitive(&bounded)).chars().take(120).collect();
         out.nodes.push(n);
         out.edges.push(EdgeRecord::new(&file_id, id, kind, Confidence::ResolvedAst, ""));
     };
@@ -39,8 +55,8 @@ pub fn parse_config_file(lang: ConfigLang, rel_path: &str, source: &str, file_ha
             0.85,
             "channel/idl",
         );
-        let raw_sig: String = sig.chars().take(140).collect();
-        n.signature = sanitize_untrusted_text(&redact_sensitive(&raw_sig));
+        let bounded: String = sig.chars().take(4096).collect();
+        n.signature = sanitize_untrusted_text(&redact_sensitive(&bounded)).chars().take(140).collect();
         out.nodes.push(n);
         out.edges.push(EdgeRecord::new(&file_id, id, EdgeKind::Configures, Confidence::ResolvedAst, format!("{idl_kind} contract")));
     };
@@ -97,7 +113,8 @@ pub fn parse_config_file(lang: ConfigLang, rel_path: &str, source: &str, file_ha
             }
             for k in obj.keys().take(16) { push_chan(&mut out, "json", k, &format!("json key \"{k}\""), EdgeKind::Configures); }
         },
-        ConfigLang::Yaml => if let Ok(val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(source)
+        ConfigLang::Yaml => if yaml_alias_count_safe(source)
+            && let Ok(val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(source)
             && let Some(map) = val.as_mapping()
         {
             let is_openapi = (map.contains_key("openapi") || map.contains_key("swagger")) && map.contains_key("paths");
@@ -115,7 +132,11 @@ pub fn parse_config_file(lang: ConfigLang, rel_path: &str, source: &str, file_ha
             }
         },
         ConfigLang::Markdown => {
-            let body = source.strip_prefix("---\n").and_then(|r| r.find("\n---\n").map(|e| &r[e + 5..])).unwrap_or(source);
+            let body = source
+                .strip_prefix("---\r\n")
+                .and_then(|r| r.find("\r\n---\r\n").map(|e| &r[e + 7..]))
+                .or_else(|| source.strip_prefix("---\n").and_then(|r| r.find("\n---\n").map(|e| &r[e + 5..])))
+                .unwrap_or(source);
             let (mut in_h, mut cur, mut cnt) = (false, String::new(), 0);
             for ev in Parser::new(body) {
                 match ev {

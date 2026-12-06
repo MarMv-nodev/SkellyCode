@@ -72,6 +72,20 @@ pub fn is_code_workspace(path: &Path) -> bool {
     path.is_dir() && (MARKERS.iter().any(|m| path.join(m).exists()) || discover_git_dirs(path).is_some())
 }
 
+/// Strips embedded userinfo (`user:pass@` or `token@`) from a URL while preserving scheme, host, and path.
+pub fn strip_url_credentials(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some((scheme, rest)) = t.split_once("://") {
+        let (authority, tail) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        return format!("{scheme}://{host_port}{tail}");
+    }
+    t.to_string()
+}
+
 pub fn normalize_remote_url(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() { return None; }
@@ -81,13 +95,10 @@ pub fn normalize_remote_url(raw: &str) -> Option<String> {
             Some(i) if !t[..i].contains('/') => format!("{}/{}", &t[..i], &t[i + 1..]),
             _ => t.to_string(),
         });
-    let no_user = match stripped.find('@') {
-        Some(at) if !stripped[..at].contains('/') => &stripped[at + 1..],
-        _ => stripped.as_str(),
-    };
-    let (host, path) = no_user.split_once('/').unwrap_or((no_user, ""));
-    let host = [":22", ":443", ":80"].iter().find_map(|p| host.strip_suffix(p)).unwrap_or(host).to_ascii_lowercase();
-    let path = path.trim_end_matches('/').strip_suffix(".git").unwrap_or(path.trim_end_matches('/')).to_ascii_lowercase();
+    let (authority, path_raw) = stripped.split_once('/').unwrap_or((stripped.as_str(), ""));
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = [":22", ":443", ":80"].iter().find_map(|p| host_port.strip_suffix(p)).unwrap_or(host_port).to_ascii_lowercase();
+    let path = path_raw.trim_end_matches('/').strip_suffix(".git").unwrap_or(path_raw.trim_end_matches('/')).to_ascii_lowercase();
     match (host.is_empty(), path.is_empty()) {
         (true, true) => None,
         (_, true) => Some(host),
@@ -145,25 +156,51 @@ fn discover_git_dirs(start: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     }
 }
 
-fn git_config_has_sparse_checkout(config_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(config_path) else { return false };
-    let mut in_core = false;
+#[derive(Default)]
+struct GitConfigSummary {
+    origin: Option<String>,
+    upstream: Option<String>,
+    project_id: Option<String>,
+    sparse_checkout: bool,
+}
+
+/// Single-pass pure-Rust `.git/config` parser for origin/upstream URL, `skellycode.projectId`, and `core.sparseCheckout`.
+fn parse_git_config_summary(config_path: &Path) -> GitConfigSummary {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return GitConfigSummary::default();
+    };
+    let mut out = GitConfigSummary::default();
+    let mut sec = "";
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') { continue; }
         if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_core = inner.trim().eq_ignore_ascii_case("core");
+            let s = inner.trim();
+            sec = if s.eq_ignore_ascii_case("core") { "core" }
+                else if s.eq_ignore_ascii_case("remote \"origin\"") { "origin" }
+                else if s.eq_ignore_ascii_case("remote \"upstream\"") { "upstream" }
+                else if s.eq_ignore_ascii_case("skellycode") { "skellycode" }
+                else { "" };
             continue;
         }
-        if !in_core { continue; }
-        if let Some((k, v)) = t.split_once('=')
-            && k.trim().eq_ignore_ascii_case("sparsecheckout")
-            && matches!(v.trim().trim_matches('"').to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-        {
-            return true;
+        if sec.is_empty() { continue; }
+        let Some((k, v)) = t.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim().trim_matches('"').trim();
+        if v.is_empty() { continue; }
+        match sec {
+            "core" if k.eq_ignore_ascii_case("sparsecheckout") => {
+                if matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes") {
+                    out.sparse_checkout = true;
+                }
+            }
+            "origin" if k.eq_ignore_ascii_case("url") && out.origin.is_none() => out.origin = Some(v.to_string()),
+            "upstream" if k.eq_ignore_ascii_case("url") && out.upstream.is_none() => out.upstream = Some(v.to_string()),
+            "skellycode" if k.eq_ignore_ascii_case("projectid") && out.project_id.is_none() => out.project_id = Some(v.to_string()),
+            _ => {}
         }
     }
-    false
+    out
 }
 
 /// Detects virtualized / sparse filesystems (Meta EdenFS, Google CitC, Microsoft Scalar / Git sparse-checkout)
@@ -176,46 +213,16 @@ pub fn detect_vfs_mode(worktree_root: &Path, git_common_dir: Option<&Path>) -> V
         return VfsMode::CitC;
     }
     if let Some(common) = git_common_dir
-        && (git_config_has_sparse_checkout(&common.join("config"))
-            || git_config_has_sparse_checkout(&common.join("config.worktree")))
+        && (parse_git_config_summary(&common.join("config")).sparse_checkout
+            || parse_git_config_summary(&common.join("config.worktree")).sparse_checkout)
     {
         return VfsMode::GitSparseCheckout;
     }
     let dot_git = worktree_root.join(".git");
-    if dot_git.is_dir() && git_config_has_sparse_checkout(&dot_git.join("config")) {
+    if dot_git.is_dir() && parse_git_config_summary(&dot_git.join("config")).sparse_checkout {
         return VfsMode::GitSparseCheckout;
     }
     VfsMode::Standard
-}
-
-/// Pure-Rust `.git/config` parser for origin/upstream URL and `skellycode.projectId`.
-fn parse_git_config(config_path: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(raw) = fs::read_to_string(config_path) else { return (None, None, None); };
-    let (mut sec, mut origin, mut upstream, mut proj_id) = ("", None, None, None);
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') { continue; }
-        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let s = inner.trim();
-            sec = if s.eq_ignore_ascii_case("remote \"origin\"") { "origin" }
-                else if s.eq_ignore_ascii_case("remote \"upstream\"") { "upstream" }
-                else if s.eq_ignore_ascii_case("skellycode") { "skellycode" }
-                else { "" };
-            continue;
-        }
-        if sec.is_empty() { continue; }
-        let Some((k, v)) = t.split_once('=') else { continue };
-        let k = k.trim();
-        let v = v.trim().trim_matches('"').trim();
-        if v.is_empty() { continue; }
-        match sec {
-            "origin" if k.eq_ignore_ascii_case("url") && origin.is_none() => origin = Some(v.to_string()),
-            "upstream" if k.eq_ignore_ascii_case("url") && upstream.is_none() => upstream = Some(v.to_string()),
-            "skellycode" if k.eq_ignore_ascii_case("projectid") && proj_id.is_none() => proj_id = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    (origin, upstream, proj_id)
 }
 
 fn read_head_oid(git_dir: &Path, common_dir: &Path) -> Option<String> {
@@ -249,15 +256,37 @@ fn root_commit_cache_path(wt_hash: &str) -> Option<PathBuf> {
 pub fn cache_root_commit(identity: &ProjectIdentity) {
     if identity.remote_url.is_some() || identity.is_shallow { return; }
     let (Some(rc), Some(common)) = (&identity.root_commit, &identity.git_common_dir) else { return; };
-    let git_dir = identity.worktree_root.join(".git");
-    let gd = if git_dir.is_dir() { git_dir } else { common.clone() };
+    let gd = discover_git_dirs(&identity.worktree_root)
+        .map(|(_, gd, _)| gd)
+        .unwrap_or_else(|| common.clone());
     let Some(head_oid) = read_head_oid(&gd, common) else { return; };
     let Some(p) = root_commit_cache_path(&identity.worktree_hash) else { return; };
     let _ = atomic_write_private(&p, format!("{head_oid} {rc}\n").as_bytes());
 }
 
+fn sanitize_project_id_file(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 96 {
+        return None;
+    }
+    if t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
 /// Resolves portable cross-machine project identity with 0 `git` subprocesses on steady-state repos.
 pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
+    resolve_project_identity_impl(input_path, false)
+}
+
+/// Strictly read-only variant of `resolve_project_identity` (never writes `.git/skellycode-id`; used by `doctor`).
+pub fn resolve_project_identity_read_only(input_path: &Path) -> Result<ProjectIdentity> {
+    resolve_project_identity_impl(input_path, true)
+}
+
+fn resolve_project_identity_impl(input_path: &Path, read_only: bool) -> Result<ProjectIdentity> {
     let canon = dunce::canonicalize(input_path)
         .with_context(|| format!("failed to canonicalize path {}", input_path.display()))?;
     let start = if canon.is_file() { canon.parent().unwrap_or(&canon).to_path_buf() } else { canon };
@@ -271,16 +300,16 @@ pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
         git_dir.as_ref().is_some_and(|d| d.join("shallow").exists())
             || git_common_dir.as_ref().is_some_and(|d| d.join("shallow").exists())
     );
-    let (origin_url, upstream_url, git_proj_id) = git_common_dir.as_ref()
-        .map(|gc| parse_git_config(&gc.join("config")))
-        .unwrap_or((None, None, None));
+    let git_cfg = git_common_dir.as_ref()
+        .map(|gc| parse_git_config_summary(&gc.join("config")))
+        .unwrap_or_default();
 
-    let remote_url = origin_url.or(upstream_url).and_then(|u| normalize_remote_url(&u));
+    let remote_url = git_cfg.origin.or(git_cfg.upstream).and_then(|u| normalize_remote_url(&u));
     let explicit_id = fs::read_to_string(worktree_root.join(".skellycode/project.toml")).ok()
         .and_then(|s| toml::from_str::<ExplicitProjectToml>(&s).ok())
         .and_then(|t| t.project_id)
         .filter(|s| !s.trim().is_empty())
-        .or(git_proj_id);
+        .or(git_cfg.project_id);
 
     let wt_hash_full = blake3::hash(normalize_path_key(&worktree_root).as_bytes()).to_hex();
     let wt_hash = wt_hash_full[..16].to_string();
@@ -313,17 +342,36 @@ pub fn resolve_project_identity(input_path: &Path) -> Result<ProjectIdentity> {
         (format!("root--{}", &c[..c.len().min(16)]), "root_commit")
     } else if let Some(ref common) = git_common_dir {
         let id_file = common.join("skellycode-id");
-        let id = fs::read_to_string(&id_file).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-            let generated = format!("local--{}", Ulid::generate().to_string().to_ascii_lowercase());
-            let _ = fs::write(&id_file, format!("{generated}\n"));
-            generated
-        });
+        let id = fs::read_to_string(&id_file)
+            .ok()
+            .and_then(|s| sanitize_project_id_file(&s))
+            .unwrap_or_else(|| {
+                if read_only {
+                    format!("dir--{wt_hash}")
+                } else {
+                    let generated = format!("local--{}", Ulid::generate().to_string().to_ascii_lowercase());
+                    let _ = fs::write(&id_file, format!("{generated}\n"));
+                    generated
+                }
+            });
         (id, "local_git_ulid")
     } else {
         (format!("dir--{wt_hash}"), "local_dir_hash")
     };
 
-    let vfs_mode = detect_vfs_mode(&worktree_root, git_common_dir.as_deref());
+    let vfs_mode = if worktree_root.join(".eden").exists() {
+        VfsMode::EdenFs
+    } else if worktree_root.join(".citc").exists() {
+        VfsMode::CitC
+    } else if git_cfg.sparse_checkout
+        || git_common_dir
+            .as_ref()
+            .is_some_and(|gc| parse_git_config_summary(&gc.join("config.worktree")).sparse_checkout)
+    {
+        VfsMode::GitSparseCheckout
+    } else {
+        VfsMode::Standard
+    };
     Ok(ProjectIdentity {
         project_id, identity_source: identity_source.into(), worktree_root, git_common_dir,
         worktree_hash: wt_hash, is_git_repo, is_shallow, remote_url, root_commit, vfs_mode,
@@ -377,7 +425,8 @@ pub(crate) fn classify_macos_fs(f_flags: u32, mnt_local_flag: u32, fstype: &str)
 pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let proc_ver = fs::read_to_string("/proc/version").ok();
+    static PROC_VER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let proc_ver = PROC_VER.get_or_init(|| fs::read_to_string("/proc/version").ok());
     let has_wsl_env = std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
     if is_wsl2_windows_mount_path(path, proc_ver.as_deref(), has_wsl_env) {
         return Some("WSL2/DrvFS (9P)");

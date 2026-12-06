@@ -13,8 +13,8 @@ pub struct ParsedCode {
 }
 
 thread_local! {
-    /// Reuses C tree-sitter Parser allocations per thread & language (avoids ~64KB alloc/free per file).
-    static PARSERS: RefCell<Vec<(CodeLang, Parser)>> = const { RefCell::new(Vec::new()) };
+    /// Reuses a single C tree-sitter Parser per thread (17x less permanent parser RAM than per-language cache).
+    static PARSER: RefCell<(Option<CodeLang>, Parser)> = RefCell::new((None, Parser::new()));
 }
 
 fn ts_language(lang: CodeLang) -> Option<Language> {
@@ -42,17 +42,17 @@ fn ts_language(lang: CodeLang) -> Option<Language> {
 
 pub fn parse_code_file(lang: CodeLang, rel_path: &str, source: &str, file_hash: &str, subsystem: &str) -> ParsedCode {
     let mut result = ParsedCode::default();
-    let tree = PARSERS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        if let Some((_, p)) = list.iter_mut().find(|(l, _)| *l == lang) {
-            return p.parse(source, None);
+    let tree = PARSER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != Some(lang) {
+            let language = ts_language(lang)?;
+            guard.1.set_language(&language).ok()?;
+            guard.0 = Some(lang);
         }
-        let language = ts_language(lang)?;
-        let mut p = Parser::new();
-        p.set_language(&language).ok()?;
-        let t = p.parse(source, None);
-        list.push((lang, p));
-        t
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut on_progress = |_: &tree_sitter::ParseState| std::time::Instant::now() >= deadline;
+        let opts = tree_sitter::ParseOptions::new().progress_callback(&mut on_progress);
+        guard.1.parse_with_options(&mut |byte, _| source.as_bytes().get(byte..).unwrap_or(&[]), None, Some(opts))
     });
     let Some(tree) = tree else { return result; };
 
@@ -89,18 +89,29 @@ fn has_rust_test_attr(node: Node<'_>, bytes: &[u8]) -> bool {
 }
 
 fn is_js_callable_value(val: Node<'_>) -> bool {
-    match val.kind() {
-        "arrow_function" | "function_expression" | "function" | "generator_function" => true,
-        "parenthesized_expression" => {
-            let mut c = val.walk();
-            val.named_children(&mut c).any(is_js_callable_value)
+    let mut stack = vec![(val, 0u8)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 64 { continue; }
+        match cur.kind() {
+            "arrow_function" | "function_expression" | "function" | "generator_function" => return true,
+            "parenthesized_expression" => {
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push((ch, depth + 1));
+                }
+            }
+            "call_expression" => {
+                if let Some(args) = cur.child_by_field_name("arguments") {
+                    let mut c = args.walk();
+                    for ch in args.named_children(&mut c) {
+                        stack.push((ch, depth + 1));
+                    }
+                }
+            }
+            _ => {}
         }
-        "call_expression" => val.child_by_field_name("arguments").is_some_and(|args| {
-            let mut c = args.walk();
-            args.named_children(&mut c).any(is_js_callable_value)
-        }),
-        _ => false,
     }
+    false
 }
 
 #[inline]
@@ -140,12 +151,21 @@ fn is_symbol_public(lang: CodeLang, node: Node<'_>, name: &str, sig: &str) -> bo
 }
 
 fn first_line_sig(n: Node<'_>, bytes: &[u8]) -> String {
-    let raw: String = txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim().chars().take(120).collect();
-    sanitize_untrusted_text(&redact_sensitive(&raw))
+    let raw_line = txt(n, bytes).lines().next().unwrap_or("").trim().trim_end_matches(['{', ':']).trim();
+    let bounded: String = raw_line.chars().take(4096).collect();
+    let redacted = sanitize_untrusted_text(&redact_sensitive(&bounded));
+    redacted.chars().take(120).collect()
 }
 
 fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
     let mut cur = n.prev_sibling();
+    while let Some(s) = cur {
+        if s.kind() == "attribute_item" || s.kind() == "decorator" || s.kind() == "annotation" {
+            cur = s.prev_sibling();
+        } else {
+            break;
+        }
+    }
     if cur.is_none_or(|s| !s.kind().contains("comment")) { return String::new(); }
     let mut lines = Vec::new();
     while let Some(s) = cur.filter(|s| s.kind().contains("comment")) {
@@ -155,20 +175,29 @@ fn preceding_doc(n: Node<'_>, bytes: &[u8]) -> String {
         cur = s.prev_sibling();
     }
     lines.reverse();
-    let raw: String = lines.join(" ").chars().take(240).collect();
-    sanitize_untrusted_text(&redact_sensitive(&raw))
+    let joined: String = lines.join(" ").chars().take(4096).collect();
+    let redacted = sanitize_untrusted_text(&redact_sensitive(&joined));
+    redacted.chars().take(240).collect()
 }
 
 fn extract_declarator_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
-    if matches!(n.kind(), "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name") {
-        let s = txt(n, bytes).trim();
-        if !s.is_empty() { return Some(s); }
+    let mut stack = vec![(n, 0u8)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 64 { continue; }
+        if matches!(cur.kind(), "identifier" | "field_identifier" | "qualified_identifier" | "destructor_name") {
+            let s = txt(cur, bytes).trim();
+            if !s.is_empty() { return Some(s); }
+        }
+        let mut c = cur.walk();
+        let children: Vec<_> = cur.children(&mut c).collect();
+        for ch in children.into_iter().rev() {
+            stack.push((ch, depth + 1));
+        }
+        if let Some(d) = cur.child_by_field_name("declarator") {
+            stack.push((d, depth + 1));
+        }
     }
-    if let Some(found) = n.child_by_field_name("declarator").and_then(|d| extract_declarator_name(d, bytes)) {
-        return Some(found);
-    }
-    let mut c = n.walk();
-    n.children(&mut c).find_map(|ch| extract_declarator_name(ch, bytes))
+    None
 }
 
 fn child_name<'a>(n: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
@@ -205,7 +234,8 @@ fn first_string_literal(node: Node<'_>, bytes: &[u8]) -> Option<String> {
 }
 
 fn emit_data_channel(ctx: &mut WalkCtx<'_>, caller_id: &str, prefix: &str, topic: &str, kind: EdgeKind) {
-    let clean: String = topic.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/')).collect();
+    let redacted = sanitize_inline_untrusted(&redact_sensitive(topic));
+    let clean: String = redacted.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/')).collect();
     if clean.len() < 2 { return; }
     let id = format!("chan:{prefix}:{clean}");
     if ctx.seen_ids.insert(id.clone()) {
@@ -213,7 +243,7 @@ fn emit_data_channel(ctx: &mut WalkCtx<'_>, caller_id: &str, prefix: &str, topic
         n.signature = format!("{prefix} channel \"{clean}\"");
         ctx.result.nodes.push(n);
     }
-    ctx.result.edges.push(EdgeRecord::new(caller_id, id, kind, Confidence::HeuristicName, clean));
+    ctx.result.edges.push(EdgeRecord::new(caller_id, id, kind, Confidence::HeuristicName, ""));
 }
 
 #[inline]

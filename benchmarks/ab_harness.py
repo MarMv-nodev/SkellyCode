@@ -154,7 +154,22 @@ class ExternalCommandExecutor:
         self.output_price_per_mtok = output_price_per_mtok
 
     def build_isolated_env(self, temp_root: Path, arm: str, seed: int) -> dict[str, str]:
-        env = os.environ.copy()
+        allow = (
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+            "PYTHONPATH",
+            "VIRTUAL_ENV",
+        )
+        env = {k: os.environ[k] for k in allow if k in os.environ}
         env["SKELLYCODE_OFFLINE"] = "1"
         env["HF_HUB_OFFLINE"] = "1"
         env["SKELLYCODE_CACHE_DIR"] = str(temp_root / "cache")
@@ -165,7 +180,7 @@ class ExternalCommandExecutor:
 
     def run_trial(self, task: BenchmarkTask, arm: str, seed: int) -> TrialResult:
         cmd_str = self.control_cmd if arm == "control" else self.treatment_cmd
-        argv = shlex.split(cmd_str)
+        argv = shlex.split(cmd_str, posix=(os.name != "nt"))
         if not argv:
             raise ValueError(f"Empty command configured for arm '{arm}'")
 

@@ -118,9 +118,16 @@ fn parse_porcelain_z_paths(bytes: &[u8]) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn safe_git_cmd(repo_root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
+    cmd
+}
+
 fn git_has_parent_commit(repo_root: &Path) -> bool {
-    Command::new("git")
-        .current_dir(repo_root)
+    safe_git_cmd(repo_root)
         .args(["rev-parse", "--verify", "--quiet", "HEAD~1"])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -129,8 +136,7 @@ fn git_has_parent_commit(repo_root: &Path) -> bool {
 fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(String, Vec<String>)> {
     if let Some(range) = opts.diff.as_deref() {
         validate_git_diff_range(range)?;
-        let out = Command::new("git")
-            .current_dir(repo_root)
+        let out = safe_git_cmd(repo_root)
             .args(["diff", "--name-only", "-z", range.trim(), "--"])
             .output()
             .with_context(|| format!("failed to execute git diff for range '{range}'"))?;
@@ -143,8 +149,7 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
 
     if opts.ci {
         if git_has_parent_commit(repo_root) {
-            let out = Command::new("git")
-                .current_dir(repo_root)
+            let out = safe_git_cmd(repo_root)
                 .args(["diff", "--name-only", "-z", "HEAD~1..HEAD", "--"])
                 .output()
                 .context("failed to execute git diff HEAD~1..HEAD")?;
@@ -152,8 +157,7 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
                 return Ok(("git diff HEAD~1..HEAD".into(), parse_nul_path_list(&out.stdout)));
             }
         }
-        if let Ok(o) = Command::new("git")
-            .current_dir(repo_root)
+        if let Ok(o) = safe_git_cmd(repo_root)
             .args(["status", "--porcelain=v1", "-z", "-uall"])
             .output()
             && o.status.success()
@@ -163,8 +167,7 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
                 return Ok(("working-tree".into(), wt));
             }
         }
-        if let Ok(o) = Command::new("git")
-            .current_dir(repo_root)
+        if let Ok(o) = safe_git_cmd(repo_root)
             .args(["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", "HEAD"])
             .output()
             && o.status.success()
@@ -174,8 +177,7 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
         return Ok(("working-tree".into(), Vec::new()));
     }
 
-    if let Ok(o) = Command::new("git")
-        .current_dir(repo_root)
+    if let Ok(o) = safe_git_cmd(repo_root)
         .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
         && o.status.success()
@@ -186,8 +188,7 @@ fn collect_diff_touched_paths(repo_root: &Path, opts: &CheckOptions) -> Result<(
         }
     }
     if git_has_parent_commit(repo_root)
-        && let Ok(o) = Command::new("git")
-            .current_dir(repo_root)
+        && let Ok(o) = safe_git_cmd(repo_root)
             .args(["diff", "--name-only", "-z", "HEAD~1..HEAD", "--"])
             .output()
         && o.status.success()

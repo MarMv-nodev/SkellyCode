@@ -14,7 +14,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_USER_VERSION: i32 = 6;
+const SCHEMA_USER_VERSION: i32 = 7;
 pub const DEFAULT_MAX_BRIDGE_NODES: usize = 250_000;
 
 #[derive(Debug, Clone)]
@@ -28,23 +28,27 @@ pub struct SnapshotInfo {
 
 const SECONDARY_INDEXES_CREATE: &str = "
     CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
-    CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
-    CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
-    CREATE INDEX IF NOT EXISTS idx_nodes_short_name ON nodes(short_name);
+    CREATE INDEX IF NOT EXISTS idx_nodes_short_kind ON nodes(short_name, kind);
     CREATE INDEX IF NOT EXISTS idx_nodes_subsystem ON nodes(subsystem);
-    CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
-    CREATE INDEX IF NOT EXISTS idx_edges_ext_imports ON edges(dst_id) WHERE kind='imports' AND dst_id LIKE 'ext:import:%';";
+    CREATE INDEX IF NOT EXISTS idx_nodes_bridge_rank ON nodes(kind, is_test, rank_score DESC);
+    CREATE INDEX IF NOT EXISTS idx_edges_dst_kind ON edges(dst_id, kind);
+    CREATE INDEX IF NOT EXISTS idx_edges_ext_imports ON edges(dst_id) WHERE kind='imports' AND dst_id LIKE 'ext:import:%';
+    CREATE INDEX IF NOT EXISTS idx_embeddings_model ON embeddings(model_id);";
 
 const SECONDARY_INDEXES_DROP: &str = "
     DROP INDEX IF EXISTS idx_nodes_path;
     DROP INDEX IF EXISTS idx_nodes_kind;
     DROP INDEX IF EXISTS idx_nodes_name;
     DROP INDEX IF EXISTS idx_nodes_short_name;
+    DROP INDEX IF EXISTS idx_nodes_short_kind;
     DROP INDEX IF EXISTS idx_nodes_subsystem;
+    DROP INDEX IF EXISTS idx_nodes_bridge_rank;
     DROP INDEX IF EXISTS idx_edges_src;
     DROP INDEX IF EXISTS idx_edges_dst;
+    DROP INDEX IF EXISTS idx_edges_dst_kind;
     DROP INDEX IF EXISTS idx_edges_kind;
-    DROP INDEX IF EXISTS idx_edges_ext_imports;";
+    DROP INDEX IF EXISTS idx_edges_ext_imports;
+    DROP INDEX IF EXISTS idx_embeddings_model;";
 
 pub struct SkellyStore {
     conn: Connection,
@@ -190,38 +194,113 @@ impl SkellyStore {
     }
 
     fn init_schema(&mut self, prev_version: i32) -> Result<()> {
+        if prev_version == 0 {
+            let _ = self.conn.execute_batch("PRAGMA page_size = 8192; PRAGMA auto_vacuum = INCREMENTAL;");
+        }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if prev_version == 5 {
-            // Non-destructive v5 -> v6 migration: add tombstones + trigram FTS5 and backfill trigram index.
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS tombstones (path TEXT PRIMARY KEY, deleted_at TEXT NOT NULL);
-                 CREATE VIRTUAL TABLE IF NOT EXISTS search_trigram USING fts5(entity_id UNINDEXED, name, path, signature, tokenize='trigram');
-                 INSERT INTO search_trigram (entity_id, name, path, signature)
-                 SELECT id, name, path, signature FROM nodes WHERE kind IN ('file','type','callable','data_channel');
-                 PRAGMA user_version = 6;"
-            )?;
-            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')", [])?;
+        if prev_version == 5 || prev_version == 6 {
+            // Non-destructive v5/v6 -> v7 migration: upgrade FTS5 tables to contentless-delete / external-content + triggers while preserving files/nodes/edges.
+            tx.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS trg_nodes_trigram_ai;
+                 DROP TRIGGER IF EXISTS trg_nodes_trigram_ad;
+                 DROP TRIGGER IF EXISTS trg_nodes_trigram_au;
+                 DROP TABLE IF EXISTS search_trigram;
+                 DROP TABLE IF EXISTS search_fts;
+                 CREATE TABLE IF NOT EXISTS tombstones (path TEXT PRIMARY KEY, deleted_at TEXT NOT NULL) WITHOUT ROWID;
+                 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(name_tokens, path_tokens, doc_tokens, annotation_tokens, content='', contentless_delete=1, tokenize='unicode61');
+                 CREATE VIRTUAL TABLE IF NOT EXISTS search_trigram USING fts5(name, path, signature, content='nodes', content_rowid='rowid', tokenize='trigram');
+                 INSERT INTO search_trigram(rowid, name, path, signature)
+                   SELECT rowid, name, path, signature FROM nodes WHERE kind IN ('file','type','callable','data_channel');
+                 CREATE TRIGGER IF NOT EXISTS trg_nodes_trigram_ai AFTER INSERT ON nodes
+                   WHEN new.kind IN ('file','type','callable','data_channel')
+                 BEGIN
+                   INSERT INTO search_trigram(rowid, name, path, signature) VALUES (new.rowid, new.name, new.path, new.signature);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS trg_nodes_trigram_ad AFTER DELETE ON nodes
+                   WHEN old.kind IN ('file','type','callable','data_channel')
+                 BEGIN
+                   INSERT INTO search_trigram(search_trigram, rowid, name, path, signature) VALUES ('delete', old.rowid, old.name, old.path, old.signature);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS trg_nodes_trigram_au AFTER UPDATE OF kind, name, path, signature ON nodes
+                 BEGIN
+                   INSERT INTO search_trigram(search_trigram, rowid, name, path, signature)
+                     SELECT 'delete', old.rowid, old.name, old.path, old.signature
+                     WHERE old.kind IN ('file','type','callable','data_channel');
+                   INSERT INTO search_trigram(rowid, name, path, signature)
+                     SELECT new.rowid, new.name, new.path, new.signature
+                     WHERE new.kind IN ('file','type','callable','data_channel');
+                 END;
+                 {SECONDARY_INDEXES_CREATE}
+                 PRAGMA user_version = 7;"
+            ))?;
+            // Backfill contentless-delete search_fts from existing nodes.
+            {
+                let mut sel = tx.prepare_cached("SELECT rowid, name, signature, path, doc FROM nodes")?;
+                let rows: Vec<(i64, String, String, String, String)> = sel
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                drop(sel);
+                let mut ins = tx.prepare_cached(
+                    "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,'')",
+                )?;
+                for (rid, name, sig, path, doc) in rows {
+                    let nb = if sig.is_empty() { name } else { format!("{name} {sig}") };
+                    let doc_tok = if doc.is_empty() { String::new() } else { tokenize_code(&doc) };
+                    ins.execute(params![rid, tokenize_code(&nb), tokenize_code(&path), doc_tok])?;
+                }
+            }
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '7')", [])?;
             tx.commit()?;
             return Ok(());
         }
         if prev_version < SCHEMA_USER_VERSION {
-            tx.execute_batch("DROP TABLE IF EXISTS search_trigram; DROP TABLE IF EXISTS tombstones; DROP TABLE IF EXISTS search_fts; DROP TABLE IF EXISTS nodes; DROP TABLE IF EXISTS edges; DROP TABLE IF EXISTS files;")?;
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_nodes_trigram_ai;
+                 DROP TRIGGER IF EXISTS trg_nodes_trigram_ad;
+                 DROP TRIGGER IF EXISTS trg_nodes_trigram_au;
+                 DROP TABLE IF EXISTS search_trigram;
+                 DROP TABLE IF EXISTS tombstones;
+                 DROP TABLE IF EXISTS search_fts;
+                 DROP TABLE IF EXISTS nodes;
+                 DROP TABLE IF EXISTS edges;
+                 DROP TABLE IF EXISTS files;
+                 DROP TABLE IF EXISTS embeddings;",
+            )?;
         }
         tx.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
              DELETE FROM meta WHERE key='parser_version';
-             CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, language TEXT NOT NULL, content_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, line_count INTEGER NOT NULL, mtime_secs INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, language TEXT NOT NULL, content_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, line_count INTEGER NOT NULL, mtime_secs INTEGER NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, short_name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, language TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, signature TEXT NOT NULL, doc TEXT NOT NULL, content_hash TEXT NOT NULL, rank_score REAL NOT NULL DEFAULT 0.0, subsystem TEXT NOT NULL DEFAULT '', is_test INTEGER NOT NULL DEFAULT 0, is_public INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS edges (src_id TEXT NOT NULL, dst_id TEXT NOT NULL, kind TEXT NOT NULL, confidence TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '', PRIMARY KEY (src_id, dst_id, kind));
-             {SECONDARY_INDEXES_CREATE}
+             CREATE TABLE IF NOT EXISTS edges (src_id TEXT NOT NULL, dst_id TEXT NOT NULL, kind TEXT NOT NULL, confidence TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '', PRIMARY KEY (src_id, dst_id, kind)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS annotations_index (target_id TEXT PRIMARY KEY, source_layer TEXT NOT NULL, summary TEXT NOT NULL, tags TEXT NOT NULL, invariants TEXT NOT NULL, content_hash TEXT NOT NULL, lamport INTEGER NOT NULL, machine_id TEXT NOT NULL, updated_at TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0);
-             CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(entity_id UNINDEXED, kind UNINDEXED, path UNINDEXED, name_tokens, path_tokens, doc_tokens, annotation_tokens, tokenize='unicode61');
-             CREATE VIRTUAL TABLE IF NOT EXISTS search_trigram USING fts5(entity_id UNINDEXED, name, path, signature, tokenize='trigram');
-             CREATE TABLE IF NOT EXISTS tombstones (path TEXT PRIMARY KEY, deleted_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS embeddings (entity_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL);
-             PRAGMA user_version = 6;"
+             CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(name_tokens, path_tokens, doc_tokens, annotation_tokens, content='', contentless_delete=1, tokenize='unicode61');
+             CREATE VIRTUAL TABLE IF NOT EXISTS search_trigram USING fts5(name, path, signature, content='nodes', content_rowid='rowid', tokenize='trigram');
+             CREATE TRIGGER IF NOT EXISTS trg_nodes_trigram_ai AFTER INSERT ON nodes
+               WHEN new.kind IN ('file','type','callable','data_channel')
+             BEGIN
+               INSERT INTO search_trigram(rowid, name, path, signature) VALUES (new.rowid, new.name, new.path, new.signature);
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_nodes_trigram_ad AFTER DELETE ON nodes
+               WHEN old.kind IN ('file','type','callable','data_channel')
+             BEGIN
+               INSERT INTO search_trigram(search_trigram, rowid, name, path, signature) VALUES ('delete', old.rowid, old.name, old.path, old.signature);
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_nodes_trigram_au AFTER UPDATE OF kind, name, path, signature ON nodes
+             BEGIN
+               INSERT INTO search_trigram(search_trigram, rowid, name, path, signature)
+                 SELECT 'delete', old.rowid, old.name, old.path, old.signature
+                 WHERE old.kind IN ('file','type','callable','data_channel');
+               INSERT INTO search_trigram(rowid, name, path, signature)
+                 SELECT new.rowid, new.name, new.path, new.signature
+                 WHERE new.kind IN ('file','type','callable','data_channel');
+             END;
+             CREATE TABLE IF NOT EXISTS tombstones (path TEXT PRIMARY KEY, deleted_at TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS embeddings (entity_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL) WITHOUT ROWID;
+             {SECONDARY_INDEXES_CREATE}
+             PRAGMA user_version = 7;"
         ))?;
-        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '6')", [])?;
+        tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '7')", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -292,32 +371,70 @@ impl SkellyStore {
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn record_tombstones(&mut self, paths: &[String]) -> Result<()> {
-        if paths.is_empty() { return Ok(()); }
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now().to_rfc3339();
-        {
-            let mut st = tx.prepare_cached("INSERT OR REPLACE INTO tombstones (path, deleted_at) VALUES (?1, ?2)")?;
-            for p in paths {
-                st.execute(params![p, &now])?;
-            }
+    pub fn base_snapshot_has_file(&self, path: &str) -> Result<bool> {
+        if self.base_snapshot_path.is_none() {
+            return Ok(false);
         }
-        tx.commit()?;
-        Ok(())
+        let mut st = self.conn.prepare_cached(
+            "SELECT 1 FROM base_snap.files bf
+             WHERE bf.path = ?1
+               AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
+               AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)
+             LIMIT 1",
+        )?;
+        Ok(st.exists(params![path])?)
     }
 
-    /// Exports a compacted, WAL-free immutable SQLite snapshot via `VACUUM INTO` (`0600`) with SHA-256 digest.
+    pub fn base_snapshot_has_dir(&self, prefix: &str) -> Result<bool> {
+        if self.base_snapshot_path.is_none() {
+            return Ok(false);
+        }
+        if prefix == "." {
+            let mut st = self.conn.prepare_cached(
+                "SELECT 1 FROM base_snap.files bf
+                 WHERE NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
+                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)
+                 LIMIT 1",
+            )?;
+            return Ok(st.exists([])?);
+        }
+        let lo = format!("{prefix}/");
+        let hi = format!("{prefix}0");
+        let mut st = self.conn.prepare_cached(
+            "SELECT 1 FROM base_snap.files bf
+             WHERE (bf.path = ?1 OR (bf.path >= ?2 AND bf.path < ?3))
+               AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
+               AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)
+             LIMIT 1",
+        )?;
+        Ok(st.exists(params![prefix, lo, hi])?)
+    }
+
+    /// Exports a compacted, sanitized, WAL-free immutable SQLite snapshot (`0600`) with SHA-256 digest.
+    /// Strips private solo/vault `annotations_index`, local `tombstones`, and local filesystem paths.
     pub fn export_snapshot(&self, dest: &Path) -> Result<SnapshotInfo> {
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
             create_dir_all_private(parent)?;
         }
-        let tmp_dest = dest.with_extension("db.tmp");
+        let fname = dest.file_name().and_then(|n| n.to_str()).unwrap_or("snapshot.db");
+        let tmp_dest = dest.with_file_name(format!(".{fname}.{}.tmp", ulid::Ulid::generate()));
         let _ = std::fs::remove_file(&tmp_dest);
         self.conn
             .execute("VACUUM INTO ?1", params![tmp_dest.to_string_lossy().as_ref()])
             .with_context(|| format!("SQLite VACUUM INTO failed for {}", dest.display()))?;
+        harden_file_mode_private(&tmp_dest);
+        {
+            let snap_conn = Connection::open(&tmp_dest)?;
+            snap_conn.execute_batch(
+                "DELETE FROM annotations_index;
+                 DELETE FROM tombstones;
+                 DELETE FROM search_fts WHERE rowid < 0;
+                 DELETE FROM meta WHERE key IN ('canonical_root', 'base_snapshot_path');
+                 VACUUM;",
+            )?;
+        }
         harden_file_mode_private(&tmp_dest);
         std::fs::rename(&tmp_dest, dest)
             .with_context(|| format!("failed renaming snapshot into {}", dest.display()))?;
@@ -333,22 +450,31 @@ impl SkellyStore {
     /// Verifies (optional SHA-256 fail-closed) and installs an immutable CI base snapshot into
     /// `worktree_cache_dir/base_snapshot.db` (`0600`), attaching it to the local mutable delta `graph.db`.
     pub fn import_snapshot(src: &Path, worktree_cache_dir: &Path, expected_sha256: Option<&str>) -> Result<SnapshotInfo> {
-        if !src.is_file() {
-            bail!("snapshot source '{}' does not exist or is not a file", src.display());
-        }
-        let actual_sha = sha256_file_streaming(src)?;
-        if let Some(exp) = expected_sha256 {
-            let exp_clean = exp.trim().to_ascii_lowercase();
-            if !constant_time_eq::constant_time_eq(actual_sha.as_bytes(), exp_clean.as_bytes()) {
-                bail!("snapshot SHA-256 mismatch: expected {exp_clean}, got {actual_sha}");
-            }
+        let meta = std::fs::symlink_metadata(src)
+            .with_context(|| format!("snapshot source '{}' does not exist", src.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("snapshot source '{}' must be a regular non-symlink file", src.display());
         }
         create_dir_all_private(worktree_cache_dir)?;
         let base_dest = worktree_cache_dir.join("base_snapshot.db");
-        let tmp_dest = worktree_cache_dir.join("base_snapshot.db.tmp");
+        let tmp_dest = worktree_cache_dir.join(format!(".base_snapshot.{}.tmp", ulid::Ulid::generate()));
         std::fs::copy(src, &tmp_dest)
             .with_context(|| format!("failed copying snapshot from {}", src.display()))?;
         harden_file_mode_private(&tmp_dest);
+        let actual_sha = match sha256_file_streaming(&tmp_dest) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_dest);
+                return Err(e);
+            }
+        };
+        if let Some(exp) = expected_sha256 {
+            let exp_clean = exp.trim().to_ascii_lowercase();
+            if !constant_time_eq::constant_time_eq(actual_sha.as_bytes(), exp_clean.as_bytes()) {
+                let _ = std::fs::remove_file(&tmp_dest);
+                bail!("snapshot SHA-256 mismatch: expected {exp_clean}, got {actual_sha}");
+            }
+        }
         std::fs::rename(&tmp_dest, &base_dest)?;
         harden_file_mode_private(&base_dest);
 
@@ -404,17 +530,19 @@ impl SkellyStore {
         files: &[FileRecord], nodes: &[NodeRecord], edges: &[EdgeRecord],
     ) -> Result<()> {
         if !existing_dirty.is_empty() {
-            let mut del_edges = tx.prepare_cached(
-                "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE path=?1) OR (dst_id IN (SELECT id FROM nodes WHERE path=?1) AND kind='configures' AND src_id LIKE 'chan:%')"
+            let mut del_edges_src = tx.prepare_cached(
+                "DELETE FROM edges WHERE src_id IN (SELECT id FROM nodes WHERE path=?1)"
+            )?;
+            let mut del_edges_dst = tx.prepare_cached(
+                "DELETE FROM edges WHERE dst_id IN (SELECT id FROM nodes WHERE path=?1) AND kind='configures' AND src_id LIKE 'chan:%'"
             )?;
             let mut del_fts = tx.prepare_cached("DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM nodes WHERE path=?1)")?;
-            let mut del_tri = tx.prepare_cached("DELETE FROM search_trigram WHERE rowid IN (SELECT rowid FROM nodes WHERE path=?1)")?;
             let mut del_nodes = tx.prepare_cached("DELETE FROM nodes WHERE path=?1")?;
             let mut del_files = tx.prepare_cached("DELETE FROM files WHERE path=?1")?;
             for &p in existing_dirty {
-                del_edges.execute(params![p])?;
+                del_edges_src.execute(params![p])?;
+                del_edges_dst.execute(params![p])?;
                 del_fts.execute(params![p])?;
-                del_tri.execute(params![p])?;
                 del_nodes.execute(params![p])?;
                 del_files.execute(params![p])?;
             }
@@ -434,11 +562,9 @@ impl SkellyStore {
                    is_test=excluded.is_test, is_public=excluded.is_public
                  RETURNING rowid"
             )?;
+            let mut del_fts_one = tx.prepare_cached("DELETE FROM search_fts WHERE rowid=?1")?;
             let mut fs = tx.prepare_cached(
-                "INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
-            )?;
-            let mut ts = tx.prepare_cached(
-                "INSERT OR REPLACE INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)"
+                "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,'')"
             )?;
             let mut name_buf = String::with_capacity(128);
             for n in nodes {
@@ -451,8 +577,8 @@ impl SkellyStore {
                 name_buf.push_str(&n.name);
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                 let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
-                fs.execute(params![rowid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
-                ts.execute(params![rowid, n.id, n.name, n.path, n.signature])?;
+                del_fts_one.execute(params![rowid])?;
+                fs.execute(params![rowid, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
             }
         }
         if !edges.is_empty() {
@@ -480,10 +606,7 @@ impl SkellyStore {
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
             )?;
             let mut fs = tx.prepare_cached(
-                "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
-            )?;
-            let mut ts = tx.prepare_cached(
-                "INSERT INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)"
+                "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,'')"
             )?;
             let mut seen_ids = HashSet::with_capacity(nodes.len());
             let mut name_buf = String::with_capacity(128);
@@ -496,8 +619,7 @@ impl SkellyStore {
                 name_buf.push_str(&n.name);
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                 let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
-                fs.execute(params![rid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
-                ts.execute(params![rid, n.id, n.name, n.path, n.signature])?;
+                fs.execute(params![rid, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
                 rid += 1;
             }
         }
@@ -535,10 +657,7 @@ impl SkellyStore {
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
             )?;
             let mut fs = tx.prepare_cached(
-                "INSERT INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
-            )?;
-            let mut ts = tx.prepare_cached(
-                "INSERT INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)"
+                "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,'')"
             )?;
             let mut seen_chunk_ids: HashSet<&str> = HashSet::with_capacity(nodes.len());
             let mut name_buf = String::with_capacity(128);
@@ -553,8 +672,7 @@ impl SkellyStore {
                 name_buf.push_str(&n.name);
                 if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                 let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
-                fs.execute(params![rid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
-                ts.execute(params![rid, n.id, n.name, n.path, n.signature])?;
+                fs.execute(params![rid, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
             }
         }
         if !edges.is_empty() {
@@ -646,19 +764,20 @@ impl SkellyStore {
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, short_name=excluded.short_name, path=excluded.path, signature=excluded.signature, content_hash=excluded.content_hash, subsystem=excluded.subsystem, is_test=excluded.is_test
                  RETURNING rowid"
             )?;
-            let mut fs = tx.prepare_cached("INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,'directory',?3,?4,?5,'','')")?;
-            for (dir, direct_cnt) in &dir_direct_counts {
-                let hash = dir_subtree_hashes.get(dir).map(|h| h.finalize().to_hex()[..16].to_string()).unwrap_or_default();
+            let mut fs = tx.prepare_cached("INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,'','')")?;
+            for (dir, hasher) in &dir_subtree_hashes {
+                let direct_cnt = dir_direct_counts.get(dir).copied().unwrap_or(0);
+                let hash = hasher.finalize().to_hex()[..16].to_string();
                 let (dir_id, dir_name, tok) = (format!("dir:{dir}"), Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or(dir), tokenize_code(dir));
                 let dir_is_test = i32::from(is_test_entity(dir, "directory", ""));
                 let rowid: i64 = ns.query_row(params![dir_id, dir_name, dir, format!("{direct_cnt} files"), hash, subsystem_of(dir, true), dir_is_test], |r| r.get(0))?;
-                fs.execute(params![rowid, dir_id, dir, tok, tok])?;
+                fs.execute(params![rowid, tok, tok])?;
             }
         }
         let now = Utc::now().to_rfc3339();
         let mut ms = tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1,?2)")?;
         for (k, v) in [
-            ("project_id", identity.project_id.as_str()), ("canonical_root", identity.worktree_root.to_str().unwrap_or("")),
+            ("project_id", identity.project_id.as_str()),
             ("worktree_hash", identity.worktree_hash.as_str()), ("indexed_at", now.as_str()), ("scale_tier", tier.as_str()),
         ] {
             ms.execute(params![k, v])?;
@@ -746,23 +865,55 @@ impl SkellyStore {
             Ok((a, !a.content_hash.is_empty() && a.content_hash != "untracked" && cur != "untracked" && a.content_hash != cur))
         }).collect::<Result<_>>()?;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE search_fts SET annotation_tokens='' WHERE rowid IN (SELECT n.rowid FROM nodes n INNER JOIN annotations_index a ON a.target_id=n.id)", [])?;
+        // Clear previous annotation tokens from contentless-delete FTS by re-inserting affected node rows without annotation_tokens.
+        {
+            let mut prev_nodes = tx.prepare_cached(
+                "SELECT n.rowid, n.name, n.signature, n.path, n.doc
+                 FROM nodes n INNER JOIN annotations_index a ON a.target_id = n.id",
+            )?;
+            let rows: Vec<(i64, String, String, String, String)> = prev_nodes
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(prev_nodes);
+            let mut del_fts = tx.prepare_cached("DELETE FROM search_fts WHERE rowid=?1")?;
+            let mut ins_fts = tx.prepare_cached(
+                "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,'')",
+            )?;
+            for (rid, name, sig, path, doc) in rows {
+                let nb = if sig.is_empty() { name } else { format!("{name} {sig}") };
+                let doc_tok = if doc.is_empty() { String::new() } else { tokenize_code(&doc) };
+                del_fts.execute(params![rid])?;
+                ins_fts.execute(params![rid, tokenize_code(&nb), tokenize_code(&path), doc_tok])?;
+            }
+        }
         tx.execute("DELETE FROM search_fts WHERE rowid < 0", [])?;
         tx.execute("DELETE FROM annotations_index", [])?;
         {
-            let mut ins = tx.prepare_cached("INSERT OR REPLACE INTO annotations_index VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?;
-            let mut find_rid = tx.prepare_cached("SELECT rowid FROM nodes WHERE id=?1")?;
-            let mut upd = tx.prepare_cached("UPDATE search_fts SET annotation_tokens=?1 WHERE rowid=?2")?;
-            let mut fts = tx.prepare_cached("INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,'annotation',?3,?4,'','',?5)")?;
-            let mut neg_id = -1i64;
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO annotations_index (target_id, source_layer, summary, tags, invariants, content_hash, lamport, machine_id, updated_at, stale)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) RETURNING rowid",
+            )?;
+            let mut find_node = tx.prepare_cached("SELECT rowid, name, signature, path, doc FROM nodes WHERE id=?1")?;
+            let mut del_fts = tx.prepare_cached("DELETE FROM search_fts WHERE rowid=?1")?;
+            let mut ins_fts = tx.prepare_cached(
+                "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5)",
+            )?;
             for (a, stale) in resolved {
-                ins.execute(params![a.target_id, a.source_layer, a.summary, serde_json::to_string(&a.tags)?, serde_json::to_string(&a.invariants)?, a.content_hash, a.lamport as i64, a.machine_id, a.updated_at, i32::from(stale)])?;
+                let ann_rid: i64 = ins.query_row(
+                    params![a.target_id, a.source_layer, a.summary, serde_json::to_string(&a.tags)?, serde_json::to_string(&a.invariants)?, a.content_hash, a.lamport as i64, a.machine_id, a.updated_at, i32::from(stale)],
+                    |r| r.get(0),
+                )?;
                 let tok = tokenize_code(&format!("{} {} {}", a.summary, a.tags.join(" "), a.invariants.join(" ")));
-                if let Some(rid) = find_rid.query_row(params![a.target_id], |r| r.get::<_, i64>(0)).optional()? {
-                    upd.execute(params![tok, rid])?;
+                if let Some((rid, name, sig, path, doc)) = find_node
+                    .query_row(params![a.target_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
+                    .optional()?
+                {
+                    let nb = if sig.is_empty() { name } else { format!("{name} {sig}") };
+                    let doc_tok = if doc.is_empty() { String::new() } else { tokenize_code(&doc) };
+                    del_fts.execute(params![rid])?;
+                    ins_fts.execute(params![rid, tokenize_code(&nb), tokenize_code(&path), doc_tok, tok])?;
                 } else {
-                    fts.execute(params![neg_id, a.target_id, a.target_id, tokenize_code(&a.target_id), tok])?;
-                    neg_id -= 1;
+                    ins_fts.execute(params![-ann_rid, tokenize_code(&a.target_id), "", "", tok])?;
                 }
             }
         }
@@ -771,26 +922,31 @@ impl SkellyStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_fts_pass(&self, fts_q: &str, ql: &str, kind_f: Option<&str>, scope_f: Option<&str>, cap: i64, hits: &mut Vec<SearchHit>, seen: &mut HashSet<String>) -> Result<()> {
-        let sql = if kind_f.is_none() && scope_f.is_none() {
-            "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
-                    COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                    f.bm, a.summary, COALESCE(a.stale,0), COALESCE(n.is_test,0)
-             FROM (SELECT entity_id, kind, path, bm25(search_fts,6.0,3.0,1.5,5.0) AS bm
-                   FROM search_fts WHERE search_fts MATCH ?1 ORDER BY bm ASC LIMIT ?4) f
-             LEFT JOIN nodes n ON n.id=f.entity_id LEFT JOIN annotations_index a ON a.target_id=f.entity_id
-             WHERE ?2 IS NULL AND ?3 IS NULL"
-        } else {
-            "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
-                    COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                    bm25(search_fts,6.0,3.0,1.5,5.0) AS bm, a.summary, COALESCE(a.stale,0), COALESCE(n.is_test,0)
-             FROM search_fts f LEFT JOIN nodes n ON n.id=f.entity_id LEFT JOIN annotations_index a ON a.target_id=f.entity_id
-             WHERE search_fts MATCH ?1 AND (?2 IS NULL OR COALESCE(n.kind,f.kind)=?2) AND (?3 IS NULL OR COALESCE(n.path,f.path) LIKE ?3)
-             ORDER BY bm ASC LIMIT ?4"
-        };
+    fn run_fts_pass(&self, fts_q: &str, ql: &str, kind_f: Option<&str>, scope_exact: Option<&str>, cap: i64, hits: &mut Vec<SearchHit>, seen: &mut HashSet<String>) -> Result<()> {
+        let scope_lo = scope_exact.map(|s| format!("{s}/"));
+        let scope_hi = scope_exact.map(|s| format!("{s}0"));
+        let sql = "SELECT COALESCE(n.id, ao.target_id),
+                          CASE WHEN n.id IS NOT NULL THEN n.kind ELSE 'annotation' END,
+                          COALESCE(n.name, ao.target_id),
+                          COALESCE(n.path, ao.target_id),
+                          COALESCE(n.start_line, 0), COALESCE(n.end_line, 0),
+                          COALESCE(n.signature, ''), COALESCE(n.subsystem, ''),
+                          bm25(search_fts, 6.0, 3.0, 1.5, 5.0) AS bm,
+                          COALESCE(an.summary, ao.summary),
+                          COALESCE(an.stale, ao.stale, 0),
+                          COALESCE(n.is_test, 0)
+                   FROM search_fts f
+                   LEFT JOIN nodes n ON f.rowid > 0 AND n.rowid = f.rowid
+                   LEFT JOIN annotations_index an ON n.id IS NOT NULL AND an.target_id = n.id
+                   LEFT JOIN annotations_index ao ON f.rowid < 0 AND ao.rowid = -f.rowid
+                   WHERE search_fts MATCH ?1
+                     AND (n.id IS NOT NULL OR ao.target_id IS NOT NULL)
+                     AND (?2 IS NULL OR (CASE WHEN n.id IS NOT NULL THEN n.kind ELSE 'annotation' END) = ?2)
+                     AND (?3 IS NULL OR COALESCE(n.path, ao.target_id) = ?3 OR (COALESCE(n.path, ao.target_id) >= ?4 AND COALESCE(n.path, ao.target_id) < ?5))
+                   ORDER BY bm ASC LIMIT ?6";
         let mut st = self.conn.prepare_cached(sql)?;
         let wants_tests = ql.contains("test");
-        let rows = st.query_map(params![fts_q, kind_f, scope_f, cap], |r| {
+        let rows = st.query_map(params![fts_q, kind_f, scope_exact, scope_lo.as_deref(), scope_hi.as_deref(), cap], |r| {
             let kind: String = r.get(1)?;
             let name: String = r.get(2)?;
             let path: String = r.get(3)?;
@@ -810,20 +966,21 @@ impl SkellyStore {
         })?;
         for r in rows { let h = r?; if seen.insert(h.id.clone()) { hits.push(h); } }
         if self.base_snapshot_path.is_some() {
-            let base_sql = "SELECT f.entity_id, COALESCE(n.kind,f.kind), COALESCE(n.name,f.entity_id), COALESCE(n.path,f.path),
-                                   COALESCE(n.start_line,0), COALESCE(n.end_line,0), COALESCE(n.signature,''), COALESCE(n.subsystem,''),
-                                   f.bm, a.summary, COALESCE(a.stale,0), COALESCE(n.is_test,0)
-                            FROM (SELECT entity_id, kind, path, bm25(search_fts,6.0,3.0,1.5,5.0) AS bm
-                                  FROM base_snap.search_fts WHERE search_fts MATCH ?1 ORDER BY bm ASC LIMIT ?4) f
-                            LEFT JOIN base_snap.nodes n ON n.id=f.entity_id
-                            LEFT JOIN main.annotations_index a ON a.target_id=f.entity_id
-                            WHERE (?2 IS NULL OR COALESCE(n.kind,f.kind)=?2)
-                              AND (?3 IS NULL OR COALESCE(n.path,f.path) LIKE ?3)
-                              AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = COALESCE(n.path,f.path))
-                              AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = COALESCE(n.path,f.path))
-                            ORDER BY f.bm ASC LIMIT ?4";
+            let base_sql = "SELECT n.id, n.kind, n.name, n.path,
+                                   n.start_line, n.end_line, n.signature, n.subsystem,
+                                   f.bm,
+                                   a.summary, COALESCE(a.stale, 0), n.is_test
+                            FROM (SELECT rowid, bm25(search_fts, 6.0, 3.0, 1.5, 5.0) AS bm
+                                  FROM base_snap.search_fts WHERE search_fts MATCH ?1) f
+                            INNER JOIN base_snap.nodes n ON f.rowid > 0 AND n.rowid = f.rowid
+                            LEFT JOIN main.annotations_index a ON a.target_id = n.id
+                            WHERE (?2 IS NULL OR n.kind = ?2)
+                              AND (?3 IS NULL OR n.path = ?3 OR (n.path >= ?4 AND n.path < ?5))
+                              AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = n.path)
+                              AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = n.path)
+                            ORDER BY f.bm ASC LIMIT ?6";
             let mut bst = self.conn.prepare_cached(base_sql)?;
-            let brows = bst.query_map(params![fts_q, kind_f, scope_f, cap], |r| {
+            let brows = bst.query_map(params![fts_q, kind_f, scope_exact, scope_lo.as_deref(), scope_hi.as_deref(), cap], |r| {
                 let kind: String = r.get(1)?;
                 let name: String = r.get(2)?;
                 let path: String = r.get(3)?;
@@ -850,20 +1007,20 @@ impl SkellyStore {
         let Some(or_q) = build_fts_query(query) else { return Ok(Vec::new()); };
         let ql = query.trim().to_ascii_lowercase();
         let kind_f = kind.map(|k| k.as_str());
-        let scope_f = scope.map(|s| format!("{}%", s.trim_start_matches("./")));
+        let scope_exact = scope.map(|s| s.trim_start_matches("./").trim_end_matches('/')).filter(|s| !s.is_empty());
         let cap = (limit.max(1) * 5).min(250) as i64;
         let (mut hits, mut seen) = (Vec::with_capacity(limit), HashSet::with_capacity(limit));
 
         // Fast Pass 1: AND-intersection for multi-term queries (high precision, avoids broad OR scans).
         if let Some(and_q) = build_fts_query_and(query) {
-            self.run_fts_pass(&and_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
+            self.run_fts_pass(&and_q, &ql, kind_f, scope_exact, cap, &mut hits, &mut seen)?;
         }
         // Pass 2: OR fallback when single-term, or when AND had no exact hit and < 3 production hits.
         let wants_tests = ql.contains("test");
         let has_exact = hits.iter().any(|h| h.name.eq_ignore_ascii_case(&ql));
         let prod_hits = if wants_tests { hits.len() } else { hits.iter().filter(|h| !is_test_entity(&h.path, &h.kind, &h.name)).count() };
         if hits.is_empty() || (!has_exact && prod_hits < limit.min(3)) {
-            self.run_fts_pass(&or_q, &ql, kind_f, scope_f.as_deref(), cap, &mut hits, &mut seen)?;
+            self.run_fts_pass(&or_q, &ql, kind_f, scope_exact, cap, &mut hits, &mut seen)?;
         }
         // Pass 3: FTS5 trigram substring fallback/boost for mid-token fragments, error codes, and punctuation literals.
         if ql.chars().count() >= 3
@@ -897,7 +1054,9 @@ impl SkellyStore {
         let fts_q = format!("\"{}\"", trimmed.replace('"', "\"\""));
         let ql = trimmed.to_ascii_lowercase();
         let kind_f = kind.map(|k| k.as_str());
-        let scope_f = scope.map(|s| format!("{}%", s.trim_start_matches("./")));
+        let scope_exact = scope.map(|s| s.trim_start_matches("./").trim_end_matches('/')).filter(|s| !s.is_empty());
+        let scope_lo = scope_exact.map(|s| format!("{s}/"));
+        let scope_hi = scope_exact.map(|s| format!("{s}0"));
         let cap = (limit.max(1) * 4).min(200) as i64;
         let wants_tests = ql.contains("test");
 
@@ -927,13 +1086,15 @@ impl SkellyStore {
         let mut st = self.conn.prepare_cached(
             "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, n.rank_score, n.is_test,
                     a.summary, COALESCE(a.stale,0)
-             FROM (SELECT rowid FROM search_trigram WHERE search_trigram MATCH ?1 LIMIT ?4) t
+             FROM search_trigram t
              INNER JOIN nodes n ON n.rowid = t.rowid
              LEFT JOIN annotations_index a ON a.target_id = n.id
-             WHERE (?2 IS NULL OR n.kind = ?2)
-               AND (?3 IS NULL OR n.path LIKE ?3)",
+             WHERE search_trigram MATCH ?1
+               AND (?2 IS NULL OR n.kind = ?2)
+               AND (?3 IS NULL OR n.path = ?3 OR (n.path >= ?4 AND n.path < ?5))
+             LIMIT ?6",
         )?;
-        for row in st.query_map(params![&fts_q, kind_f, scope_f.as_deref(), cap], |r| {
+        for row in st.query_map(params![&fts_q, kind_f, scope_exact, scope_lo.as_deref(), scope_hi.as_deref(), cap], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -962,15 +1123,16 @@ impl SkellyStore {
             let mut bst = self.conn.prepare_cached(
                 "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, n.rank_score, n.is_test,
                         a.summary, COALESCE(a.stale,0)
-                 FROM (SELECT rowid FROM base_snap.search_trigram WHERE search_trigram MATCH ?1 LIMIT ?4) t
+                 FROM (SELECT rowid FROM base_snap.search_trigram WHERE search_trigram MATCH ?1) t
                  INNER JOIN base_snap.nodes n ON n.rowid = t.rowid
                  LEFT JOIN main.annotations_index a ON a.target_id = n.id
                  WHERE (?2 IS NULL OR n.kind = ?2)
-                   AND (?3 IS NULL OR n.path LIKE ?3)
+                   AND (?3 IS NULL OR n.path = ?3 OR (n.path >= ?4 AND n.path < ?5))
                    AND NOT EXISTS (SELECT 1 FROM main.tombstones tm WHERE tm.path = n.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = n.path)",
+                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = n.path)
+                 LIMIT ?6",
             )?;
-            for row in bst.query_map(params![&fts_q, kind_f, scope_f.as_deref(), cap], |r| {
+            for row in bst.query_map(params![&fts_q, kind_f, scope_exact, scope_lo.as_deref(), scope_hi.as_deref(), cap], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1371,17 +1533,69 @@ impl SkellyStore {
         Ok((nodes, edges))
     }
 
-    /// Lightweight snapshot for analytics (omits unused path/language/start_line/signature/confidence columns).
-    pub fn export_analytics_snapshot(&self) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
-        let nodes = self.conn.prepare_cached("SELECT id, kind, name, subsystem, rank_score, is_test FROM nodes WHERE kind IN ('file','type','callable','data_channel','directory')")?
-            .query_map([], |r| Ok(GraphNodeLite {
-                id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, path: String::new(), language: String::new(),
-                start_line: 0, signature: String::new(), subsystem: r.get(3)?, rank_score: r.get(4)?,
-                is_test: r.get::<_, i64>(5)? != 0,
-            }))?.collect::<std::result::Result<Vec<_>, _>>()?;
-        let edges = self.conn.prepare_cached("SELECT src_id, dst_id, kind FROM edges")?
-            .query_map([], |r| Ok(GraphEdgeLite { src_id: r.get(0)?, dst_id: r.get(1)?, kind: r.get(2)?, confidence: String::new() }))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+    /// Scoped subgraph export for `skellycode-view`: loads only the top `max_files` files (production-first),
+    /// their symbols, directories, data channels, and edges incident to those nodes.
+    pub fn export_viewer_subgraph(&self, max_files: usize) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
+        let cap = max_files.max(1) as i64;
+        let mut nodes = Vec::new();
+        let mut selected_paths: HashSet<String> = HashSet::new();
+        let mut included_ids: HashSet<String> = HashSet::new();
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT id, kind, name, path, language, start_line, signature, subsystem, rank_score, is_test
+                 FROM nodes WHERE kind = 'file'
+                 ORDER BY is_test ASC, rank_score DESC LIMIT ?1",
+            )?;
+            for r in st.query_map(params![cap], |r| {
+                Ok(GraphNodeLite {
+                    id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, path: r.get(3)?, language: r.get(4)?,
+                    start_line: r.get::<_, i64>(5)? as u32, signature: r.get(6)?, subsystem: r.get(7)?,
+                    rank_score: r.get(8)?, is_test: r.get::<_, i64>(9)? != 0,
+                })
+            })? {
+                let n = r?;
+                selected_paths.insert(n.path.clone());
+                included_ids.insert(n.id.clone());
+                nodes.push(n);
+            }
+        }
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT id, kind, name, path, language, start_line, signature, subsystem, rank_score, is_test
+                 FROM nodes WHERE kind IN ('type','callable','data_channel','directory')",
+            )?;
+            for r in st.query_map([], |r| {
+                Ok(GraphNodeLite {
+                    id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, path: r.get(3)?, language: r.get(4)?,
+                    start_line: r.get::<_, i64>(5)? as u32, signature: r.get(6)?, subsystem: r.get(7)?,
+                    rank_score: r.get(8)?, is_test: r.get::<_, i64>(9)? != 0,
+                })
+            })? {
+                let n = r?;
+                if matches!(n.kind.as_str(), "type" | "callable") && !selected_paths.contains(&n.path) {
+                    continue;
+                }
+                included_ids.insert(n.id.clone());
+                nodes.push(n);
+            }
+        }
+        let mut edges = Vec::new();
+        {
+            let mut st = self.conn.prepare_cached("SELECT src_id, dst_id, kind, confidence FROM edges")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let src = r.get_ref(0)?.as_str()?;
+                let dst = r.get_ref(1)?.as_str()?;
+                if included_ids.contains(src) && included_ids.contains(dst) {
+                    edges.push(GraphEdgeLite {
+                        src_id: src.to_string(),
+                        dst_id: dst.to_string(),
+                        kind: r.get(2)?,
+                        confidence: r.get(3)?,
+                    });
+                }
+            }
+        }
         Ok((nodes, edges))
     }
 
@@ -1415,9 +1629,12 @@ impl SkellyStore {
         let mut total_edges = 0usize;
         {
             let mut st = self.conn.prepare_cached("SELECT src_id, dst_id, kind FROM edges")?;
-            for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                let (src, dst, kind) = r?;
-                if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst))
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let src = r.get_ref(0)?.as_str()?;
+                let dst = r.get_ref(1)?.as_str()?;
+                let kind = r.get_ref(2)?.as_str()?;
+                if let (Some(&u), Some(&v)) = (id_to_idx.get(src), id_to_idx.get(dst))
                     && u != v
                 {
                     total_edges += 1;
@@ -1496,14 +1713,18 @@ impl SkellyStore {
         let mut edges = Vec::new();
         {
             let mut st = self.conn.prepare_cached("SELECT src_id, dst_id, kind, confidence FROM edges")?;
-            for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))? {
-                let (src, dst, kind_s, conf_s) = r?;
-                if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst))
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let src = r.get_ref(0)?.as_str()?;
+                let dst = r.get_ref(1)?.as_str()?;
+                let kind_s = r.get_ref(2)?.as_str()?;
+                let conf_s = r.get_ref(3)?.as_str()?;
+                if let (Some(&u), Some(&v)) = (id_to_idx.get(src), id_to_idx.get(dst))
                     && u != v
                 {
                     edges.push((u, v, CompactEdge {
-                        kind: EdgeKind::parse(&kind_s).unwrap_or(EdgeKind::Imports),
-                        confidence: Confidence::from_str_lossy(&conf_s),
+                        kind: EdgeKind::parse(kind_s).unwrap_or(EdgeKind::Imports),
+                        confidence: Confidence::from_str_lossy(conf_s),
                     }));
                 }
             }
@@ -1516,14 +1737,18 @@ impl SkellyStore {
                     OR (NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bsrc.path)
                         AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bsrc.path))"
             )?;
-            for r in bst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))? {
-                let (src, dst, kind_s, conf_s) = r?;
-                if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst))
+            let mut rows = bst.query([])?;
+            while let Some(r) = rows.next()? {
+                let src = r.get_ref(0)?.as_str()?;
+                let dst = r.get_ref(1)?.as_str()?;
+                let kind_s = r.get_ref(2)?.as_str()?;
+                let conf_s = r.get_ref(3)?.as_str()?;
+                if let (Some(&u), Some(&v)) = (id_to_idx.get(src), id_to_idx.get(dst))
                     && u != v
                 {
                     edges.push((u, v, CompactEdge {
-                        kind: EdgeKind::parse(&kind_s).unwrap_or(EdgeKind::Imports),
-                        confidence: Confidence::from_str_lossy(&conf_s),
+                        kind: EdgeKind::parse(kind_s).unwrap_or(EdgeKind::Imports),
+                        confidence: Confidence::from_str_lossy(conf_s),
                     }));
                 }
             }
@@ -1656,7 +1881,7 @@ impl SkellyStore {
             )?;
             let mut exists_st = tx.prepare_cached("SELECT 1 FROM nodes WHERE id=?1")?;
             let mut fts = tx.prepare_cached(
-                "INSERT OR REPLACE INTO search_fts (rowid, entity_id, kind, path, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,?5,?6,?7,'')"
+                "INSERT INTO search_fts (rowid, name_tokens, path_tokens, doc_tokens, annotation_tokens) VALUES (?1,?2,?3,?4,'')"
             )?;
             let mut name_buf = String::with_capacity(128);
             for n in nodes {
@@ -1672,11 +1897,7 @@ impl SkellyStore {
                     name_buf.push_str(&n.name);
                     if !n.signature.is_empty() { name_buf.push(' '); name_buf.push_str(&n.signature); }
                     let doc_tok = if n.doc.is_empty() { String::new() } else { tokenize_code(&n.doc) };
-                    fts.execute(params![rowid, n.id, n.kind.as_str(), n.path, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO search_trigram (rowid, entity_id, name, path, signature) VALUES (?1,?2,?3,?4,?5)",
-                        params![rowid, n.id, n.name, n.path, n.signature],
-                    )?;
+                    fts.execute(params![rowid, tokenize_code(&name_buf), tokenize_code(&n.path), doc_tok])?;
                 }
             }
         }
@@ -1820,11 +2041,11 @@ impl SkellyStore {
             tx.commit()?;
         }
         let stale_q8 = !self.vector_index_path().is_file()
-            || crate::embeddings::QuantizedVectorIndex::load_from_file(&self.vector_index_path())
+            || crate::embeddings::QuantizedVectorIndex::read_header(&self.vector_index_path())
                 .ok()
-                .is_none_or(|idx| idx.model_id != model_id || idx.dims != embedder.dims());
+                .is_none_or(|(mid, dims, _)| mid != model_id || dims != embedder.dims());
         if total > 0 || (!existing.is_empty() && stale_q8) {
-            let _ = self.rebuild_quantized_vector_index(model_id, embedder.dims());
+            self.rebuild_quantized_vector_index(model_id, embedder.dims())?;
         }
         Ok(total)
     }
@@ -1832,7 +2053,7 @@ impl SkellyStore {
     pub fn vector_search(&self, query_vec: &[f32], model_id: &str, scope: Option<&str>, wants_tests: bool, limit: usize) -> Result<Vec<(String, f32)>> {
         let q8_path = self.vector_index_path();
         if q8_path.is_file()
-            && let Ok(idx) = crate::embeddings::QuantizedVectorIndex::load_from_file(&q8_path)
+            && let Ok(idx) = crate::embeddings::QuantizedVectorIndex::load_cached(&q8_path)
             && idx.model_id == model_id
             && idx.dims == query_vec.len()
         {
@@ -1979,8 +2200,16 @@ pub fn build_semantic_card(path: &str, syms: &str, ann_txt: &str) -> String {
 
 pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(400);
-    let langs = r.languages.iter().take(6).map(|(l, c)| format!("{l}:{c}")).collect::<Vec<_>>().join(", ");
-    let mut header = format!("SKELLYCODE {} [{}] mode={}\nstats: {} files, {} nodes, {} edges | langs: {langs}\n", r.project_id, r.scale_tier.as_str(), r.persistence_mode, r.file_count, r.node_count, r.edge_count);
+    let langs = r.languages.iter().take(6).map(|(l, c)| format!("{}:{c}", sanitize_inline_untrusted(l))).collect::<Vec<_>>().join(", ");
+    let mut header = format!(
+        "SKELLYCODE {} [{}] mode={}\nstats: {} files, {} nodes, {} edges | langs: {langs}\n",
+        sanitize_inline_untrusted(&r.project_id),
+        r.scale_tier.as_str(),
+        r.persistence_mode,
+        r.file_count,
+        r.node_count,
+        r.edge_count
+    );
     if r.annotated_count > 0 || !r.stale_annotations.is_empty() {
         let stale_cnt = r.stale_annotations.len();
         let active_cnt = r.annotated_count.saturating_sub(stale_cnt);
@@ -2065,14 +2294,14 @@ pub fn format_search_compact(query: &str, hits: &[SearchHit], token_budget: usiz
 
 pub fn format_traverse_compact(r: &TraverseReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(400);
-    let mut header = format!(
-        "TRAVERSE {} ({}) [{}]\n",
+    let mut header = String::from("TRAVERSE\n");
+    if r.has_uncertain_edges { header.push_str("! note: includes heuristic/dynamic edges (lower bound)\n"); }
+    let mut body = format!(
+        "root: {} ({}) [{}]\n",
         sanitize_inline_untrusted(&r.root_name),
         sanitize_inline_untrusted(&r.root_path),
         sanitize_inline_untrusted(&r.root_id)
     );
-    if r.has_uncertain_edges { header.push_str("! note: includes heuristic/dynamic edges (lower bound)\n"); }
-    let mut body = String::new();
     let mut shown = 0;
     for it in &r.items {
         let arrow = if it.direction == "out" { "->" } else { "<-" };
@@ -2176,7 +2405,7 @@ mod tests {
             ).unwrap();
         }
         let store = SkellyStore::open(&db).unwrap();
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("6"));
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("7"));
         assert_eq!(store.get_meta("parser_version").unwrap(), None);
         assert_eq!(store.file_count().unwrap(), 0);
         // Verify redundant idx_edges_src was dropped in schema v5
