@@ -103,3 +103,13 @@ Strict map-first, route-by-route dogfooding audit comparing SkellyCode's generat
 ## Round 6 (Inkview Round 2) — `/home/marmv/Dev/inkview` (Read-Only Target)
 
 **Result:** **0 discrepancies** across all 7 directory routes (`src/main.rs` -> `imports src/app/mod.rs` & `main` -> `calls run`; `src/canvas_widget.rs` free of `Type`/`ParentType` noise; `src/app/*` free of phantom `ext:import:adw` and bogus `AtomicU64::new`/`GestureDrag::new` calls; `src/canvas/decode.rs` imports `ext:import:resvg`; `bridge InkCanvas <-> ImageDocument` routes through real `render_canvas_snapshot -> ImageDocument::has_alpha` edges).
+
+---
+
+## Round 7 (Cross-Regression Verification Pass) — SkellyCode, Piano, Inkview (Commit `31083be`)
+
+**Scope:** Fresh cold-index verification pass on all 3 repositories using `./target/debug/skellycode` (commit `31083be`) with isolated `SKELLYCODE_CACHE_DIR` / `SKELLYCODE_DATA_DIR` to confirm that later fixes (P1, I1–I4) introduced zero regressions in earlier projects.
+
+- **Pass A — SkellyCode:** **0 regressions / 0 discrepancies** (`62 files, 978 nodes, 2616 edges`; `langs:` sum = 62; all 13 files in `crates/skellycode-core/src/` including `vault.rs`; real 1-based line numbers in `README.md:5`, `deny.toml:20`, `.github/workflows/ci.yml:11`; `Cargo.toml` dev-deps & `[target.<cfg>.dependencies]` (`libc`, `windows-sys`); `npm/cli/package.json` 6 platform packages + `skellycode.js`; `skellycode.js` `node:*` imports & `resolveBinary`; `test_ab_harness.py` -> `ab_harness.py`; `main.rs#main` env channels, macro calls, and `Harness::parse_many` preserved under I4; `setup.rs#resolve_harness_paths` env channels; `SkellyStore` -> `implements SeedResolver`; `SkellyCodeMcp` -> `implements ext:trait:ServerHandler`; `search` & `bridge` clean).
+- **Pass B — Piano (`/home/marmv/Dev/Piano`):** **0 regressions / 0 discrepancies** (`27 files, 268 nodes, 571 edges`; `langs:` sum = 27; zero bogus callable symbols `bracketLeft`/`attempts`/`perfectAttempts`/`fullSongs`/`midis`; `CoachSummaryModal.tsx` (`ACTION_LABEL`), `createMemoryStorage`, `package.json` scripts/deps, `src/App.tsx` imports, `search "PracticeEngine"`, and `bridge PianoInputManager <-> WebAudioPianoSynth` intact).
+- **Pass C — Inkview (`/home/marmv/Dev/inkview`):** **0 regressions / 0 discrepancies** (`32 files, 566 nodes, 1648 edges`; `langs:` sum = 32; `src/main.rs` -> `imports src/app/mod.rs` & `main` -> `calls run`; `src/canvas_widget.rs` free of `Type`/`ParentType`; `src/app/mod.rs` free of `ext:import:adw` and bogus `AtomicU64::new`/`GestureDrag::new` calls; `src/canvas/decode.rs` imports `ext:import:resvg`; `InkCanvas` implements edges, `search "ImageDocument"`, and `bridge InkCanvas <-> ImageDocument` intact).
