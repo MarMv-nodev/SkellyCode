@@ -49,6 +49,14 @@ jobs:
       - name: Run Clippy (deny all warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run optional feature tests (scip, http-mcp)
+        run: |
+          cargo test -p skellycode-parse --features scip --locked
+          cargo test -p skellycode-cli --features http-mcp,scip --locked
+
+      - name: Run Clippy on optional features (scip, http-mcp)
+        run: cargo clippy -p skellycode-cli -p skellycode-parse --all-targets --features skellycode-cli/http-mcp,skellycode-cli/scip,skellycode-parse/scip --locked -- -D warnings
+
       - name: Verify npm CLI launcher syntax
         run: node --check npm/cli/bin/skellycode.js
 

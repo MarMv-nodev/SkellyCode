@@ -1,5 +1,6 @@
 mod check;
 mod doctor;
+#[cfg(feature = "http-mcp")]
 mod http_mcp;
 mod mcp;
 mod ops;
@@ -54,30 +55,6 @@ enum ModelsAction {
 }
 
 #[derive(Debug, Subcommand)]
-enum SnapshotAction {
-    /// Export a compacted, immutable WAL-free SQLite snapshot (`VACUUM INTO`) with SHA-256 digest.
-    Export {
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long)]
-        root: Option<PathBuf>,
-    },
-    /// Import a CI prebuilt snapshot as read-only base (`ATTACH DATABASE`) beneath the local delta overlay.
-    Import {
-        file: PathBuf,
-        #[arg(long)]
-        sha256: Option<String>,
-        #[arg(long)]
-        root: Option<PathBuf>,
-    },
-    /// Show whether a CI base snapshot overlay is attached to the current workspace.
-    Status {
-        #[arg(long)]
-        root: Option<PathBuf>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
 enum VaultAction {
     /// Initialize or connect the personal private Git vault (reads SKELLYCODE_VAULT_REPO if omitted).
     Init { remote_url: Option<String> },
@@ -95,6 +72,7 @@ enum Commands {
         root: Option<PathBuf>,
     },
     /// Overlay compiler-exact SCIP protobuf intelligence (Confidence::ExactScip) onto the graph.
+    #[cfg(feature = "scip")]
     IngestScip {
         file: PathBuf,
         #[arg(long)]
@@ -192,11 +170,6 @@ enum Commands {
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Manage CI prebuilt snapshots and stacked SQLite local delta overlays.
-    Snapshot {
-        #[command(subcommand)]
-        action: SnapshotAction,
-    },
     /// Manage personal multi-machine/remote sync via a private companion Git repo (SkellyCode Vault).
     Vault {
         #[command(subcommand)]
@@ -216,6 +189,7 @@ enum Commands {
         allowed_roots: Vec<PathBuf>,
     },
     /// Run a secure MCP Streamable HTTP server (127.0.0.1 default, Host/Origin 403, ephemeral Bearer / OAuth 2.1 RS).
+    #[cfg(feature = "http-mcp")]
     Serve {
         #[arg(long, default_value_t = true)]
         http: bool,
@@ -329,6 +303,7 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 fn main() -> Result<()> {
     match Cli::parse().command {
         Commands::Index { root } => println!("{}", ops::run_index(root.as_deref())?),
+        #[cfg(feature = "scip")]
         Commands::IngestScip { file, root } => {
             println!("{}", ops::run_ingest_scip(root.as_deref(), &file)?)
         }
@@ -481,18 +456,6 @@ fn main() -> Result<()> {
             };
             println!("{}", ops::run_mode(root.as_deref(), mode)?);
         }
-        Commands::Snapshot { action } => match action {
-            SnapshotAction::Export { out, root } => {
-                println!("{}", ops::run_snapshot_export(root.as_deref(), &out)?)
-            }
-            SnapshotAction::Import { file, sha256, root } => println!(
-                "{}",
-                ops::run_snapshot_import(root.as_deref(), &file, sha256.as_deref())?
-            ),
-            SnapshotAction::Status { root } => {
-                println!("{}", ops::run_snapshot_status(root.as_deref())?)
-            }
-        },
         Commands::Vault { action } => {
             let vdir = default_vault_dir()?;
             match action {
@@ -583,6 +546,7 @@ fn main() -> Result<()> {
             }
             run_async(mcp::serve_stdio(root, allowed_roots))?;
         }
+        #[cfg(feature = "http-mcp")]
         Commands::Serve {
             http,
             host,

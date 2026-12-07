@@ -138,7 +138,7 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
             ));
             if id.vfs_mode != VfsMode::Standard {
                 out.push(format!(
-                    "[OK]   vfs: {} (VCS-driven incremental discovery; blind tree walk disabled)",
+                    "[OK]   sparse-checkout: {} (Git-driven incremental discovery; blind tree walk disabled)",
                     id.vfs_mode.as_str()
                 ));
             } else {

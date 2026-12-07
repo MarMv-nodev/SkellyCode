@@ -55,8 +55,7 @@ pub use sanitize::{
 };
 pub use store::{
     AnalyticsNodeLite, BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, GraphEdgeLite,
-    GraphNodeLite, SkellyStore, SnapshotInfo, SymbolCandidate, build_semantic_card,
-    resolve_db_encryption_key,
+    GraphNodeLite, SkellyStore, SymbolCandidate, build_semantic_card, resolve_db_encryption_key,
 };
 pub use vault::{
     MergeOutcome, VaultStatus, default_vault_dir, is_vault_initialized, merge_domain_markdown,
