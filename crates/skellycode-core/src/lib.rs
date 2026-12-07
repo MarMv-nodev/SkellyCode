@@ -1,6 +1,7 @@
 pub mod drift;
 pub mod embeddings;
 pub mod federation;
+pub mod format;
 pub mod fs_sec;
 pub mod identity;
 pub mod model;
@@ -25,6 +26,7 @@ pub use federation::{
     FederatedRepo, FederatedRepoSpec, FederatedWorkspace, WorkspaceManifest, federated_node_id,
     is_shared_federated_channel, parse_federated_node_id,
 };
+pub use format::{format_overview_compact, format_search_compact, format_traverse_compact};
 pub use fs_sec::{
     atomic_write, atomic_write_preserving_mode, atomic_write_private, create_dir_all_private,
     ensure_private_owned_dir, harden_file_mode_private, harden_sqlite_permissions,
@@ -54,7 +56,6 @@ pub use sanitize::{
 pub use store::{
     AnalyticsNodeLite, BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, GraphEdgeLite,
     GraphNodeLite, SkellyStore, SnapshotInfo, SymbolCandidate, build_semantic_card,
-    format_overview_compact, format_search_compact, format_traverse_compact,
     resolve_db_encryption_key,
 };
 pub use vault::{
