@@ -14,8 +14,6 @@ use ulid::Ulid;
 pub enum VfsMode {
     #[default]
     Standard,
-    EdenFs,
-    CitC,
     GitSparseCheckout,
 }
 
@@ -23,8 +21,6 @@ impl VfsMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Standard => "standard",
-            Self::EdenFs => "edenfs",
-            Self::CitC => "citc",
             Self::GitSparseCheckout => "git_sparse_checkout",
         }
     }
@@ -305,15 +301,9 @@ fn parse_git_config_summary(config_path: &Path) -> GitConfigSummary {
     out
 }
 
-/// Detects virtualized / sparse filesystems (Meta EdenFS, Google CitC, Microsoft Scalar / Git sparse-checkout)
+/// Detects Git sparse-checkout repositories (`core.sparseCheckout = true`)
 /// with 0 subprocesses before any directory walk is attempted.
 pub fn detect_vfs_mode(worktree_root: &Path, git_common_dir: Option<&Path>) -> VfsMode {
-    if worktree_root.join(".eden").exists() {
-        return VfsMode::EdenFs;
-    }
-    if worktree_root.join(".citc").exists() {
-        return VfsMode::CitC;
-    }
     if let Some(common) = git_common_dir
         && (parse_git_config_summary(&common.join("config")).sparse_checkout
             || parse_git_config_summary(&common.join("config.worktree")).sparse_checkout)
@@ -498,11 +488,7 @@ fn resolve_project_identity_impl(input_path: &Path, read_only: bool) -> Result<P
         (format!("dir--{wt_hash}"), "local_dir_hash")
     };
 
-    let vfs_mode = if worktree_root.join(".eden").exists() {
-        VfsMode::EdenFs
-    } else if worktree_root.join(".citc").exists() {
-        VfsMode::CitC
-    } else if git_cfg.sparse_checkout
+    let vfs_mode = if git_cfg.sparse_checkout
         || git_common_dir
             .as_ref()
             .is_some_and(|gc| parse_git_config_summary(&gc.join("config.worktree")).sparse_checkout)
@@ -952,19 +938,16 @@ mod tests {
     }
 
     #[test]
-    fn detect_vfs_mode_recognizes_eden_citc_and_git_sparse_checkout() {
+    fn detect_vfs_mode_recognizes_standard_and_git_sparse_checkout() {
         let tmp = tempfile::tempdir().unwrap();
         let std_dir = tmp.path().join("standard");
         fs::create_dir_all(&std_dir).unwrap();
         assert_eq!(detect_vfs_mode(&std_dir, None), VfsMode::Standard);
 
-        let eden = tmp.path().join("eden_repo");
-        fs::create_dir_all(eden.join(".eden")).unwrap();
-        assert_eq!(detect_vfs_mode(&eden, None), VfsMode::EdenFs);
-
-        let citc = tmp.path().join("citc_repo");
-        fs::create_dir_all(citc.join(".citc")).unwrap();
-        assert_eq!(detect_vfs_mode(&citc, None), VfsMode::CitC);
+        // Non-Git directories without sparse-checkout stay Standard.
+        let other = tmp.path().join("other_repo");
+        fs::create_dir_all(other.join(".eden")).unwrap();
+        assert_eq!(detect_vfs_mode(&other, None), VfsMode::Standard);
 
         let sparse = tmp.path().join("sparse_repo");
         fs::create_dir_all(sparse.join(".git")).unwrap();
