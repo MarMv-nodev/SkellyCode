@@ -13,6 +13,8 @@ pub struct ParsedCode {
     pub edges: Vec<EdgeRecord>,
     pub raw_imports: Vec<String>,
     pub raw_calls: Vec<(String, String)>,
+    pub raw_qualified_calls: Vec<String>,
+    pub raw_impls: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -136,7 +138,26 @@ fn has_rust_test_attr(node: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
-fn is_js_callable_value(val: Node<'_>) -> bool {
+fn is_js_callable_wrapper(callee: &str) -> bool {
+    let term = callee.rsplit(['.', ':']).next().unwrap_or(callee).trim();
+    matches!(
+        term,
+        "memo"
+            | "forwardRef"
+            | "lazy"
+            | "useCallback"
+            | "observer"
+            | "defineComponent"
+            | "defineStore"
+            | "debounce"
+            | "throttle"
+            | "curry"
+            | "createSelector"
+            | "connect"
+    ) || (term.starts_with("with") && term.as_bytes().get(4).is_some_and(u8::is_ascii_uppercase))
+}
+
+fn is_js_callable_value(val: Node<'_>, bytes: &[u8]) -> bool {
     let mut stack = vec![(val, 0u8)];
     while let Some((cur, depth)) = stack.pop() {
         if depth > 64 {
@@ -153,7 +174,13 @@ fn is_js_callable_value(val: Node<'_>) -> bool {
                 }
             }
             "call_expression" => {
-                if let Some(args) = cur.child_by_field_name("arguments") {
+                let callee = cur
+                    .child_by_field_name("function")
+                    .map(|n| txt(n, bytes))
+                    .unwrap_or("");
+                if is_js_callable_wrapper(callee)
+                    && let Some(args) = cur.child_by_field_name("arguments")
+                {
                     let mut c = args.walk();
                     for ch in args.named_children(&mut c) {
                         stack.push((ch, depth + 1));
@@ -409,17 +436,211 @@ fn classify_channel_call(term: &str, callee: &str) -> Option<(&'static str, Edge
         | "setmatrix" | "set_shader_param" | "bind_uniform" => {
             Some(("shader", EdgeKind::ReadsWrites))
         }
-        "getenv" | "var" | "env_var" if contains_env_ignore_case(callee) => {
+        "getenv" | "var" | "var_os" | "set_var" | "remove_var" | "env_var" | "lookupenv"
+        | "get"
+            if contains_env_ignore_case(callee) =>
+        {
             Some(("env", EdgeKind::ReadsWrites))
         }
         _ => None,
     }
 }
 
-fn extract_calls_and_channels(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx<'_>) {
+fn rust_base_ident(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if s.starts_with('\'')
+            && let Some((_, rest)) = s.split_once(' ')
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let no_gen = s.split('<').next().unwrap_or(s).trim();
+    no_gen.rsplit("::").next().unwrap_or(no_gen).trim()
+}
+
+fn is_rust_macro_call_noise(ident: &str) -> bool {
+    matches!(
+        ident,
+        "if" | "else"
+            | "while"
+            | "for"
+            | "loop"
+            | "match"
+            | "return"
+            | "let"
+            | "mut"
+            | "ref"
+            | "in"
+            | "as"
+            | "pub"
+            | "fn"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "mod"
+            | "use"
+            | "where"
+            | "async"
+            | "await"
+            | "move"
+            | "unsafe"
+            | "const"
+            | "static"
+            | "type"
+            | "true"
+            | "false"
+            | "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+    )
+}
+
+fn extract_env_member_or_subscript(curr: Node<'_>, caller_id: &str, ctx: &mut WalkCtx<'_>) {
+    match curr.kind() {
+        "member_expression"
+            if matches!(
+                ctx.lang,
+                CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx
+            ) =>
+        {
+            if let (Some(obj), Some(prop)) = (
+                curr.child_by_field_name("object"),
+                curr.child_by_field_name("property"),
+            ) {
+                let obj_t = txt(obj, ctx.bytes).trim();
+                if matches!(obj_t, "process.env" | "import.meta.env")
+                    && prop.kind() == "property_identifier"
+                {
+                    let key = txt(prop, ctx.bytes).trim();
+                    if !key.is_empty()
+                        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        emit_data_channel(ctx, caller_id, "env", key, EdgeKind::ReadsWrites);
+                    }
+                }
+            }
+        }
+        "subscript_expression" | "subscript" => {
+            let obj = curr
+                .child_by_field_name("object")
+                .or_else(|| curr.child_by_field_name("value"));
+            let idx = curr
+                .child_by_field_name("index")
+                .or_else(|| curr.child_by_field_name("subscript"));
+            if let (Some(o), Some(ix)) = (obj, idx)
+                && contains_env_ignore_case(txt(o, ctx.bytes))
+                && let Some(key) = first_string_literal(ix, ctx.bytes)
+            {
+                emit_data_channel(ctx, caller_id, "env", &key, EdgeKind::ReadsWrites);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn qualify_static_call(callee: &str, term: &str, enclosing_type: Option<&str>) -> Option<String> {
+    if !callee.contains("::") {
+        return None;
+    }
+    let trimmed = callee.trim();
+    let before_term = trimmed.strip_suffix(term)?.trim_end();
+    let before_sep = before_term.strip_suffix("::")?.trim_end();
+    let raw_qual = before_sep.rsplit("::").next()?.trim();
+    let qual_no_gen = raw_qual.split('<').next().unwrap_or(raw_qual).trim();
+    let qual = if qual_no_gen == "Self" {
+        enclosing_type?
+    } else {
+        qual_no_gen
+    };
+    if qual.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && qual.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(format!("{qual}::{term}"))
+    } else {
+        None
+    }
+}
+
+fn record_rust_qualified_path(callee: &str, ctx: &mut WalkCtx<'_>) {
+    if ctx.lang != CodeLang::Rust
+        || !callee.contains("::")
+        || callee.contains('.')
+        || callee.contains('(')
+    {
+        return;
+    }
+    let clean = callee.trim().trim_start_matches("::");
+    let first = clean.split("::").next().unwrap_or("");
+    if first.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) && first != "self" {
+        ctx.result.raw_qualified_calls.push(clean.to_string());
+    }
+}
+
+fn extract_single_call<'a>(
+    curr: Node<'a>,
+    caller_id: &str,
+    enclosing_type: Option<&str>,
+    seen: &mut HashSet<String>,
+    ctx: &mut WalkCtx<'a>,
+) {
+    let callee = curr
+        .child_by_field_name("function")
+        .or_else(|| curr.child_by_field_name("name"))
+        .or_else(|| curr.child_by_field_name("method"))
+        .map(|n| txt(n, ctx.bytes))
+        .unwrap_or("");
+    record_rust_qualified_path(callee, ctx);
+    let term = callee
+        .rsplit([':', '.', ' ', '>'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if term.len() >= 2
+        && term != "require"
+        && term
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        let call_key =
+            qualify_static_call(callee, term, enclosing_type).unwrap_or_else(|| term.to_string());
+        if seen.insert(call_key.clone()) {
+            ctx.result.raw_calls.push((caller_id.into(), call_key));
+        }
+    }
+    if let Some((pfx, ek)) = classify_channel_call(term, callee) {
+        let args = curr.child_by_field_name("arguments").unwrap_or(curr);
+        if let Some(topic) = first_string_literal(args, ctx.bytes) {
+            emit_data_channel(ctx, caller_id, pfx, &topic, ek);
+        }
+    }
+}
+
+fn extract_calls_and_channels<'a>(
+    node: Node<'a>,
+    caller_id: &str,
+    enclosing_type: Option<&str>,
+    ctx: &mut WalkCtx<'a>,
+) {
     let mut stack = Vec::with_capacity(32);
     stack.push(node);
-    let mut seen: HashSet<&str> = HashSet::with_capacity(8);
+    let mut seen: HashSet<String> = HashSet::with_capacity(8);
     while let Some(curr) = stack.pop() {
         if matches!(
             curr.kind(),
@@ -431,31 +652,56 @@ fn extract_calls_and_channels(node: Node<'_>, caller_id: &str, ctx: &mut WalkCtx
                 | "function_call_expression"
                 | "member_call_expression"
         ) {
-            let callee = curr
-                .child_by_field_name("function")
-                .or_else(|| curr.child_by_field_name("name"))
-                .or_else(|| curr.child_by_field_name("method"))
-                .map(|n| txt(n, ctx.bytes))
-                .unwrap_or("");
-            let term = callee
-                .rsplit([':', '.', ' ', '>'])
-                .next()
-                .unwrap_or("")
-                .trim();
-            if term.len() >= 2
-                && term
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                && seen.insert(term)
-            {
-                ctx.result.raw_calls.push((caller_id.into(), term.into()));
-            }
-            if let Some((pfx, ek)) = classify_channel_call(term, callee) {
-                let args = curr.child_by_field_name("arguments").unwrap_or(curr);
-                if let Some(topic) = first_string_literal(args, ctx.bytes) {
+            extract_single_call(curr, caller_id, enclosing_type, &mut seen, ctx);
+        } else if ctx.lang == CodeLang::Rust && curr.kind() == "token_tree" {
+            let mut tc = curr.walk();
+            let children: Vec<Node<'a>> = curr.children(&mut tc).collect();
+            for i in 0..children.len() {
+                if children[i].kind() != "identifier" {
+                    continue;
+                }
+                let Some(next) = children.get(i + 1) else {
+                    continue;
+                };
+                if next.kind() != "token_tree" || !txt(*next, ctx.bytes).starts_with('(') {
+                    continue;
+                }
+                let term = txt(children[i], ctx.bytes);
+                let mut qual_start = i;
+                while qual_start >= 2
+                    && txt(children[qual_start - 1], ctx.bytes) == "::"
+                    && children[qual_start - 2].kind() == "identifier"
+                {
+                    qual_start -= 2;
+                }
+                let callee = if qual_start < i {
+                    let mut q = String::new();
+                    for ch in &children[qual_start..=i] {
+                        q.push_str(txt(*ch, ctx.bytes));
+                    }
+                    q
+                } else {
+                    term.to_string()
+                };
+                record_rust_qualified_path(&callee, ctx);
+                if term.len() >= 2
+                    && !is_rust_macro_call_noise(term)
+                    && term.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let call_key = qualify_static_call(&callee, term, enclosing_type)
+                        .unwrap_or_else(|| term.to_string());
+                    if seen.insert(call_key.clone()) {
+                        ctx.result.raw_calls.push((caller_id.into(), call_key));
+                    }
+                }
+                if let Some((pfx, ek)) = classify_channel_call(term, &callee)
+                    && let Some(topic) = first_string_literal(*next, ctx.bytes)
+                {
                     emit_data_channel(ctx, caller_id, pfx, &topic, ek);
                 }
             }
+        } else {
+            extract_env_member_or_subscript(curr, caller_id, ctx);
         }
         let mut c = curr.walk();
         stack.extend(curr.children(&mut c));
@@ -549,6 +795,7 @@ fn walk_node<'a>(
     let mut stack: Vec<(Node<'a>, Option<&'a str>, bool)> = Vec::with_capacity(64);
     stack.push((root, init_scope, init_test));
     let mut child_buf: Vec<Node<'a>> = Vec::with_capacity(16);
+    let mut top_seen: HashSet<String> = HashSet::new();
 
     while let Some((node, parent_scope, in_test)) = stack.pop() {
         let kind = node.kind();
@@ -562,6 +809,14 @@ fn walk_node<'a>(
             CodeLang::JavaScript | CodeLang::TypeScript | CodeLang::Tsx => {
                 kind == "import_statement"
                     || (kind == "export_statement" && node.child_by_field_name("source").is_some())
+                    || (kind == "call_expression"
+                        && node.child_by_field_name("function").is_some_and(|f| {
+                            matches!(txt(f, ctx.bytes).trim(), "require" | "import")
+                        })
+                        && node
+                            .child_by_field_name("arguments")
+                            .and_then(|a| first_string_literal(a, ctx.bytes))
+                            .is_some())
             }
             CodeLang::Bash => {
                 kind == "command" && txt(node, ctx.bytes).trim_start().starts_with("source ")
@@ -618,19 +873,17 @@ fn walk_node<'a>(
         if ctx.lang == CodeLang::Rust && kind == "impl_item" {
             let ty = node
                 .child_by_field_name("type")
-                .map(|n| txt(n, ctx.bytes).trim());
+                .map(|n| rust_base_ident(txt(n, ctx.bytes)))
+                .filter(|s| !s.is_empty());
             if let (Some(tr), Some(ty_s)) = (
                 node.child_by_field_name("trait")
-                    .map(|n| txt(n, ctx.bytes).trim()),
+                    .map(|n| rust_base_ident(txt(n, ctx.bytes)))
+                    .filter(|s| !s.is_empty()),
                 ty,
             ) {
-                ctx.result.edges.push(EdgeRecord::new(
-                    format!("sym:{}#{ty_s}", ctx.rel_path),
-                    format!("ext:trait:{tr}"),
-                    EdgeKind::Implements,
-                    Confidence::ResolvedAst,
-                    format!("impl {tr} for {ty_s}"),
-                ));
+                ctx.result
+                    .raw_impls
+                    .push((ty_s.to_string(), tr.to_string()));
             }
             let next = ty.or(parent_scope);
             let mut c = node.walk();
@@ -652,7 +905,7 @@ fn walk_node<'a>(
                 node.child_by_field_name("value"),
             )
             && name_n.kind() == "identifier"
-            && is_js_callable_value(val_n)
+            && is_js_callable_value(val_n, ctx.bytes)
         {
             let name = txt(name_n, ctx.bytes).trim();
             if !name.is_empty() {
@@ -706,12 +959,13 @@ fn walk_node<'a>(
                     Confidence::ResolvedAst,
                     "",
                 ));
-                extract_calls_and_channels(val_n, &sym_id, ctx);
+                extract_calls_and_channels(val_n, &sym_id, parent_scope, ctx);
                 continue;
             }
         }
 
-        if let Some(nk) = classify_symbol(ctx.lang, kind)
+        if !(ctx.lang == CodeLang::Rust && kind == "type_item" && parent_scope.is_some())
+            && let Some(nk) = classify_symbol(ctx.lang, kind)
             && let Some(name) = child_name(node, ctx.bytes)
         {
             let (start_line, end_line) = (
@@ -771,7 +1025,7 @@ fn walk_node<'a>(
                 "",
             ));
             if nk == NodeKind::Callable {
-                extract_calls_and_channels(node, &sym_id, ctx);
+                extract_calls_and_channels(node, &sym_id, parent_scope, ctx);
                 continue;
             }
             let mut c = node.walk();
@@ -781,6 +1035,23 @@ fn walk_node<'a>(
                 stack.push((ch, Some(name), is_test));
             }
             continue;
+        }
+
+        if !is_import
+            && matches!(
+                kind,
+                "call_expression"
+                    | "call"
+                    | "command"
+                    | "invocation_expression"
+                    | "method_invocation"
+                    | "function_call_expression"
+                    | "member_call_expression"
+            )
+        {
+            extract_single_call(node, ctx.file_id, parent_scope, &mut top_seen, ctx);
+        } else {
+            extract_env_member_or_subscript(node, ctx.file_id, ctx);
         }
 
         let mut c = node.walk();

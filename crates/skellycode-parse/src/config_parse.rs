@@ -6,6 +6,7 @@ use skellycode_core::{
     Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, redact_sensitive,
     sanitize_untrusted_text,
 };
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 #[derive(Default)]
@@ -13,6 +14,179 @@ pub struct ParsedConfig {
     pub nodes: Vec<NodeRecord>,
     pub edges: Vec<EdgeRecord>,
     pub cargo_deps: Vec<CargoDepRaw>,
+    pub npm_deps: Vec<(String, String)>,
+    pub file_refs: Vec<(String, String)>,
+}
+
+struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut starts = vec![0usize];
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        Self { starts }
+    }
+
+    fn line_of_byte(&self, off: usize) -> u32 {
+        let idx = self.starts.partition_point(|&s| s <= off);
+        idx.max(1) as u32
+    }
+}
+
+fn find_toml_section_line(source: &str, key: &str) -> u32 {
+    let header_single = format!("[{key}]");
+    let header_array = format!("[[{key}]]");
+    let header_prefix = format!("[{key}.");
+    for (idx, raw_line) in source.lines().enumerate() {
+        let t = raw_line.trim();
+        if t == header_single
+            || t == header_array
+            || t.starts_with(&header_prefix)
+            || t.strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        {
+            return (idx + 1) as u32;
+        }
+    }
+    1
+}
+
+fn find_json_key_lines(source: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let bytes = source.as_bytes();
+    let (mut i, n) = (0usize, bytes.len());
+    let mut depth: i32 = 0;
+    let mut line: u32 = 1;
+    let mut in_scripts = false;
+    while i < n {
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 2 {
+                    in_scripts = false;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let key_line = line;
+                i += 1;
+                let start = i;
+                while i < n {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(n);
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                let key_str = &source[start..i.min(n)];
+                if i < n && bytes[i] == b'"' {
+                    i += 1;
+                }
+                let mut j = i;
+                while j < n && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b':' {
+                    if depth == 1 {
+                        map.entry(key_str.to_string()).or_insert(key_line);
+                        in_scripts = key_str == "scripts";
+                    } else if depth == 2 && in_scripts {
+                        map.entry(format!("script:{key_str}")).or_insert(key_line);
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    map
+}
+
+fn find_yaml_key_lines(source: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let mut cur_parent: Option<&str> = None;
+    let mut parent_sub_indent: Option<usize> = None;
+    for (idx, raw_line) in source.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if indent == 0 {
+            cur_parent = None;
+            parent_sub_indent = None;
+            if let Some((k, _)) = trimmed.split_once(':') {
+                let key = k.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !key.is_empty() {
+                    map.entry(key.to_string()).or_insert((idx + 1) as u32);
+                    if matches!(key, "jobs" | "services") {
+                        cur_parent = Some(if key == "jobs" { "jobs" } else { "services" });
+                    }
+                }
+            }
+        } else if let Some(parent) = cur_parent {
+            let target_indent = *parent_sub_indent.get_or_insert(indent);
+            if indent == target_indent
+                && let Some((k, _)) = trimmed.split_once(':')
+            {
+                let sk = k.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !sk.is_empty() {
+                    map.entry(format!("{parent}:{sk}"))
+                        .or_insert((idx + 1) as u32);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn collect_cargo_deps_table(tbl: &toml::Table, file_id: &str, out: &mut ParsedConfig) {
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(deps) = tbl.get(section).and_then(|v| v.as_table()) {
+            for (dep, spec) in deps {
+                let path = spec.get("path").and_then(|p| p.as_str()).map(String::from);
+                let workspace = spec
+                    .get("workspace")
+                    .and_then(|w| w.as_bool())
+                    .unwrap_or(false);
+                if path.is_some() || workspace {
+                    out.cargo_deps.push(CargoDepRaw {
+                        dep_name: dep.clone(),
+                        path,
+                        workspace,
+                        section: section.into(),
+                    });
+                } else {
+                    out.edges.push(EdgeRecord::new(
+                        file_id,
+                        format!("ext:crate:{dep}"),
+                        EdgeKind::Imports,
+                        Confidence::ResolvedAst,
+                        format!("cargo {section} {dep}"),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Guards against YAML alias-expansion ("Billion Laughs") DoS before invoking `serde_yaml_ng`.
@@ -47,8 +221,9 @@ pub fn parse_config_file(
 ) -> ParsedConfig {
     let mut out = ParsedConfig::default();
     let file_id = format!("file:{rel_path}");
-    let push_chan =
-        |out: &mut ParsedConfig, lang_s: &str, name: &str, sig: &str, kind: EdgeKind| {
+    let lines = LineIndex::new(source);
+    let push_chan_at =
+        |out: &mut ParsedConfig, lang_s: &str, name: &str, sig: &str, kind: EdgeKind, line: u32| {
             let clean_name = sanitize_untrusted_text(&redact_sensitive(name));
             let id = format!("chan:{rel_path}#{clean_name}");
             let mut n = NodeRecord::simple(
@@ -61,6 +236,8 @@ pub fn parse_config_file(
                 0.7,
                 subsystem,
             );
+            n.start_line = line.max(1);
+            n.end_line = line.max(1);
             let bounded: String = sig.chars().take(4096).collect();
             n.signature = sanitize_untrusted_text(&redact_sensitive(&bounded))
                 .chars()
@@ -74,6 +251,10 @@ pub fn parse_config_file(
                 Confidence::ResolvedAst,
                 "",
             ));
+        };
+    let push_chan =
+        |out: &mut ParsedConfig, lang_s: &str, name: &str, sig: &str, kind: EdgeKind| {
+            push_chan_at(out, lang_s, name, sig, kind, 1);
         };
 
     let push_idl = |out: &mut ParsedConfig,
@@ -117,13 +298,34 @@ pub fn parse_config_file(
                     .and_then(|v| v.get("name"))
                     .and_then(|v| v.as_str())
                 {
-                    push_chan(
+                    let pkg_line = find_toml_section_line(source, "package");
+                    push_chan_at(
                         &mut out,
                         "cargo_toml",
                         &format!("crate:{name}"),
                         &format!("cargo package {name}"),
                         EdgeKind::Configures,
+                        pkg_line,
                     );
+                    let lib_path = val
+                        .get("lib")
+                        .and_then(|v| v.get("path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("src/lib.rs");
+                    out.file_refs
+                        .push((lib_path.to_string(), "cargo target".into()));
+                    out.file_refs
+                        .push(("src/main.rs".into(), "cargo target".into()));
+                    if let Some(bins) = val.get("bin").and_then(|v| v.as_array()) {
+                        for b in bins {
+                            if let Some(p) = b.get("path").and_then(|v| v.as_str()) {
+                                out.file_refs.push((p.to_string(), "cargo target".into()));
+                            } else if let Some(bn) = b.get("name").and_then(|v| v.as_str()) {
+                                out.file_refs
+                                    .push((format!("src/bin/{bn}.rs"), "cargo target".into()));
+                            }
+                        }
+                    }
                 }
                 if let Some(members) = val
                     .get("workspace")
@@ -140,30 +342,11 @@ pub fn parse_config_file(
                         ));
                     }
                 }
-                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                    if let Some(deps) = val.get(section).and_then(|v| v.as_table()) {
-                        for (dep, spec) in deps {
-                            let path = spec.get("path").and_then(|p| p.as_str()).map(String::from);
-                            let workspace = spec
-                                .get("workspace")
-                                .and_then(|w| w.as_bool())
-                                .unwrap_or(false);
-                            if path.is_some() || workspace {
-                                out.cargo_deps.push(CargoDepRaw {
-                                    dep_name: dep.clone(),
-                                    path,
-                                    workspace,
-                                    section: section.into(),
-                                });
-                            } else {
-                                out.edges.push(EdgeRecord::new(
-                                    &file_id,
-                                    format!("ext:crate:{dep}"),
-                                    EdgeKind::Imports,
-                                    Confidence::ResolvedAst,
-                                    format!("cargo {section} {dep}"),
-                                ));
-                            }
+                collect_cargo_deps_table(&val, &file_id, &mut out);
+                if let Some(targets) = val.get("target").and_then(|v| v.as_table()) {
+                    for t_val in targets.values() {
+                        if let Some(t_tbl) = t_val.as_table() {
+                            collect_cargo_deps_table(t_tbl, &file_id, &mut out);
                         }
                     }
                 }
@@ -171,36 +354,53 @@ pub fn parse_config_file(
         }
         ConfigLang::PackageJson => {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(source) {
+                let key_lines = find_json_key_lines(source);
                 if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
-                    push_chan(
+                    push_chan_at(
                         &mut out,
                         "package_json",
                         &format!("npm:{name}"),
                         &format!("npm package {name}"),
                         EdgeKind::Configures,
+                        key_lines.get("name").copied().unwrap_or(1),
                     );
                 }
                 if let Some(scripts) = val.get("scripts").and_then(|v| v.as_object()) {
                     for (k, v) in scripts.iter().take(16) {
-                        push_chan(
+                        push_chan_at(
                             &mut out,
                             "package_json",
                             &format!("script:{k}"),
                             v.as_str().unwrap_or(""),
                             EdgeKind::Configures,
+                            key_lines.get(&format!("script:{k}")).copied().unwrap_or(1),
                         );
                     }
                 }
-                for key in ["dependencies", "devDependencies"] {
+                for key in ["main", "module"] {
+                    if let Some(entry) = val.get(key).and_then(|v| v.as_str()) {
+                        out.file_refs
+                            .push((entry.to_string(), "npm entrypoint".into()));
+                    }
+                }
+                if let Some(bin) = val.get("bin") {
+                    if let Some(s) = bin.as_str() {
+                        out.file_refs.push((s.to_string(), "npm bin".into()));
+                    } else if let Some(obj) = bin.as_object() {
+                        for v in obj.values().filter_map(|v| v.as_str()) {
+                            out.file_refs.push((v.to_string(), "npm bin".into()));
+                        }
+                    }
+                }
+                for key in [
+                    "dependencies",
+                    "devDependencies",
+                    "optionalDependencies",
+                    "peerDependencies",
+                ] {
                     if let Some(deps) = val.get(key).and_then(|v| v.as_object()) {
                         for dep in deps.keys().take(40) {
-                            out.edges.push(EdgeRecord::new(
-                                &file_id,
-                                format!("ext:npm:{dep}"),
-                                EdgeKind::Imports,
-                                Confidence::ResolvedAst,
-                                key,
-                            ));
+                            out.npm_deps.push((key.to_string(), dep.clone()));
                         }
                     }
                 }
@@ -209,7 +409,15 @@ pub fn parse_config_file(
         ConfigLang::Toml => {
             if let Ok(tbl) = toml::from_str::<toml::Table>(source) {
                 for k in tbl.keys().take(16) {
-                    push_chan(&mut out, "toml", k, &format!("[{k}]"), EdgeKind::Configures);
+                    let ln = find_toml_section_line(source, k);
+                    push_chan_at(
+                        &mut out,
+                        "toml",
+                        k,
+                        &format!("[{k}]"),
+                        EdgeKind::Configures,
+                        ln,
+                    );
                 }
             }
         }
@@ -217,18 +425,20 @@ pub fn parse_config_file(
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(source)
                 && let Some(obj) = val.as_object()
             {
+                let key_lines = find_json_key_lines(source);
                 if (obj.contains_key("openapi") || obj.contains_key("swagger"))
                     && obj.contains_key("paths")
                 {
                     extract_openapi_json(obj, &mut out, &push_idl);
                 }
                 for k in obj.keys().take(16) {
-                    push_chan(
+                    push_chan_at(
                         &mut out,
                         "json",
                         k,
                         &format!("json key \"{k}\""),
                         EdgeKind::Configures,
+                        key_lines.get(k).copied().unwrap_or(1),
                     );
                 }
             }
@@ -238,6 +448,7 @@ pub fn parse_config_file(
                 && let Ok(val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(source)
                 && let Some(map) = val.as_mapping()
             {
+                let key_lines = find_yaml_key_lines(source);
                 let is_openapi = (map.contains_key("openapi") || map.contains_key("swagger"))
                     && map.contains_key("paths");
                 if is_openapi {
@@ -245,23 +456,26 @@ pub fn parse_config_file(
                 }
                 for (k, v) in map.iter().take(16) {
                     let Some(key) = k.as_str() else { continue };
-                    push_chan(
+                    push_chan_at(
                         &mut out,
                         "yaml",
                         key,
                         &format!("yaml section {key}"),
                         EdgeKind::Configures,
+                        key_lines.get(key).copied().unwrap_or(1),
                     );
                     if matches!(key, "services" | "jobs")
                         && let Some(sub) = v.as_mapping()
                     {
                         for sk in sub.keys().take(20).filter_map(|s| s.as_str()) {
-                            push_chan(
+                            let full_k = format!("{key}:{sk}");
+                            push_chan_at(
                                 &mut out,
                                 "yaml",
-                                &format!("{key}:{sk}"),
+                                &full_k,
                                 &format!("{key}.{sk}"),
                                 EdgeKind::Configures,
+                                key_lines.get(&full_k).copied().unwrap_or(1),
                             );
                         }
                     }
@@ -278,14 +492,16 @@ pub fn parse_config_file(
                         .and_then(|r| r.find("\n---\n").map(|e| &r[e + 5..]))
                 })
                 .unwrap_or(source);
-            let (mut in_h, mut cur, mut cnt) = (false, String::new(), 0);
-            for ev in Parser::new(body) {
+            let fm_offset = source.len().saturating_sub(body.len());
+            let (mut in_h, mut h_line, mut cur, mut cnt) = (false, 1u32, String::new(), 0);
+            for (ev, range) in Parser::new(body).into_offset_iter() {
                 match ev {
                     Event::Start(Tag::Heading {
                         level: HeadingLevel::H1 | HeadingLevel::H2,
                         ..
                     }) => {
                         in_h = true;
+                        h_line = lines.line_of_byte(fm_offset + range.start);
                         cur.clear();
                     }
                     Event::Text(t) | Event::Code(t) if in_h => cur.push_str(&t),
@@ -293,12 +509,13 @@ pub fn parse_config_file(
                         in_h = false;
                         let h = cur.trim();
                         if !h.is_empty() && cnt < 12 {
-                            push_chan(
+                            push_chan_at(
                                 &mut out,
                                 "markdown",
                                 h,
                                 &format!("doc heading: {h}"),
                                 EdgeKind::Contains,
+                                h_line,
                             );
                             cnt += 1;
                         }
@@ -308,19 +525,21 @@ pub fn parse_config_file(
             }
         }
         ConfigLang::Dockerfile => {
-            for line in source.lines().map(str::trim) {
+            for (idx, raw_line) in source.lines().enumerate() {
+                let line = raw_line.trim();
                 let u = line.to_ascii_uppercase();
                 if ["FROM ", "EXPOSE ", "ENTRYPOINT ", "CMD "]
                     .iter()
                     .any(|p| u.starts_with(p))
                 {
                     let key = line.split_whitespace().next().unwrap_or("DOCKER");
-                    push_chan(
+                    push_chan_at(
                         &mut out,
                         "dockerfile",
                         &format!("{key}:{}", line[key.len()..].trim()),
                         line,
                         EdgeKind::Configures,
+                        (idx + 1) as u32,
                     );
                 }
             }
@@ -848,6 +1067,7 @@ fn parse_shader(
             ));
         }
     }
+    let lines = LineIndex::new(source);
     for cap in re_fn.captures_iter(source) {
         let name = &cap[1];
         let id = format!("sym:{rel_path}#{name}");
@@ -861,6 +1081,9 @@ fn parse_shader(
             0.7,
             subsystem,
         );
+        let ln = lines.line_of_byte(cap.get(0).map_or(0, |m| m.start()));
+        n.start_line = ln;
+        n.end_line = ln;
         n.signature = cap[0].trim().into();
         out.nodes.push(n);
         out.edges.push(EdgeRecord::new(

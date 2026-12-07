@@ -2,9 +2,7 @@
 /target/
 **/*.rs.bk
 
-# Viewer frontend build artifacts
-/viewer/node_modules/
-/viewer/dist/
+# Node / npm
 npm-debug.log*
 
 # Python bytecode (benchmarks harness)
@@ -19,7 +17,6 @@ __pycache__/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
-view.html
 
 # Secrets and local environment files
 .env
@@ -40,3 +37,4 @@ Thumbs.db
 # Internal agent living docs (local only)
 /docs/CONTEXTO.md
 /docs/PLAN.md
+/docs/DOGFOODING.md

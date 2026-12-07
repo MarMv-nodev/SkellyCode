@@ -21,7 +21,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "8";
+pub const PARSER_VERSION: &str = "10";
 
 fn normalize_idl_token(raw: &str) -> String {
     raw.chars()
@@ -94,7 +94,11 @@ struct ParsedBundle {
     edges: Vec<EdgeRecord>,
     raw_imports: Vec<String>,
     raw_calls: Vec<(String, String)>,
+    raw_qualified_calls: Vec<String>,
+    raw_impls: Vec<(String, String)>,
     cargo_deps: Vec<CargoDepRaw>,
+    npm_deps: Vec<(String, String)>,
+    file_refs: Vec<(String, String)>,
 }
 
 /// Default pre-read denylist for sensitive credential/key files (executed BEFORE opening or reading bytes).
@@ -324,8 +328,27 @@ fn parse_one(
     );
     fnode.end_line = line_count.max(1);
     fnode.is_test = is_test_entity(&df.rel_path, "file", "");
-    let (mut nodes, mut edges, mut raw_imports, mut raw_calls, mut cargo_deps) =
-        (vec![fnode], Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (
+        mut nodes,
+        mut edges,
+        mut raw_imports,
+        mut raw_calls,
+        mut raw_qualified_calls,
+        mut raw_impls,
+        mut cargo_deps,
+        mut npm_deps,
+        mut file_refs,
+    ) = (
+        vec![fnode],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
 
     match df.category {
         FileCategory::Code(cl) => {
@@ -334,12 +357,16 @@ fn parse_one(
             edges.extend(p.edges);
             raw_imports = p.raw_imports;
             raw_calls = p.raw_calls;
+            raw_qualified_calls = p.raw_qualified_calls;
+            raw_impls = p.raw_impls;
         }
         FileCategory::Config(cfg) => {
             let p = parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
             nodes.extend(p.nodes);
             edges.extend(p.edges);
             cargo_deps = p.cargo_deps;
+            npm_deps = p.npm_deps;
+            file_refs = p.file_refs;
         }
     }
     Some(ParsedBundle {
@@ -356,7 +383,11 @@ fn parse_one(
         edges,
         raw_imports,
         raw_calls,
+        raw_qualified_calls,
+        raw_impls,
         cargo_deps,
+        npm_deps,
+        file_refs,
     })
 }
 
@@ -374,15 +405,10 @@ fn resolve_bundle(
     for dep in &b.cargo_deps {
         let meta = format!("cargo {} {}", dep.section, dep.dep_name);
         if let Some(target) = resolver.resolve_cargo_dep(&b.file.path, dep) {
-            let ek = if dep.section == "dev-dependencies" {
-                EdgeKind::Configures
-            } else {
-                EdgeKind::Imports
-            };
             edges.push(EdgeRecord::new(
                 &file_id,
                 format!("file:{target}"),
-                ek,
+                EdgeKind::Imports,
                 Confidence::ResolvedAst,
                 meta,
             ));
@@ -396,18 +422,67 @@ fn resolve_bundle(
             ));
         }
     }
+    for (section, dep) in &b.npm_deps {
+        if let Some(target) = resolver.resolve_npm_dep(dep) {
+            edges.push(EdgeRecord::new(
+                &file_id,
+                format!("file:{target}"),
+                EdgeKind::Imports,
+                Confidence::ResolvedAst,
+                section,
+            ));
+        } else {
+            edges.push(EdgeRecord::new(
+                &file_id,
+                format!("ext:npm:{dep}"),
+                EdgeKind::Imports,
+                Confidence::ResolvedAst,
+                section,
+            ));
+        }
+    }
+    for (target_rel, label) in &b.file_refs {
+        if let Some(target) = resolver.resolve_config_file_ref(&b.file.path, target_rel) {
+            edges.push(EdgeRecord::new(
+                &file_id,
+                format!("file:{target}"),
+                EdgeKind::Configures,
+                Confidence::ResolvedAst,
+                label,
+            ));
+        }
+    }
     let mut resolved_targets: Vec<String> = Vec::new();
+    let rust_aliases = if b.file.language == "rust" {
+        crate::resolver::collect_rust_use_aliases(&b.raw_imports)
+    } else {
+        HashMap::new()
+    };
+    let mut seen_ext: HashSet<String> = HashSet::new();
     for imp in &b.raw_imports {
         let res = resolver.resolve_import(&b.file.path, &b.file.language, imp);
         if res.is_empty() {
             for ext in resolver.external_import_targets(&b.file.language, imp) {
-                edges.push(EdgeRecord::new(
-                    &file_id,
-                    format!("ext:import:{ext}"),
-                    EdgeKind::Imports,
-                    Confidence::ResolvedAst,
-                    "",
-                ));
+                let canon = if b.file.language == "rust" {
+                    let mapped = rust_aliases.get(&ext).cloned().unwrap_or(ext);
+                    if matches!(mapped.as_str(), "crate" | "super" | "self" | "*")
+                        || resolver.is_internal_rust_crate(&mapped)
+                    {
+                        continue;
+                    }
+                    mapped
+                } else {
+                    ext
+                };
+                if seen_ext.insert(canon.clone()) {
+                    edges.push(EdgeRecord::new(
+                        &file_id,
+                        format!("ext:import:{canon}"),
+                        EdgeKind::Imports,
+                        Confidence::ResolvedAst,
+                        "",
+                    ));
+                }
             }
         } else {
             let meta: String = imp.chars().take(80).collect();
@@ -420,6 +495,33 @@ fn resolve_bundle(
                     &meta,
                 ));
                 resolved_targets.push(t);
+            }
+        }
+    }
+    for q in &b.raw_qualified_calls {
+        let (q_res, q_ext) = resolver.resolve_rust_qualified_path(&b.file.path, q);
+        for (t, conf) in q_res {
+            if !resolved_targets.contains(&t) {
+                edges.push(EdgeRecord::new(
+                    &file_id,
+                    format!("file:{t}"),
+                    EdgeKind::Imports,
+                    conf,
+                    q,
+                ));
+                resolved_targets.push(t);
+            }
+        }
+        if let Some(ext_crate) = q_ext {
+            let canon = rust_aliases.get(&ext_crate).cloned().unwrap_or(ext_crate);
+            if !resolver.is_internal_rust_crate(&canon) && seen_ext.insert(canon.clone()) {
+                edges.push(EdgeRecord::new(
+                    &file_id,
+                    format!("ext:import:{canon}"),
+                    EdgeKind::Imports,
+                    Confidence::ResolvedAst,
+                    "",
+                ));
             }
         }
     }
@@ -465,6 +567,46 @@ fn resolve_bundle(
                     ));
                 }
             }
+        }
+    }
+    for (ty_name, tr_name) in &b.raw_impls {
+        if let Some(src_id) = symbol_candidates.get(ty_name).and_then(|c| {
+            resolver.resolve_call(
+                "",
+                &b.file.path,
+                &b.file.language,
+                &b.subsystem,
+                caller_is_test,
+                &imp_files,
+                &imp_subs,
+                ty_name,
+                c,
+            )
+        }) {
+            let dst_id = symbol_candidates
+                .get(tr_name)
+                .and_then(|c| {
+                    resolver.resolve_call(
+                        src_id,
+                        &b.file.path,
+                        &b.file.language,
+                        &b.subsystem,
+                        caller_is_test,
+                        &imp_files,
+                        &imp_subs,
+                        tr_name,
+                        c,
+                    )
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("ext:trait:{tr_name}"));
+            edges.push(EdgeRecord::new(
+                src_id,
+                dst_id,
+                EdgeKind::Implements,
+                Confidence::ResolvedAst,
+                format!("impl {tr_name} for {ty_name}"),
+            ));
         }
     }
     if !idl_tokens.is_empty() {
@@ -811,7 +953,11 @@ pub fn index_repository(
             caller_is_test: bool,
             raw_imports: Vec<String>,
             raw_calls: Vec<(String, String)>,
+            raw_qualified_calls: Vec<String>,
+            raw_impls: Vec<(String, String)>,
             cargo_deps: Vec<CargoDepRaw>,
+            npm_deps: Vec<(String, String)>,
+            file_refs: Vec<(String, String)>,
             callables: Vec<(String, String)>,
         }
 
@@ -864,6 +1010,13 @@ pub fn index_repository(
                         if n.kind == NodeKind::Callable {
                             callables.push((n.id.clone(), short.clone()));
                         }
+                        if n.name.contains("::") && n.name != short {
+                            sym_candidates.entry(n.name.clone()).or_default().push((
+                                n.id.clone(),
+                                fidx,
+                                n.is_test,
+                            ));
+                        }
                         sym_candidates.entry(short).or_default().push((
                             n.id.clone(),
                             fidx,
@@ -874,8 +1027,12 @@ pub fn index_repository(
                     }
                 }
                 if !b.cargo_deps.is_empty()
+                    || !b.npm_deps.is_empty()
+                    || !b.file_refs.is_empty()
                     || !b.raw_imports.is_empty()
                     || !b.raw_calls.is_empty()
+                    || !b.raw_qualified_calls.is_empty()
+                    || !b.raw_impls.is_empty()
                     || !callables.is_empty()
                 {
                     pending.push(PendingResolve {
@@ -883,7 +1040,11 @@ pub fn index_repository(
                         caller_is_test,
                         raw_imports: b.raw_imports,
                         raw_calls: b.raw_calls,
+                        raw_qualified_calls: b.raw_qualified_calls,
+                        raw_impls: b.raw_impls,
                         cargo_deps: b.cargo_deps,
+                        npm_deps: b.npm_deps,
+                        file_refs: b.file_refs,
                         callables,
                     });
                 }
@@ -911,15 +1072,10 @@ pub fn index_repository(
             for dep in &p.cargo_deps {
                 let m = format!("cargo {} {}", dep.section, dep.dep_name);
                 if let Some(target) = resolver.resolve_cargo_dep(rel_path, dep) {
-                    let ek = if dep.section == "dev-dependencies" {
-                        EdgeKind::Configures
-                    } else {
-                        EdgeKind::Imports
-                    };
                     edges.push(EdgeRecord::new(
                         &file_id,
                         format!("file:{target}"),
-                        ek,
+                        EdgeKind::Imports,
                         Confidence::ResolvedAst,
                         m,
                     ));
@@ -933,18 +1089,67 @@ pub fn index_repository(
                     ));
                 }
             }
+            for (section, dep) in &p.npm_deps {
+                if let Some(target) = resolver.resolve_npm_dep(dep) {
+                    edges.push(EdgeRecord::new(
+                        &file_id,
+                        format!("file:{target}"),
+                        EdgeKind::Imports,
+                        Confidence::ResolvedAst,
+                        section,
+                    ));
+                } else {
+                    edges.push(EdgeRecord::new(
+                        &file_id,
+                        format!("ext:npm:{dep}"),
+                        EdgeKind::Imports,
+                        Confidence::ResolvedAst,
+                        section,
+                    ));
+                }
+            }
+            for (target_rel, label) in &p.file_refs {
+                if let Some(target) = resolver.resolve_config_file_ref(rel_path, target_rel) {
+                    edges.push(EdgeRecord::new(
+                        &file_id,
+                        format!("file:{target}"),
+                        EdgeKind::Configures,
+                        Confidence::ResolvedAst,
+                        label,
+                    ));
+                }
+            }
             let mut resolved_targets: Vec<String> = Vec::new();
+            let rust_aliases = if lang == "rust" {
+                crate::resolver::collect_rust_use_aliases(&p.raw_imports)
+            } else {
+                HashMap::new()
+            };
+            let mut seen_ext: HashSet<String> = HashSet::new();
             for imp in &p.raw_imports {
                 let res = resolver.resolve_import(rel_path, lang, imp);
                 if res.is_empty() {
                     for ext in resolver.external_import_targets(lang, imp) {
-                        edges.push(EdgeRecord::new(
-                            &file_id,
-                            format!("ext:import:{ext}"),
-                            EdgeKind::Imports,
-                            Confidence::ResolvedAst,
-                            "",
-                        ));
+                        let canon = if lang == "rust" {
+                            let mapped = rust_aliases.get(&ext).cloned().unwrap_or(ext);
+                            if matches!(mapped.as_str(), "crate" | "super" | "self" | "*")
+                                || resolver.is_internal_rust_crate(&mapped)
+                            {
+                                continue;
+                            }
+                            mapped
+                        } else {
+                            ext
+                        };
+                        if seen_ext.insert(canon.clone()) {
+                            edges.push(EdgeRecord::new(
+                                &file_id,
+                                format!("ext:import:{canon}"),
+                                EdgeKind::Imports,
+                                Confidence::ResolvedAst,
+                                "",
+                            ));
+                        }
                     }
                 } else {
                     let m: String = imp.chars().take(80).collect();
@@ -957,6 +1162,33 @@ pub fn index_repository(
                             &m,
                         ));
                         resolved_targets.push(t);
+                    }
+                }
+            }
+            for q in &p.raw_qualified_calls {
+                let (q_res, q_ext) = resolver.resolve_rust_qualified_path(rel_path, q);
+                for (t, conf) in q_res {
+                    if !resolved_targets.contains(&t) {
+                        edges.push(EdgeRecord::new(
+                            &file_id,
+                            format!("file:{t}"),
+                            EdgeKind::Imports,
+                            conf,
+                            q,
+                        ));
+                        resolved_targets.push(t);
+                    }
+                }
+                if let Some(ext_crate) = q_ext {
+                    let canon = rust_aliases.get(&ext_crate).cloned().unwrap_or(ext_crate);
+                    if !resolver.is_internal_rust_crate(&canon) && seen_ext.insert(canon.clone()) {
+                        edges.push(EdgeRecord::new(
+                            &file_id,
+                            format!("ext:import:{canon}"),
+                            EdgeKind::Imports,
+                            Confidence::ResolvedAst,
+                            "",
+                        ));
                     }
                 }
             }
@@ -1002,6 +1234,48 @@ pub fn index_repository(
                             ));
                         }
                     }
+                }
+            }
+            for (ty_name, tr_name) in &p.raw_impls {
+                if let Some(src_id) = sym_candidates.get(ty_name).and_then(|c| {
+                    resolver.resolve_call_compact(
+                        "",
+                        p.file_idx,
+                        lang,
+                        sub,
+                        p.caller_is_test,
+                        &imp_files,
+                        &imp_subs,
+                        ty_name,
+                        c,
+                        &meta,
+                    )
+                }) {
+                    let dst_id = sym_candidates
+                        .get(tr_name)
+                        .and_then(|c| {
+                            resolver.resolve_call_compact(
+                                src_id,
+                                p.file_idx,
+                                lang,
+                                sub,
+                                p.caller_is_test,
+                                &imp_files,
+                                &imp_subs,
+                                tr_name,
+                                c,
+                                &meta,
+                            )
+                        })
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("ext:trait:{tr_name}"));
+                    edges.push(EdgeRecord::new(
+                        src_id,
+                        dst_id,
+                        EdgeKind::Implements,
+                        Confidence::ResolvedAst,
+                        format!("impl {tr_name} for {ty_name}"),
+                    ));
                 }
             }
             if !idl_tokens.is_empty() {
@@ -1239,16 +1513,20 @@ pub fn index_repository(
             for n in &b.nodes {
                 if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
                     let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
-                    symbol_candidates
-                        .entry(short)
-                        .or_default()
-                        .push(SymbolCandidate {
-                            id: n.id.clone(),
-                            file_path: b.file.path.clone(),
-                            language: b.file.language.clone(),
-                            subsystem: b.subsystem.clone(),
-                            is_test: n.is_test,
-                        });
+                    let cand = SymbolCandidate {
+                        id: n.id.clone(),
+                        file_path: b.file.path.clone(),
+                        language: b.file.language.clone(),
+                        subsystem: b.subsystem.clone(),
+                        is_test: n.is_test,
+                    };
+                    if n.name.contains("::") && n.name != short {
+                        symbol_candidates
+                            .entry(n.name.clone())
+                            .or_default()
+                            .push(cand.clone());
+                    }
+                    symbol_candidates.entry(short).or_default().push(cand);
                 }
             }
         }
@@ -2054,5 +2332,230 @@ mod tests {
             "expected server charge_card to implement chan:idl:proto:Payments.ChargeCard, got: {:?}",
             server_trav.items
         );
+    }
+
+    #[test]
+    fn dogfooding_round1_fixes_manifest_python_cjs_env_macro_impl_and_config_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(
+            tmp.path(),
+            "dogfood_r1",
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+                ),
+                (
+                    "crates/a/Cargo.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n",
+                ),
+                (
+                    "crates/a/src/lib.rs",
+                    "pub struct Engine;\npub fn helper_fn() -> &'static str { \"ok\" }\n",
+                ),
+                (
+                    "crates/b/Cargo.toml",
+                    "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\na = { path = \"../a\" }\n",
+                ),
+                (
+                    "crates/b/src/main.rs",
+                    "use a::{Engine, helper_fn};\npub trait Runner { fn go(&self); }\nimpl Runner for Engine { fn go(&self) {} }\nfn main() {\n    let _ = std::env::var_os(\"APP_ROOT\");\n    println!(\"{}\", helper_fn());\n}\n",
+                ),
+                (
+                    "npm/cli/package.json",
+                    "{\n  \"name\": \"@demo/cli\",\n  \"bin\": { \"demo\": \"bin/cli.js\" },\n  \"optionalDependencies\": { \"@demo/plat\": \"0.1.0\" }\n}\n",
+                ),
+                (
+                    "npm/plat/package.json",
+                    "{\n  \"name\": \"@demo/plat\",\n  \"version\": \"0.1.0\"\n}\n",
+                ),
+                (
+                    "npm/cli/bin/cli.js",
+                    "const fs = require(\"node:fs\");\nfunction pickBin() { return process.env.CLI_BIN_OVERRIDE; }\nconst b = pickBin();\n",
+                ),
+                (
+                    "bench/harness.py",
+                    "from __future__ import annotations\nfrom dataclasses import dataclass\nimport os\ndef run(): return os.environ.get(\"BENCH_FLAG\")\n",
+                ),
+                (
+                    "bench/tests/test_harness.py",
+                    "import harness\ndef test_run(): harness.run()\n",
+                ),
+                (
+                    "README.md",
+                    "# Title\n\nIntro line\n\n## Second Section\n\nBody\n",
+                ),
+            ],
+        );
+
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+
+        // D4: dev-dependencies path dep is EdgeKind::Imports (not Configures)
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:crates/b/Cargo.toml"
+                && e.dst_id == "file:crates/a/src/lib.rs"
+                && e.kind == "imports"
+        }));
+        // D5: [target.'cfg(unix)'.dependencies] parsed
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:crates/a/Cargo.toml"
+                && e.dst_id == "ext:crate:libc"
+                && e.kind == "imports"
+        }));
+        // D6: Cargo.toml self-entrypoint & package.json optionalDependencies + bin
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:crates/a/Cargo.toml"
+                && e.dst_id == "file:crates/a/src/lib.rs"
+                && e.kind == "configures"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:npm/cli/package.json"
+                && e.dst_id == "file:npm/plat/package.json"
+                && e.kind == "imports"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:npm/cli/package.json"
+                && e.dst_id == "file:npm/cli/bin/cli.js"
+                && e.kind == "configures"
+        }));
+        // D7: CJS require, process.env.CLI_BIN_OVERRIDE, top-level call to pickBin
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:npm/cli/bin/cli.js"
+                && e.dst_id == "ext:import:node:fs"
+                && e.kind == "imports"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:npm/cli/bin/cli.js#pickBin"
+                && e.dst_id == "chan:env:CLI_BIN_OVERRIDE"
+                && e.kind == "reads_writes"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:npm/cli/bin/cli.js"
+                && e.dst_id == "sym:npm/cli/bin/cli.js#pickBin"
+                && e.kind == "calls"
+        }));
+        // D8: Rust var_os & Python os.environ.get
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:crates/b/src/main.rs#main"
+                && e.dst_id == "chan:env:APP_ROOT"
+                && e.kind == "reads_writes"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:bench/harness.py#run"
+                && e.dst_id == "chan:env:BENCH_FLAG"
+                && e.kind == "reads_writes"
+        }));
+        // D9: Python ancestor import & clean external package names
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:bench/tests/test_harness.py"
+                && e.dst_id == "file:bench/harness.py"
+                && e.kind == "imports"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:bench/harness.py"
+                && e.dst_id == "ext:import:dataclasses"
+                && e.kind == "imports"
+        }));
+        // D10: Markdown heading real line number
+        let h2 = nodes
+            .iter()
+            .find(|n| n.path == "README.md" && n.name == "Second Section")
+            .expect("Second Section heading node");
+        assert_eq!(h2.start_line, 5);
+        // D11: Rust call inside println! macro token_tree
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:crates/b/src/main.rs#main"
+                && e.dst_id == "sym:crates/a/src/lib.rs#helper_fn"
+                && e.kind == "calls"
+        }));
+        // D12: Cross-file Rust impl Trait for Type resolves both type & trait
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:crates/a/src/lib.rs#Engine"
+                && e.dst_id == "sym:crates/b/src/main.rs#Runner"
+                && e.kind == "implements"
+        }));
+    }
+
+    #[test]
+    fn inkview_dogfooding_fixes_qualified_calls_assoc_types_use_aliases_and_static_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(
+            tmp.path(),
+            "inkview_demo",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"inkdemo\"\nversion = \"0.1.0\"\n\n[dependencies]\nlibadwaita = \"0.9\"\nresvg = \"0.50\"\n",
+                ),
+                ("src/lib.rs", "pub mod app;\npub mod widget;\n"),
+                ("src/main.rs", "fn main() {\n    inkdemo::app::run();\n}\n"),
+                (
+                    "src/widget.rs",
+                    "pub struct Canvas;\nimpl ObjectSubclass for Canvas {\n    type Type = Canvas;\n    type ParentType = Widget;\n}\nimpl Default for Canvas {\n    fn default() -> Self { Self::new() }\n}\nimpl Canvas {\n    pub fn new() -> Self { Self }\n}\n",
+                ),
+                (
+                    "src/app/mod.rs",
+                    "use std::fs;\nuse adw::prelude::*;\nuse libadwaita as adw;\nuse crate::widget::Canvas;\n\nstatic SEQ: AtomicU64 = AtomicU64::new(1);\n\npub struct AppController;\nimpl AppController {\n    pub fn new() -> Self {\n        let _ = gtk4::GestureDrag::new();\n        let _ = fs::read(\"x\");\n        let _ = resvg::render();\n        Self\n    }\n}\npub fn run() {\n    let _ = AppController::new();\n}\n",
+                ),
+            ],
+        );
+
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+
+        // I1: src/main.rs qualified call resolves import & call to src/app/mod.rs#run; resvg::render -> ext:import:resvg; fs::read does NOT emit ext:import:fs
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:src/main.rs"
+                && e.dst_id == "file:src/app/mod.rs"
+                && e.kind == "imports"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:src/main.rs#main"
+                && e.dst_id == "sym:src/app/mod.rs#run"
+                && e.kind == "calls"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:src/app/mod.rs"
+                && e.dst_id == "ext:import:resvg"
+                && e.kind == "imports"
+        }));
+        assert!(!edges.iter().any(|e| e.dst_id == "ext:import:fs"));
+
+        // I2: Associated `type Type` / `type ParentType` inside impl are NOT top-level nodes
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| n.name == "Type" || n.name == "ParentType")
+        );
+
+        // I3: `use libadwaita as adw; use adw::prelude::*;` emits libadwaita and NOT phantom adw
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:src/app/mod.rs"
+                && e.dst_id == "ext:import:libadwaita"
+                && e.kind == "imports"
+        }));
+        assert!(!edges.iter().any(|e| e.dst_id == "ext:import:adw"));
+
+        // I4: AtomicU64::new & GestureDrag::new do NOT misresolve; AppController::new & Self::new DO resolve
+        assert!(!edges.iter().any(|e| {
+            e.src_id == "file:src/app/mod.rs"
+                && e.dst_id == "sym:src/app/mod.rs#AppController::new"
+                && e.kind == "calls"
+        }));
+        assert!(!edges.iter().any(|e| {
+            e.src_id == "sym:src/app/mod.rs#AppController::new"
+                && e.dst_id == "sym:src/widget.rs#Canvas::new"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:src/app/mod.rs#run"
+                && e.dst_id == "sym:src/app/mod.rs#AppController::new"
+                && e.kind == "calls"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:src/widget.rs#Canvas::default"
+                && e.dst_id == "sym:src/widget.rs#Canvas::new"
+                && e.kind == "calls"
+        }));
     }
 }
