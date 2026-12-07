@@ -42,6 +42,7 @@ lang-kotlin = ["dep:tree-sitter-kotlin-ng"]
 lang-swift = ["dep:tree-sitter-swift"]
 lang-scala = ["dep:tree-sitter-scala"]
 lang-sql = ["dep:tree-sitter-sequel"]
+scip = ["dep:prost"]
 
 [dependencies]
 anyhow.workspace = true
@@ -49,7 +50,7 @@ blake3.workspace = true
 dunce.workspace = true
 skellycode-core = { version = "0.1.0", path = "../skellycode-core" }
 ignore.workspace = true
-prost.workspace = true
+prost = { workspace = true, optional = true }
 pulldown-cmark.workspace = true
 rayon.workspace = true
 regex.workspace = true

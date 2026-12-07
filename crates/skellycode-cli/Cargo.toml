@@ -25,13 +25,15 @@ pkg-fmt = "zip"
 
 [features]
 default = []
+http-mcp = ["dep:axum", "dep:base64", "dep:jsonwebtoken", "dep:rand", "rmcp/transport-streamable-http-server"]
+scip = ["skellycode-parse/scip"]
 encrypted-db = ["skellycode-core/encrypted-db"]
 encrypted-db-system-openssl = ["skellycode-core/encrypted-db-system-openssl"]
 
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
-base64.workspace = true
+axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -41,9 +43,9 @@ skellycode-graph = { version = "0.1.0", path = "../skellycode-graph" }
 skellycode-parse = { version = "0.1.0", path = "../skellycode-parse" }
 directories.workspace = true
 dunce.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, optional = true }
 notify-debouncer-mini.workspace = true
-rand.workspace = true
+rand = { workspace = true, optional = true }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

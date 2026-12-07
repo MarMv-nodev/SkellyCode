@@ -189,8 +189,7 @@ pub fn target_ids_for_touched_paths(touched_paths: &[String]) -> Vec<String> {
 }
 
 /// Verifies whether an explicit entity ID (`file:...`, `dir:...`, `sym:...`, `chan:...`),
-/// repo-relative file path, or qualified symbol (`mod::fn`) still exists in `store`
-/// (including an attached `base_snap`, respecting local `tombstones`).
+/// repo-relative file path, or qualified symbol (`mod::fn`) still exists in `store`.
 pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
     let r = reference.trim();
     if r.is_empty() {
@@ -209,21 +208,10 @@ pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
         if store.lookup_node_as_hit(r)?.is_some() {
             return Ok(true);
         }
-        if r.starts_with("file:") || r.starts_with("dir:") {
-            if store.current_content_hash(r)? != "untracked" {
-                return Ok(true);
-            }
-            if store.has_base_snapshot() {
-                if let Some(fp) = r.strip_prefix("file:") {
-                    if store.base_snapshot_has_file(&normalize_rel_ref_path(fp))? {
-                        return Ok(true);
-                    }
-                } else if let Some(dp) = r.strip_prefix("dir:")
-                    && store.base_snapshot_has_dir(&normalize_rel_ref_path(dp))?
-                {
-                    return Ok(true);
-                }
-            }
+        if (r.starts_with("file:") || r.starts_with("dir:"))
+            && store.current_content_hash(r)? != "untracked"
+        {
+            return Ok(true);
         }
         if let Some((resolved_id, _, _)) = store.resolve_entity_id(r)?
             && resolved_id == r
@@ -266,15 +254,8 @@ pub fn reference_exists(store: &SkellyStore, reference: &str) -> Result<bool> {
     // 3. Repo-relative file path
     let norm = normalize_rel_ref_path(r);
     let file_id = format!("file:{norm}");
-    if store.lookup_node_as_hit(&file_id)?.is_some()
-        || store.current_content_hash(&file_id)? != "untracked"
-    {
-        return Ok(true);
-    }
-    if store.has_base_snapshot() && store.base_snapshot_has_file(&norm)? {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(store.lookup_node_as_hit(&file_id)?.is_some()
+        || store.current_content_hash(&file_id)? != "untracked")
 }
 
 #[cfg(test)]
