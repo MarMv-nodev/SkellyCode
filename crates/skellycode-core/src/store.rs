@@ -1,14 +1,12 @@
-use crate::embeddings::sha256_file_streaming;
-use crate::fs_sec::{create_dir_all_private, harden_file_mode_private, harden_sqlite_permissions};
-use crate::identity::{ProjectIdentity, normalize_path_key};
+use crate::fs_sec::{create_dir_all_private, harden_sqlite_permissions};
+use crate::identity::ProjectIdentity;
 use crate::model::{
     Confidence, DirectorySummary, EdgeKind, EdgeRecord, FileOutline, FileRecord, NodeKind,
     NodeRecord, OverviewReport, ScaleTier, SearchHit, SemanticAnnotation, TraverseDirection,
     TraverseItem, TraverseReport, is_test_entity, subsystem_of,
 };
-use crate::sanitize::{frame_untrusted_output, sanitize_inline_untrusted};
 use crate::tokenizer::{build_fts_query, build_fts_query_and, tokenize_code};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -18,15 +16,6 @@ use std::path::{Path, PathBuf};
 
 const SCHEMA_USER_VERSION: i32 = 7;
 pub const DEFAULT_MAX_BRIDGE_NODES: usize = 250_000;
-
-#[derive(Debug, Clone)]
-pub struct SnapshotInfo {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub file_count: usize,
-    pub node_count: usize,
-    pub size_bytes: u64,
-}
 
 const SECONDARY_INDEXES_CREATE: &str = "
     CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
@@ -55,20 +44,6 @@ const SECONDARY_INDEXES_DROP: &str = "
 pub struct SkellyStore {
     conn: Connection,
     db_path: PathBuf,
-    base_snapshot_path: Option<PathBuf>,
-}
-
-fn sqlite_ro_uri(path: &Path) -> String {
-    let norm = normalize_path_key(path);
-    let encoded = norm
-        .replace('%', "%25")
-        .replace('?', "%3F")
-        .replace('#', "%23");
-    if encoded.starts_with('/') {
-        format!("file:{encoded}?mode=ro&immutable=1")
-    } else {
-        format!("file:/{encoded}?mode=ro&immutable=1")
-    }
 }
 
 pub fn default_max_bridge_nodes() -> usize {
@@ -174,26 +149,9 @@ impl SkellyStore {
         let mut store = Self {
             conn,
             db_path: db_path.to_path_buf(),
-            base_snapshot_path: None,
         };
-        let uv: i32 = store
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        if uv > SCHEMA_USER_VERSION {
-            anyhow::bail!(
-                "SQLite graph at {} uses newer schema v{uv} than this skellycode binary supports (v{SCHEMA_USER_VERSION}); upgrade or restart the skellycode binary/MCP server",
-                db_path.display()
-            );
-        }
         if uv < SCHEMA_USER_VERSION {
             store.init_schema(uv)?;
-        }
-        if let Ok(Some(base_p)) = store.get_meta("base_snapshot_path") {
-            let p = PathBuf::from(base_p);
-            if p.is_file() {
-                let _ = store.attach_base_snapshot_internal(&p);
-            }
         }
         harden_sqlite_permissions(&store.db_path);
         Ok(store)
@@ -232,18 +190,10 @@ impl SkellyStore {
                 db_path.display()
             );
         }
-        let mut store = Self {
+        Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
-            base_snapshot_path: None,
-        };
-        if let Ok(Some(base_p)) = store.get_meta("base_snapshot_path") {
-            let p = PathBuf::from(base_p);
-            if p.is_file() {
-                let _ = store.attach_base_snapshot_internal(&p);
-            }
-        }
-        Ok(store)
+        })
     }
 
     fn init_schema(&mut self, prev_version: i32) -> Result<()> {
@@ -263,7 +213,6 @@ impl SkellyStore {
                  DROP TRIGGER IF EXISTS trg_nodes_trigram_au;
                  DROP TABLE IF EXISTS search_trigram;
                  DROP TABLE IF EXISTS search_fts;
-                 CREATE TABLE IF NOT EXISTS tombstones (path TEXT PRIMARY KEY, deleted_at TEXT NOT NULL) WITHOUT ROWID;
                  CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(name_tokens, path_tokens, doc_tokens, annotation_tokens, content='', contentless_delete=1, tokenize='unicode61');
                  CREATE VIRTUAL TABLE IF NOT EXISTS search_trigram USING fts5(name, path, signature, content='nodes', content_rowid='rowid', tokenize='trigram');
                  INSERT INTO search_trigram(rowid, name, path, signature)
@@ -335,7 +284,6 @@ impl SkellyStore {
                  DROP TRIGGER IF EXISTS trg_nodes_trigram_ad;
                  DROP TRIGGER IF EXISTS trg_nodes_trigram_au;
                  DROP TABLE IF EXISTS search_trigram;
-                 DROP TABLE IF EXISTS tombstones;
                  DROP TABLE IF EXISTS search_fts;
                  DROP TABLE IF EXISTS nodes;
                  DROP TABLE IF EXISTS edges;
@@ -371,7 +319,6 @@ impl SkellyStore {
                  SELECT new.rowid, new.name, new.path, new.signature
                  WHERE new.kind IN ('file','type','callable','data_channel');
              END;
-             CREATE TABLE IF NOT EXISTS tombstones (path TEXT PRIMARY KEY, deleted_at TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS embeddings (entity_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL) WITHOUT ROWID;
              {SECONDARY_INDEXES_CREATE}
              PRAGMA user_version = 7;"
@@ -382,234 +329,6 @@ impl SkellyStore {
         )?;
         tx.commit()?;
         Ok(())
-    }
-
-    fn attach_base_snapshot_internal(&mut self, base_db: &Path) -> Result<()> {
-        let canon = dunce::canonicalize(base_db)
-            .with_context(|| format!("failed to resolve base snapshot {}", base_db.display()))?;
-        if !canon.is_file() {
-            bail!("base snapshot {} is not a regular file", canon.display());
-        }
-        if self.base_snapshot_path.is_some() {
-            let _ = self.conn.execute("DETACH DATABASE base_snap", []);
-            self.base_snapshot_path = None;
-        }
-        let uri = sqlite_ro_uri(&canon);
-        self.conn
-            .execute("ATTACH DATABASE ?1 AS base_snap", params![uri])
-            .with_context(|| {
-                format!(
-                    "failed to ATTACH read-only base snapshot {}",
-                    canon.display()
-                )
-            })?;
-        let _: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM base_snap.nodes", [], |r| r.get(0))
-            .context("attached base snapshot is missing `nodes` table")?;
-        self.base_snapshot_path = Some(canon);
-        Ok(())
-    }
-
-    pub fn attach_base_snapshot(&mut self, base_db: &Path) -> Result<()> {
-        self.attach_base_snapshot_internal(base_db)?;
-        if let Some(p) = self
-            .base_snapshot_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-        {
-            self.set_meta("base_snapshot_path", &p)?;
-        }
-        Ok(())
-    }
-
-    pub fn detach_base_snapshot(&mut self) -> Result<()> {
-        if self.base_snapshot_path.is_some() {
-            let _ = self.conn.execute("DETACH DATABASE base_snap", []);
-            self.base_snapshot_path = None;
-        }
-        let _ = self
-            .conn
-            .execute("DELETE FROM meta WHERE key='base_snapshot_path'", []);
-        Ok(())
-    }
-
-    pub fn has_base_snapshot(&self) -> bool {
-        self.base_snapshot_path.is_some()
-    }
-
-    pub fn base_snapshot_path(&self) -> Option<&Path> {
-        self.base_snapshot_path.as_deref()
-    }
-
-    /// Returns `(path, language, subsystem)` for non-tombstoned files in the attached CI base snapshot
-    /// so incremental VFS/sparse-checkout resolution can resolve imports outside the materialized cone.
-    pub fn list_base_snapshot_file_meta(&self) -> Result<Vec<(String, String, String)>> {
-        if self.base_snapshot_path.is_none() {
-            return Ok(Vec::new());
-        }
-        let mut st = self.conn.prepare_cached(
-            "SELECT bf.path, bf.language FROM base_snap.files bf
-             WHERE NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
-               AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)",
-        )?;
-        let rows = st.query_map([], |r| {
-            let p: String = r.get(0)?;
-            let lang: String = r.get(1)?;
-            let sub = subsystem_of(&p, false);
-            Ok((p, lang, sub))
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
-    pub fn base_snapshot_has_file(&self, path: &str) -> Result<bool> {
-        if self.base_snapshot_path.is_none() {
-            return Ok(false);
-        }
-        let mut st = self.conn.prepare_cached(
-            "SELECT 1 FROM base_snap.files bf
-             WHERE bf.path = ?1
-               AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
-               AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)
-             LIMIT 1",
-        )?;
-        Ok(st.exists(params![path])?)
-    }
-
-    pub fn base_snapshot_has_dir(&self, prefix: &str) -> Result<bool> {
-        if self.base_snapshot_path.is_none() {
-            return Ok(false);
-        }
-        if prefix == "." {
-            let mut st = self.conn.prepare_cached(
-                "SELECT 1 FROM base_snap.files bf
-                 WHERE NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)
-                 LIMIT 1",
-            )?;
-            return Ok(st.exists([])?);
-        }
-        let lo = format!("{prefix}/");
-        let hi = format!("{prefix}0");
-        let mut st = self.conn.prepare_cached(
-            "SELECT 1 FROM base_snap.files bf
-             WHERE (bf.path = ?1 OR (bf.path >= ?2 AND bf.path < ?3))
-               AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
-               AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)
-             LIMIT 1",
-        )?;
-        Ok(st.exists(params![prefix, lo, hi])?)
-    }
-
-    /// Exports a compacted, sanitized, WAL-free immutable SQLite snapshot (`0600`) with SHA-256 digest.
-    /// Strips private solo/vault `annotations_index`, local `tombstones`, and local filesystem paths.
-    pub fn export_snapshot(&self, dest: &Path) -> Result<SnapshotInfo> {
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_all_private(parent)?;
-        }
-        let fname = dest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("snapshot.db");
-        let tmp_dest = dest.with_file_name(format!(".{fname}.{}.tmp", ulid::Ulid::generate()));
-        let _ = std::fs::remove_file(&tmp_dest);
-        self.conn
-            .execute(
-                "VACUUM INTO ?1",
-                params![tmp_dest.to_string_lossy().as_ref()],
-            )
-            .with_context(|| format!("SQLite VACUUM INTO failed for {}", dest.display()))?;
-        harden_file_mode_private(&tmp_dest);
-        {
-            let snap_conn = Connection::open(&tmp_dest)?;
-            snap_conn.execute_batch(
-                "DELETE FROM annotations_index;
-                 DELETE FROM tombstones;
-                 DELETE FROM search_fts WHERE rowid < 0;
-                 DELETE FROM meta WHERE key IN ('canonical_root', 'base_snapshot_path');
-                 VACUUM;",
-            )?;
-        }
-        harden_file_mode_private(&tmp_dest);
-        std::fs::rename(&tmp_dest, dest)
-            .with_context(|| format!("failed renaming snapshot into {}", dest.display()))?;
-        harden_file_mode_private(dest);
-
-        let sha256 = sha256_file_streaming(dest)?;
-        let size_bytes = std::fs::metadata(dest)?.len();
-        let file_count = self.file_count()?;
-        let node_count = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get::<_, i64>(0))?
-            as usize;
-        Ok(SnapshotInfo {
-            path: dest.to_path_buf(),
-            sha256,
-            file_count,
-            node_count,
-            size_bytes,
-        })
-    }
-
-    /// Verifies (optional SHA-256 fail-closed) and installs an immutable CI base snapshot into
-    /// `worktree_cache_dir/base_snapshot.db` (`0600`), attaching it to the local mutable delta `graph.db`.
-    pub fn import_snapshot(
-        src: &Path,
-        worktree_cache_dir: &Path,
-        expected_sha256: Option<&str>,
-    ) -> Result<SnapshotInfo> {
-        let meta = std::fs::symlink_metadata(src)
-            .with_context(|| format!("snapshot source '{}' does not exist", src.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            bail!(
-                "snapshot source '{}' must be a regular non-symlink file",
-                src.display()
-            );
-        }
-        create_dir_all_private(worktree_cache_dir)?;
-        let base_dest = worktree_cache_dir.join("base_snapshot.db");
-        let tmp_dest =
-            worktree_cache_dir.join(format!(".base_snapshot.{}.tmp", ulid::Ulid::generate()));
-        std::fs::copy(src, &tmp_dest)
-            .with_context(|| format!("failed copying snapshot from {}", src.display()))?;
-        harden_file_mode_private(&tmp_dest);
-        let actual_sha = match sha256_file_streaming(&tmp_dest) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_dest);
-                return Err(e);
-            }
-        };
-        if let Some(exp) = expected_sha256 {
-            let exp_clean = exp.trim().to_ascii_lowercase();
-            if !constant_time_eq::constant_time_eq(actual_sha.as_bytes(), exp_clean.as_bytes()) {
-                let _ = std::fs::remove_file(&tmp_dest);
-                bail!("snapshot SHA-256 mismatch: expected {exp_clean}, got {actual_sha}");
-            }
-        }
-        std::fs::rename(&tmp_dest, &base_dest)?;
-        harden_file_mode_private(&base_dest);
-
-        let delta_db = worktree_cache_dir.join("graph.db");
-        let mut store = Self::open(&delta_db)?;
-        store.attach_base_snapshot(&base_dest)?;
-        let size_bytes = std::fs::metadata(&base_dest)?.len();
-        let file_count = store.file_count()?;
-        let node_count = store
-            .conn
-            .query_row("SELECT COUNT(*) FROM base_snap.nodes", [], |r| {
-                r.get::<_, i64>(0)
-            })? as usize;
-        Ok(SnapshotInfo {
-            path: base_dest,
-            sha256: actual_sha,
-            file_count,
-            node_count,
-            size_bytes,
-        })
     }
 
     pub fn data_version(&self) -> Result<i64> {
@@ -644,21 +363,10 @@ impl SkellyStore {
     }
 
     pub fn file_count(&self) -> Result<usize> {
-        let local = self
+        Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))?
-            as usize;
-        if self.base_snapshot_path.is_some() {
-            let base = self.conn.query_row(
-                "SELECT COUNT(*) FROM base_snap.files bf
-                 WHERE NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bf.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bf.path)",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? as usize;
-            return Ok(local + base);
-        }
-        Ok(local)
+            as usize)
     }
 
     pub fn subsystem_count(&self) -> Result<usize> {
@@ -1073,12 +781,7 @@ impl SkellyStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::refresh_dirs_and_meta_in_tx(
-            &tx,
-            identity,
-            Some(parser_version),
-            self.base_snapshot_path.is_none(),
-        )?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, Some(parser_version), true)?;
         tx.commit()?;
         self.post_write_maintenance();
         harden_sqlite_permissions(&self.db_path);
@@ -1110,20 +813,7 @@ impl SkellyStore {
         }
         drop(check_exists);
         Self::write_batch_in_tx(&tx, &dirty, files, nodes, edges)?;
-        if self.base_snapshot_path.is_some() {
-            let now = Utc::now().to_rfc3339();
-            let mut ts = tx.prepare_cached(
-                "INSERT OR REPLACE INTO tombstones (path, deleted_at) VALUES (?1, ?2)",
-            )?;
-            for p in removed_paths
-                .iter()
-                .map(String::as_str)
-                .chain(files.iter().map(|f| f.path.as_str()))
-            {
-                ts.execute(params![p, &now])?;
-            }
-        }
-        Self::refresh_dirs_and_meta_in_tx(&tx, identity, None, self.base_snapshot_path.is_none())?;
+        Self::refresh_dirs_and_meta_in_tx(&tx, identity, None, true)?;
         tx.commit()?;
         harden_sqlite_permissions(&self.db_path);
         Ok(())
@@ -1396,67 +1086,6 @@ impl SkellyStore {
                 hits.push(h);
             }
         }
-        if self.base_snapshot_path.is_some() {
-            let base_sql = "SELECT n.id, n.kind, n.name, n.path,
-                                   n.start_line, n.end_line, n.signature, n.subsystem,
-                                   f.bm,
-                                   a.summary, COALESCE(a.stale, 0), n.is_test
-                            FROM (SELECT rowid, bm25(search_fts, 6.0, 3.0, 1.5, 5.0) AS bm
-                                  FROM base_snap.search_fts WHERE search_fts MATCH ?1) f
-                            INNER JOIN base_snap.nodes n ON f.rowid > 0 AND n.rowid = f.rowid
-                            LEFT JOIN main.annotations_index a ON a.target_id = n.id
-                            WHERE (?2 IS NULL OR n.kind = ?2)
-                              AND (?3 IS NULL OR n.path = ?3 OR (n.path >= ?4 AND n.path < ?5))
-                              AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = n.path)
-                              AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = n.path)
-                            ORDER BY f.bm ASC LIMIT ?6";
-            let mut bst = self.conn.prepare_cached(base_sql)?;
-            let brows = bst.query_map(
-                params![
-                    fts_q,
-                    kind_f,
-                    scope_exact,
-                    scope_lo.as_deref(),
-                    scope_hi.as_deref(),
-                    cap
-                ],
-                |r| {
-                    let kind: String = r.get(1)?;
-                    let name: String = r.get(2)?;
-                    let path: String = r.get(3)?;
-                    let is_test = r.get::<_, i64>(11)? != 0;
-                    let mut score = -r.get::<_, f64>(8)?;
-                    let nl = name.to_ascii_lowercase();
-                    if nl == ql {
-                        score += 20.0;
-                    } else if nl.contains(ql) {
-                        score += 6.0;
-                    }
-                    if !wants_tests && (is_test || is_test_entity(&path, &kind, &name)) {
-                        score *= 0.35;
-                    }
-                    Ok(SearchHit {
-                        id: r.get(0)?,
-                        kind,
-                        name,
-                        path,
-                        start_line: r.get::<_, i64>(4)? as u32,
-                        end_line: r.get::<_, i64>(5)? as u32,
-                        signature: r.get(6)?,
-                        subsystem: r.get(7)?,
-                        score,
-                        annotation_summary: r.get(9)?,
-                        annotation_stale: r.get::<_, i64>(10)? != 0,
-                    })
-                },
-            )?;
-            for r in brows {
-                let h = r?;
-                if seen.insert(h.id.clone()) {
-                    hits.push(h);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1616,66 +1245,6 @@ impl SkellyStore {
             });
         }
 
-        if self.base_snapshot_path.is_some() {
-            let mut bst = self.conn.prepare_cached(
-                "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, n.rank_score, n.is_test,
-                        a.summary, COALESCE(a.stale,0)
-                 FROM (SELECT rowid FROM base_snap.search_trigram WHERE search_trigram MATCH ?1) t
-                 INNER JOIN base_snap.nodes n ON n.rowid = t.rowid
-                 LEFT JOIN main.annotations_index a ON a.target_id = n.id
-                 WHERE (?2 IS NULL OR n.kind = ?2)
-                   AND (?3 IS NULL OR n.path = ?3 OR (n.path >= ?4 AND n.path < ?5))
-                   AND NOT EXISTS (SELECT 1 FROM main.tombstones tm WHERE tm.path = n.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = n.path)
-                 LIMIT ?6",
-            )?;
-            for row in bst.query_map(
-                params![
-                    &fts_q,
-                    kind_f,
-                    scope_exact,
-                    scope_lo.as_deref(),
-                    scope_hi.as_deref(),
-                    cap
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)? as u32,
-                        r.get::<_, i64>(5)? as u32,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, f64>(8)?,
-                        r.get::<_, i64>(9)? != 0,
-                        r.get::<_, Option<String>>(10)?,
-                        r.get::<_, i64>(11)? != 0,
-                    ))
-                },
-            )? {
-                let (id, k, name, path, sl, el, sig, sub, rank, is_test, ann_s, ann_st) = row?;
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                let score = score_row(&name, &path, &sig, rank, is_test);
-                hits.push(SearchHit {
-                    id,
-                    kind: k,
-                    name,
-                    path,
-                    start_line: sl,
-                    end_line: el,
-                    signature: sig,
-                    score,
-                    subsystem: sub,
-                    annotation_summary: ann_s,
-                    annotation_stale: ann_st,
-                });
-            }
-        }
-
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         Ok(hits)
@@ -1706,35 +1275,6 @@ impl SkellyStore {
                 .optional()?
             {
                 return Ok(Some(row));
-            }
-        }
-        if self.base_snapshot_path.is_some() {
-            for (sql, p) in [
-                (
-                    "SELECT id, name, path FROM base_snap.nodes n WHERE n.id=?1 AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=n.path) AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=n.path)",
-                    query,
-                ),
-                (
-                    "SELECT id, name, path FROM base_snap.nodes n WHERE n.id=?1 AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=n.path) AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=n.path)",
-                    file_id.as_str(),
-                ),
-                (
-                    "SELECT id, name, path FROM base_snap.nodes n WHERE n.path=?1 AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=n.path) AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=n.path) ORDER BY CASE kind WHEN 'file' THEN 0 ELSE 1 END LIMIT 1",
-                    trim,
-                ),
-                (
-                    "SELECT id, name, path FROM base_snap.nodes n WHERE n.name=?1 AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=n.path) AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=n.path) ORDER BY is_test ASC, is_public DESC, rank_score DESC LIMIT 1",
-                    query,
-                ),
-            ] {
-                if let Some(row) = self
-                    .conn
-                    .prepare_cached(sql)?
-                    .query_row(params![p], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .optional()?
-                {
-                    return Ok(Some(row));
-                }
             }
         }
         Ok(self
@@ -1774,60 +1314,8 @@ impl SkellyStore {
         let mut in_deg_cache: HashMap<String, u32> = HashMap::new();
 
         let per_node_cap = (limit.max(1) * 8).max(256) as i64;
-        let has_base = self.base_snapshot_path.is_some();
-        let (out_sql, in_sql) = if has_base {
-            (
-                "SELECT e.dst_id, e.kind, e.confidence,
-                        COALESCE(n.kind, bn.kind, 'external'), COALESCE(n.name, bn.name, e.dst_id),
-                        COALESCE(n.path, bn.path, ''), COALESCE(n.start_line, bn.start_line, 0), COALESCE(n.signature, bn.signature, '')
-                 FROM main.edges e
-                 LEFT JOIN main.nodes n ON n.id=e.dst_id
-                 LEFT JOIN base_snap.nodes bn ON bn.id=e.dst_id
-                   AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=bn.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=bn.path)
-                 WHERE e.src_id=?1
-                 UNION
-                 SELECT be.dst_id, be.kind, be.confidence,
-                        COALESCE(n.kind, bn.kind, 'external'), COALESCE(n.name, bn.name, be.dst_id),
-                        COALESCE(n.path, bn.path, ''), COALESCE(n.start_line, bn.start_line, 0), COALESCE(n.signature, bn.signature, '')
-                 FROM base_snap.edges be
-                 LEFT JOIN base_snap.nodes bsrc ON bsrc.id=be.src_id
-                 LEFT JOIN main.nodes n ON n.id=be.dst_id
-                 LEFT JOIN base_snap.nodes bn ON bn.id=be.dst_id
-                   AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=bn.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=bn.path)
-                 WHERE be.src_id=?1
-                   AND (bsrc.path IS NULL OR (NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=bsrc.path) AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=bsrc.path)))
-                   AND (n.id IS NOT NULL OR bn.id IS NOT NULL OR be.dst_id LIKE 'ext:%' OR be.dst_id LIKE 'chan:%')
-                 LIMIT ?2",
-                "SELECT e.src_id, e.kind, e.confidence,
-                        COALESCE(n.kind, bn.kind, 'external'), COALESCE(n.name, bn.name, e.src_id),
-                        COALESCE(n.path, bn.path, ''), COALESCE(n.start_line, bn.start_line, 0), COALESCE(n.signature, bn.signature, '')
-                 FROM main.edges e
-                 LEFT JOIN main.nodes n ON n.id=e.src_id
-                 LEFT JOIN base_snap.nodes bn ON bn.id=e.src_id
-                   AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=bn.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=bn.path)
-                 WHERE e.dst_id=?1
-                 UNION
-                 SELECT be.src_id, be.kind, be.confidence,
-                        COALESCE(n.kind, bn.kind, 'external'), COALESCE(n.name, bn.name, be.src_id),
-                        COALESCE(n.path, bn.path, ''), COALESCE(n.start_line, bn.start_line, 0), COALESCE(n.signature, bn.signature, '')
-                 FROM base_snap.edges be
-                 LEFT JOIN main.nodes n ON n.id=be.src_id
-                 LEFT JOIN base_snap.nodes bn ON bn.id=be.src_id
-                   AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path=bn.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path=bn.path)
-                 WHERE be.dst_id=?1
-                   AND (n.id IS NOT NULL OR bn.id IS NOT NULL OR be.src_id LIKE 'ext:%' OR be.src_id LIKE 'chan:%')
-                 LIMIT ?2",
-            )
-        } else {
-            (
-                "SELECT e.dst_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.dst_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.dst_id WHERE e.src_id=?1 LIMIT ?2",
-                "SELECT e.src_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.src_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.src_id WHERE e.dst_id=?1 LIMIT ?2",
-            )
-        };
+        let out_sql = "SELECT e.dst_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.dst_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.dst_id WHERE e.src_id=?1 LIMIT ?2";
+        let in_sql = "SELECT e.src_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.src_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.src_id WHERE e.dst_id=?1 LIMIT ?2";
         let mut out_st = self.conn.prepare_cached(out_sql)?;
         let mut in_st = self.conn.prepare_cached(in_sql)?;
         let mut deg_st = self
@@ -2281,33 +1769,14 @@ impl SkellyStore {
             .map_err(Into::into)
     }
 
-    /// List canonical IDL contract channels (`chan:idl:*`) from local DB and attached base snapshot.
+    /// List canonical IDL contract channels (`chan:idl:*`) from the local DB.
     pub fn list_idl_channels(&self) -> Result<Vec<(String, String)>> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
         let mut st = self
             .conn
             .prepare_cached("SELECT id, name FROM nodes WHERE id LIKE 'chan:idl:%'")?;
-        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, name) = row?;
-            if seen.insert(id.clone()) {
-                out.push((id, name));
-            }
-        }
-        if self.base_snapshot_path.is_some() {
-            let mut bst = self.conn.prepare_cached(
-                "SELECT id, name FROM base_snap.nodes WHERE id LIKE 'chan:idl:%'",
-            )?;
-            for row in
-                bst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
-                let (id, name) = row?;
-                if seen.insert(id.clone()) {
-                    out.push((id, name));
-                }
-            }
-        }
-        Ok(out)
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     pub fn export_graph_snapshot(&self) -> Result<(Vec<GraphNodeLite>, Vec<GraphEdgeLite>)> {
@@ -2392,7 +1861,7 @@ impl SkellyStore {
     }
 
     /// Compact snapshot for `bridge` (1-byte EdgeKind + Confidence per edge; omits unused signature/language/subsystem).
-    /// Respects `SKELLYCODE_MAX_BRIDGE_NODES` (default 250k) and seamlessly merges an attached read-only CI base snapshot.
+    /// Respects `SKELLYCODE_MAX_BRIDGE_NODES` (default 250k).
     #[allow(clippy::type_complexity)]
     pub fn export_bridge_snapshot(
         &self,
@@ -2431,68 +1900,12 @@ impl SkellyStore {
                 nodes.push(n);
             }
         }
-        if self.base_snapshot_path.is_some() && nodes.len() < max_nodes {
-            let rem = (max_nodes - nodes.len()) as i64;
-            let mut bst = self.conn.prepare_cached(
-                "SELECT id, kind, name, path, start_line, is_test FROM base_snap.nodes bn
-                 WHERE bn.kind IN ('file','type','callable','data_channel','directory')
-                   AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
-                   AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)
-                 ORDER BY bn.is_test ASC, bn.rank_score DESC LIMIT ?1",
-            )?;
-            for r in bst.query_map(params![rem], |r| {
-                let kind_s: String = r.get(1)?;
-                Ok(BridgeNodeLite {
-                    id: r.get(0)?,
-                    kind: NodeKind::parse(&kind_s).unwrap_or(NodeKind::File),
-                    name: r.get(2)?,
-                    path: r.get(3)?,
-                    start_line: r.get::<_, i64>(4)? as u32,
-                    is_test: r.get::<_, i64>(5)? != 0,
-                })
-            })? {
-                let n = r?;
-                if !id_to_idx.contains_key(&n.id) {
-                    let idx = nodes.len() as u32;
-                    id_to_idx.insert(n.id.clone(), idx);
-                    nodes.push(n);
-                }
-            }
-        }
         let mut edges = Vec::new();
         {
             let mut st = self
                 .conn
                 .prepare_cached("SELECT src_id, dst_id, kind, confidence FROM edges")?;
             let mut rows = st.query([])?;
-            while let Some(r) = rows.next()? {
-                let src = r.get_ref(0)?.as_str()?;
-                let dst = r.get_ref(1)?.as_str()?;
-                let kind_s = r.get_ref(2)?.as_str()?;
-                let conf_s = r.get_ref(3)?.as_str()?;
-                if let (Some(&u), Some(&v)) = (id_to_idx.get(src), id_to_idx.get(dst))
-                    && u != v
-                {
-                    edges.push((
-                        u,
-                        v,
-                        CompactEdge {
-                            kind: EdgeKind::parse(kind_s).unwrap_or(EdgeKind::Imports),
-                            confidence: Confidence::from_str_lossy(conf_s),
-                        },
-                    ));
-                }
-            }
-        }
-        if self.base_snapshot_path.is_some() {
-            let mut bst = self.conn.prepare_cached(
-                "SELECT be.src_id, be.dst_id, be.kind, be.confidence FROM base_snap.edges be
-                 LEFT JOIN base_snap.nodes bsrc ON bsrc.id = be.src_id
-                 WHERE bsrc.path IS NULL
-                    OR (NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bsrc.path)
-                        AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bsrc.path))",
-            )?;
-            let mut rows = bst.query([])?;
             while let Some(r) = rows.next()? {
                 let src = r.get_ref(0)?.as_str()?;
                 let dst = r.get_ref(1)?.as_str()?;
@@ -2738,7 +2151,6 @@ impl SkellyStore {
     }
 
     /// Indexed lookup of symbol candidates ONLY for the specific callee names referenced in an incremental edit.
-    /// Also queries `base_snap.nodes` when a CI base snapshot is attached so sparse-checkout edits resolve cross-cone calls.
     pub fn load_symbol_candidates_for(
         &self,
         names: &[&str],
@@ -2746,7 +2158,6 @@ impl SkellyStore {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::with_capacity(names.len());
         let mut st_short = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND kind IN ('callable','type')")?;
         let mut st_qual = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND name=?2 AND kind IN ('callable','type')")?;
-        let has_base = self.base_snapshot_path.is_some();
         for &name in names {
             let mut list = Vec::new();
             let mut seen_ids = HashSet::new();
@@ -2773,35 +2184,6 @@ impl SkellyStore {
                     let c = r?;
                     if seen_ids.insert(c.id.clone()) {
                         list.push(c);
-                    }
-                }
-            }
-            if has_base {
-                if is_qual {
-                    let mut bst = self.conn.prepare_cached(
-                        "SELECT id, path, language, subsystem, is_test FROM base_snap.nodes bn
-                         WHERE bn.short_name=?1 AND bn.name=?2 AND bn.kind IN ('callable','type')
-                           AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
-                           AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)",
-                    )?;
-                    for r in bst.query_map(params![short, name], mapper)? {
-                        let c = r?;
-                        if seen_ids.insert(c.id.clone()) {
-                            list.push(c);
-                        }
-                    }
-                } else {
-                    let mut bst = self.conn.prepare_cached(
-                        "SELECT id, path, language, subsystem, is_test FROM base_snap.nodes bn
-                         WHERE bn.short_name=?1 AND bn.kind IN ('callable','type')
-                           AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
-                           AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)",
-                    )?;
-                    for r in bst.query_map(params![name], mapper)? {
-                        let c = r?;
-                        if seen_ids.insert(c.id.clone()) {
-                            list.push(c);
-                        }
                     }
                 }
             }
@@ -3069,19 +2451,6 @@ pub struct CompactEdge {
     pub confidence: Confidence,
 }
 
-fn truncate_word_boundary(s: &str, max_chars: usize) -> String {
-    let line = s.lines().next().unwrap_or("").trim();
-    if line.chars().count() <= max_chars {
-        return line.to_string();
-    }
-    let prefix: String = line.chars().take(max_chars).collect();
-    let trimmed = match prefix.rfind(' ') {
-        Some(idx) if idx >= max_chars / 2 => &prefix[..idx],
-        _ => prefix.as_str(),
-    };
-    format!("{}…", trimmed.trim_end_matches([' ', ',', ';', ':']))
-}
-
 /// Builds the normalized semantic card text for a file node, stripping noisy extension tokens
 /// across all 17 supported languages, build systems, IDL contracts, and shaders.
 pub fn build_semantic_card(path: &str, syms: &str, ann_txt: &str) -> String {
@@ -3130,210 +2499,10 @@ pub fn build_semantic_card(path: &str, syms: &str, ann_txt: &str) -> String {
         .join(" ")
 }
 
-pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> String {
-    let cap = token_budget.saturating_mul(4).max(400);
-    let mut langs = r
-        .languages
-        .iter()
-        .take(8)
-        .map(|(l, c)| format!("{}:{c}", sanitize_inline_untrusted(l)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if r.languages.len() > 8 {
-        let rem_langs = r.languages.len() - 8;
-        let rem_files: usize = r.languages.iter().skip(8).map(|(_, c)| *c).sum();
-        langs.push_str(&format!(", +{rem_langs} other ({rem_files}f)"));
-    }
-    let mut header = format!(
-        "SKELLYCODE {} [{}] mode={}\nstats: {} files, {} nodes, {} edges | langs: {langs}\n",
-        sanitize_inline_untrusted(&r.project_id),
-        r.scale_tier.as_str(),
-        r.persistence_mode,
-        r.file_count,
-        r.node_count,
-        r.edge_count
-    );
-    if r.annotated_count > 0 || !r.stale_annotations.is_empty() {
-        let stale_cnt = r.stale_annotations.len();
-        let active_cnt = r.annotated_count.saturating_sub(stale_cnt);
-        header.push_str(&format!("notes: {active_cnt} active, {stale_cnt} stale\n"));
-    }
-    let mut body = String::new();
-    if !r.stale_annotations.is_empty() {
-        let shown: Vec<String> = r
-            .stale_annotations
-            .iter()
-            .take(5)
-            .map(|s| sanitize_inline_untrusted(s))
-            .collect();
-        let extra = r.stale_annotations.len().saturating_sub(shown.len());
-        if extra > 0 {
-            body.push_str(&format!(
-                "stale_notes: {} (+{extra} more)\n",
-                shown.join(", ")
-            ));
-        } else {
-            body.push_str(&format!("stale_notes: {}\n", shown.join(", ")));
-        }
-    }
-    body.push_str("tree:\n");
-    let mut omitted = 0;
-    for (idx, d) in r.directories.iter().enumerate() {
-        let br = if idx + 1 == r.directories.len() {
-            "└─"
-        } else {
-            "├─"
-        };
-        let clean_dir = sanitize_inline_untrusted(&d.path);
-        let mut blk = format!("{br} {clean_dir}/ ({}f, {}s)", d.file_count, d.symbol_count);
-        if let Some(ref ann) = d.annotation {
-            let short = truncate_word_boundary(&sanitize_inline_untrusted(ann), 84);
-            blk.push_str(&format!(
-                " — {short}{}",
-                if d.stale { " [STALE]" } else { "" }
-            ));
-        }
-        blk.push('\n');
-        for f in &d.key_files {
-            let fname_raw = Path::new(&f.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&f.path);
-            let fname = sanitize_inline_untrusted(fname_raw);
-            let syms = if f.symbols.is_empty() {
-                String::new()
-            } else {
-                let mut picked = String::new();
-                for s in f.symbols.iter().take(5) {
-                    let clean_s = sanitize_inline_untrusted(s);
-                    let add = if picked.is_empty() {
-                        clean_s.len()
-                    } else {
-                        clean_s.len() + 2
-                    };
-                    if !picked.is_empty() && picked.len() + add > 72 {
-                        break;
-                    }
-                    if !picked.is_empty() {
-                        picked.push_str(", ");
-                    }
-                    picked.push_str(&clean_s);
-                }
-                format!(" [{picked}]")
-            };
-            blk.push_str(&format!("   · {fname} ({}L){syms}\n", f.line_count));
-        }
-        if !d.key_files.is_empty() && d.file_count > d.key_files.len() {
-            let extra_files = d.file_count - d.key_files.len();
-            blk.push_str(&format!("   · ... (+{extra_files} more files)\n"));
-        }
-        if header.len() + body.len() + blk.len() + 180 > cap {
-            omitted = r.directories.len() - idx;
-            break;
-        }
-        body.push_str(&blk);
-    }
-    let total_omitted = r.total_dirs.saturating_sub(r.directories.len()) + omitted;
-    if total_omitted > 0 || r.truncated {
-        body.push_str(&format!(
-            "... (+{total_omitted} more dirs omitted; pass scope/search to drill down)\n"
-        ));
-    }
-    frame_untrusted_output(&header, &body)
-}
-
-pub fn format_search_compact(query: &str, hits: &[SearchHit], token_budget: usize) -> String {
-    let cap = token_budget.saturating_mul(4).max(400);
-    let clean_q = sanitize_inline_untrusted(query);
-    let header = format!("SEARCH \"{clean_q}\" ({} hits)\n", hits.len());
-    if hits.is_empty() {
-        return header;
-    }
-    let mut body = String::new();
-    let mut shown = 0;
-    for h in hits {
-        let clean_path = sanitize_inline_untrusted(&h.path);
-        let clean_name = sanitize_inline_untrusted(&h.name);
-        let loc = if h.start_line > 0 {
-            format!("{clean_path}:{}", h.start_line)
-        } else {
-            clean_path
-        };
-        let mut line = format!("• [{}] {clean_name} ({loc})\n", h.kind);
-        if !h.signature.is_empty() {
-            let clean_sig: String = sanitize_inline_untrusted(&h.signature)
-                .chars()
-                .take(66)
-                .collect();
-            line.push_str(&format!("  sig: {clean_sig}\n"));
-        }
-        if let Some(ref ann) = h.annotation_summary {
-            let short: String = sanitize_inline_untrusted(ann).chars().take(60).collect();
-            line.push_str(&format!(
-                "  note: {short}{}\n",
-                if h.annotation_stale { " [STALE]" } else { "" }
-            ));
-        }
-        line.push_str(&format!("  id: {}\n", sanitize_inline_untrusted(&h.id)));
-        if header.len() + body.len() + line.len() + 180 > cap {
-            break;
-        }
-        body.push_str(&line);
-        shown += 1;
-    }
-    if shown < hits.len() {
-        body.push_str(&format!(
-            "... (+{} more hits omitted by token budget)\n",
-            hits.len() - shown
-        ));
-    }
-    frame_untrusted_output(&header, &body)
-}
-
-pub fn format_traverse_compact(r: &TraverseReport, token_budget: usize) -> String {
-    let cap = token_budget.saturating_mul(4).max(400);
-    let mut header = String::from("TRAVERSE\n");
-    if r.has_uncertain_edges {
-        header.push_str("! note: includes heuristic/dynamic edges (lower bound)\n");
-    }
-    let mut body = format!(
-        "root: {} ({}) [{}]\n",
-        sanitize_inline_untrusted(&r.root_name),
-        sanitize_inline_untrusted(&r.root_path),
-        sanitize_inline_untrusted(&r.root_id)
-    );
-    let mut shown = 0;
-    for it in &r.items {
-        let arrow = if it.direction == "out" { "->" } else { "<-" };
-        let clean_path = sanitize_inline_untrusted(&it.path);
-        let loc = if it.start_line > 0 {
-            format!("{clean_path}:{}", it.start_line)
-        } else {
-            clean_path
-        };
-        let line = format!(
-            "  d{} {arrow} [{}|{}] {} ({loc})\n",
-            it.depth,
-            it.edge_kind,
-            it.confidence,
-            sanitize_inline_untrusted(&it.name)
-        );
-        if header.len() + body.len() + line.len() + 180 > cap {
-            break;
-        }
-        body.push_str(&line);
-        shown += 1;
-    }
-    let rem = r.omitted_count + r.items.len().saturating_sub(shown);
-    if rem > 0 {
-        body.push_str(&format!("... (+{rem} more neighbors omitted)\n"));
-    }
-    frame_untrusted_output(&header, &body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{format_overview_compact, format_search_compact};
     use crate::identity::resolve_project_identity;
     use std::sync::Arc;
     use std::thread;
@@ -4414,29 +3583,27 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_export_import_and_stacked_delta_overlay_shadow_and_tombstone_cleanly() {
+    fn export_bridge_snapshot_bounded_caps_nodes_and_keeps_prod_ranks() {
         let tmp = tempfile::tempdir().unwrap();
         let id = resolve_project_identity(tmp.path()).unwrap();
-
-        // 1. Build a CI base DB with 3 files (a -> b, c)
-        let ci_db = tmp.path().join("ci.db");
-        let mut ci = SkellyStore::open(&ci_db).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("bounded.db")).unwrap();
         let files = vec![
             mk_file("src/a.rs", "rust", "ha"),
             mk_file("src/b.rs", "rust", "hb"),
-            mk_file("src/c.rs", "rust", "hc"),
+            mk_file("tests/t.rs", "rust", "ht"),
         ];
+        let mut test_node = NodeRecord::simple(
+            "sym:tests/t.rs#test_fn",
+            NodeKind::Callable,
+            "test_fn",
+            "tests/t.rs",
+            "rust",
+            "ht1",
+            0.99,
+            "tests",
+        );
+        test_node.is_test = true;
         let nodes = vec![
-            NodeRecord::simple(
-                "file:src/a.rs",
-                NodeKind::File,
-                "a.rs",
-                "src/a.rs",
-                "rust",
-                "ha",
-                0.7,
-                "src",
-            ),
             NodeRecord::simple(
                 "sym:src/a.rs#alpha_fn",
                 NodeKind::Callable,
@@ -4444,172 +3611,40 @@ mod tests {
                 "src/a.rs",
                 "rust",
                 "ha1",
-                0.8,
+                0.9,
                 "src",
             ),
             NodeRecord::simple(
-                "file:src/b.rs",
-                NodeKind::File,
-                "b.rs",
-                "src/b.rs",
-                "rust",
-                "hb",
-                0.7,
-                "src",
-            ),
-            NodeRecord::simple(
-                "sym:src/b.rs#beta_old",
+                "sym:src/b.rs#beta_fn",
                 NodeKind::Callable,
-                "beta_old",
+                "beta_fn",
                 "src/b.rs",
                 "rust",
                 "hb1",
                 0.8,
                 "src",
             ),
-            NodeRecord::simple(
-                "file:src/c.rs",
-                NodeKind::File,
-                "c.rs",
-                "src/c.rs",
-                "rust",
-                "hc",
-                0.7,
-                "src",
-            ),
-            NodeRecord::simple(
-                "sym:src/c.rs#gamma_removed",
-                NodeKind::Callable,
-                "gamma_removed",
-                "src/c.rs",
-                "rust",
-                "hc1",
-                0.8,
-                "src",
-            ),
+            test_node,
         ];
         let edges = vec![EdgeRecord::new(
             "sym:src/a.rs#alpha_fn",
-            "sym:src/b.rs#beta_old",
+            "sym:src/b.rs#beta_fn",
             EdgeKind::Calls,
             Confidence::ResolvedAst,
             "call",
         )];
-        ci.apply_incremental_update(&id, &[], &files, &nodes, &edges)
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &edges)
             .unwrap();
 
-        let snap_path = tmp.path().join("ci_snapshot.db");
-        let exp = ci.export_snapshot(&snap_path).unwrap();
-        assert_eq!(exp.file_count, 3);
-        assert_eq!(exp.sha256.len(), 64);
-
-        // 2. Tampered SHA-256 must fail closed on import
-        let delta_dir = tmp.path().join("delta_cache");
-        assert!(
-            SkellyStore::import_snapshot(&snap_path, &delta_dir, Some("0".repeat(64).as_str()))
-                .is_err()
-        );
-
-        // 3. Valid SHA-256 import attaches base_snapshot.db to local delta graph.db
-        let imp = SkellyStore::import_snapshot(&snap_path, &delta_dir, Some(&exp.sha256)).unwrap();
-        assert_eq!(imp.file_count, 3);
-
-        let mut delta = SkellyStore::open(&delta_dir.join("graph.db")).unwrap();
-        assert!(delta.has_base_snapshot());
-        assert_eq!(delta.file_count().unwrap(), 3);
-        // Unchanged base symbol alpha_fn is searchable immediately without re-indexing
-        assert!(
-            delta
-                .search("alpha_fn", None, None, 5)
-                .unwrap()
-                .iter()
-                .any(|h| h.name == "alpha_fn")
-        );
-
-        // 4. Local delta modifies src/b.rs (beta_old -> beta_new) and deletes src/c.rs
-        let mod_files = vec![mk_file("src/b.rs", "rust", "hb_v2")];
-        let mod_nodes = vec![
-            NodeRecord::simple(
-                "file:src/b.rs",
-                NodeKind::File,
-                "b.rs",
-                "src/b.rs",
-                "rust",
-                "hb_v2",
-                0.7,
-                "src",
-            ),
-            NodeRecord::simple(
-                "sym:src/b.rs#beta_new",
-                NodeKind::Callable,
-                "beta_new",
-                "src/b.rs",
-                "rust",
-                "hb2",
-                0.9,
-                "src",
-            ),
-        ];
-        let mod_edges = vec![EdgeRecord::new(
-            "sym:src/b.rs#beta_new",
-            "sym:src/a.rs#alpha_fn",
-            EdgeKind::Calls,
-            Confidence::ResolvedAst,
-            "call_base",
-        )];
-        delta
-            .apply_incremental_update(
-                &id,
-                &["src/c.rs".into()],
-                &mod_files,
-                &mod_nodes,
-                &mod_edges,
-            )
-            .unwrap();
-
-        // File count: a.rs (base) + b.rs (delta, shadows base) = 2 (c.rs tombstoned!)
-        assert_eq!(delta.file_count().unwrap(), 2);
-        assert!(
-            delta
-                .search("beta_new", None, None, 5)
-                .unwrap()
-                .iter()
-                .any(|h| h.name == "beta_new")
-        );
-        assert!(
-            !delta
-                .search("beta_old", None, None, 5)
-                .unwrap()
-                .iter()
-                .any(|h| h.name == "beta_old"),
-            "shadowed base symbol must not appear"
-        );
-        assert!(
-            delta
-                .search("gamma_removed", None, None, 5)
-                .unwrap()
-                .is_empty(),
-            "tombstoned base file must not appear"
-        );
-
-        // Traverse from local delta symbol beta_new -> unchanged base symbol alpha_fn
-        let trav = delta
-            .traverse("beta_new", TraverseDirection::Outgoing, None, 1, 10)
-            .unwrap()
-            .unwrap();
-        assert!(
-            trav.items.iter().any(|i| i.name == "alpha_fn"),
-            "got: {:?}",
-            trav.items
-        );
-
-        // Bounded bridge snapshot strictly caps node count keeping highest-rank production nodes
-        let (bnodes, _) = delta.export_bridge_snapshot_bounded(2).unwrap();
+        let (bnodes, bedges) = store.export_bridge_snapshot_bounded(2).unwrap();
         assert_eq!(bnodes.len(), 2);
+        assert!(bnodes.iter().all(|n| !n.is_test));
+        assert_eq!(bedges.len(), 1);
     }
 
     #[test]
-    fn v5_db_upgrades_non_destructively_to_v6_with_tombstones_and_trigram() {
+    fn v5_db_upgrades_non_destructively_to_v7_with_trigram() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("legacy_v5.db");
         {
@@ -4624,16 +3659,57 @@ mod tests {
                  CREATE TABLE embeddings (entity_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL, dims INTEGER NOT NULL, vector BLOB NOT NULL);
                  INSERT INTO files VALUES ('src/keep.rs','rust','h1',10,1,0);
                  INSERT INTO nodes VALUES ('sym:src/keep.rs#keep_fn','callable','keep_fn','keep_fn','src/keep.rs','rust',1,1,'pub fn keep_fn()','','h1',0.8,'src',0,1);
-                 PRAGMA user_version = 5;"
-            ).unwrap();
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
         }
         let store = SkellyStore::open(&db_path).unwrap();
         assert_eq!(
             store.file_count().unwrap(),
             1,
-            "v5->v6 upgrade must preserve existing files/nodes"
+            "v5->v7 upgrade must preserve existing files/nodes"
         );
         assert!(store.resolve_entity_id("keep_fn").unwrap().is_some());
+    }
+
+    #[test]
+    fn existing_v7_db_opens_seamlessly_and_future_schema_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("existing_v7.db");
+        {
+            let store = SkellyStore::open(&db_path).unwrap();
+            let id = resolve_project_identity(tmp.path()).unwrap();
+            let mut store = store;
+            store
+                .apply_incremental_update(
+                    &id,
+                    &[],
+                    &[mk_file("src/ok.rs", "rust", "h1")],
+                    &[NodeRecord::simple(
+                        "file:src/ok.rs",
+                        NodeKind::File,
+                        "ok.rs",
+                        "src/ok.rs",
+                        "rust",
+                        "h1",
+                        0.7,
+                        "src",
+                    )],
+                    &[],
+                )
+                .unwrap();
+        }
+        // Re-opening existing v7 DB works without migration
+        let reopened = SkellyStore::open(&db_path).unwrap();
+        assert_eq!(reopened.file_count().unwrap(), 1);
+        drop(reopened);
+
+        // Future schema version (> 7) must still fail closed
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 8;").unwrap();
+        drop(conn);
+        assert!(SkellyStore::open(&db_path).is_err());
+        assert!(SkellyStore::open_read_only(&db_path).is_err());
     }
 
     #[test]
