@@ -283,6 +283,7 @@ pub struct RepoResolutionContext {
     rust_ws_deps: HashMap<String, String>,
     js_aliases: Vec<(String, String)>,
     js_packages: HashMap<String, String>,
+    js_package_manifests: HashMap<String, String>,
     go_modules: Vec<(String, String)>,
     go_dir_files: HashMap<String, String>,
     suffix_index: HashMap<String, Vec<String>>,
@@ -362,7 +363,8 @@ impl RepoResolutionContext {
 
         let (mut rust_crates, mut rust_crate_entries, mut rust_ws_deps) =
             (HashMap::new(), HashMap::new(), HashMap::new());
-        let (mut js_aliases, mut js_packages) = (Vec::new(), HashMap::new());
+        let (mut js_aliases, mut js_packages, mut js_package_manifests) =
+            (Vec::new(), HashMap::new(), HashMap::new());
 
         for (rel, _, _) in files {
             let fname = rel.rsplit('/').next().unwrap_or(rel.as_str());
@@ -418,6 +420,7 @@ impl RepoResolutionContext {
                         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
                         && let Some(name) = val.get("name").and_then(|v| v.as_str())
                     {
+                        js_package_manifests.insert(name.into(), rel.clone());
                         let main = val.get("main").and_then(|v| v.as_str()).unwrap_or("");
                         for c in [
                             main,
@@ -507,11 +510,27 @@ impl RepoResolutionContext {
             rust_ws_deps,
             js_aliases,
             js_packages,
+            js_package_manifests,
             go_modules,
             go_dir_files,
             suffix_index,
             stem_index,
         }
+    }
+
+    pub fn resolve_npm_dep(&self, pkg_name: &str) -> Option<&str> {
+        self.js_packages
+            .get(pkg_name)
+            .or_else(|| self.js_package_manifests.get(pkg_name))
+            .map(String::as_str)
+    }
+
+    pub fn resolve_config_file_ref(&self, config_rel: &str, target_rel: &str) -> Option<String> {
+        let norm = join_rel(parent_dir(config_rel), target_rel)?;
+        if self.file_set.contains(&norm) {
+            return Some(norm);
+        }
+        self.probe_js(&norm)
     }
 
     pub fn resolve_cargo_dep(&self, cargo_toml_rel: &str, dep: &CargoDepRaw) -> Option<String> {
@@ -780,6 +799,32 @@ impl RepoResolutionContext {
                 }
                 Vec::new()
             }
+            "python" => {
+                let norm = raw.replace(['\n', '\r', '(', ')'], " ");
+                let t = norm.trim();
+                let mut out = Vec::new();
+                if let Some(rest) = t.strip_prefix("from ") {
+                    let mod_p = rest.split_once(" import ").map_or(rest, |(m, _)| m).trim();
+                    if !mod_p.starts_with('.') && mod_p != "__future__" {
+                        let top = mod_p.split('.').next().unwrap_or("").trim();
+                        if !top.is_empty() {
+                            out.push(top.to_string());
+                        }
+                    }
+                } else if let Some(rest) = t.strip_prefix("import ") {
+                    for target in rest
+                        .split(',')
+                        .filter_map(|i| i.split(" as ").next())
+                        .map(str::trim)
+                    {
+                        let top = target.split('.').next().unwrap_or("").trim();
+                        if !top.is_empty() && !out.iter().any(|s| s == top) {
+                            out.push(top.to_string());
+                        }
+                    }
+                }
+                out
+            }
             _ => {
                 let t: String = raw.chars().take(60).collect();
                 if t.is_empty() { Vec::new() } else { vec![t] }
@@ -852,8 +897,24 @@ impl RepoResolutionContext {
             self.probe_mod(base, segs, &[".py", "/__init__.py"])
                 .or_else(|| self.probe_mod("src", segs, &[".py", "/__init__.py"]))
         };
+        let probe_py_ancestors = |segs: &[&str]| -> Option<String> {
+            if let Some(h) = probe_py("", segs) {
+                return Some(h);
+            }
+            let mut dir = parent_dir(src);
+            while !dir.is_empty() {
+                if let Some(h) = self.probe_mod(dir, segs, &[".py", "/__init__.py"]) {
+                    return Some(h);
+                }
+                dir = parent_dir(dir);
+            }
+            None
+        };
         if let Some(rest) = t.strip_prefix("from ") {
             let (mod_p, items_p) = rest.split_once(" import ").unwrap_or((rest, ""));
+            if mod_p.trim() == "__future__" {
+                return out;
+            }
             let dots = mod_p.trim().chars().take_while(|&c| c == '.').count();
             let segs: Vec<&str> = mod_p.trim()[dots..]
                 .split('.')
@@ -869,7 +930,12 @@ impl RepoResolutionContext {
                 String::new()
             };
             let mut matched = false;
-            if let Some(h) = probe_py(&base, &segs) {
+            let hit = if dots > 0 {
+                probe_py(&base, &segs)
+            } else {
+                probe_py_ancestors(&segs)
+            };
+            if let Some(h) = hit {
                 out.push((h, Confidence::ResolvedAst));
                 matched = true;
             }
@@ -882,7 +948,12 @@ impl RepoResolutionContext {
                 {
                     let mut full = segs.clone();
                     full.push(item);
-                    if let Some(h) = probe_py(&base, &full) {
+                    let item_hit = if dots > 0 {
+                        probe_py(&base, &full)
+                    } else {
+                        probe_py_ancestors(&full)
+                    };
+                    if let Some(h) = item_hit {
                         out.push((h, Confidence::ResolvedAst));
                     }
                 }
@@ -896,7 +967,7 @@ impl RepoResolutionContext {
                 let segs: Vec<&str> = target.split('.').filter(|s| !s.is_empty()).collect();
                 if let Some(h) = (1..=segs.len())
                     .rev()
-                    .find_map(|l| probe_py("", &segs[..l]))
+                    .find_map(|l| probe_py_ancestors(&segs[..l]))
                 {
                     out.push((h, Confidence::ResolvedAst));
                 }

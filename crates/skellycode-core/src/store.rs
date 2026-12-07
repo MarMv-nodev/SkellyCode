@@ -162,6 +162,15 @@ impl SkellyStore {
              PRAGMA foreign_keys=ON; PRAGMA cache_size=-32000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;",
         )?;
         harden_sqlite_permissions(db_path);
+        let uv: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if uv > SCHEMA_USER_VERSION {
+            anyhow::bail!(
+                "SQLite graph at {} uses newer schema v{uv} than this skellycode binary supports (v{SCHEMA_USER_VERSION}); upgrade or restart the skellycode binary/MCP server",
+                db_path.display()
+            );
+        }
         let mut store = Self {
             conn,
             db_path: db_path.to_path_buf(),
@@ -171,6 +180,12 @@ impl SkellyStore {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
+        if uv > SCHEMA_USER_VERSION {
+            anyhow::bail!(
+                "SQLite graph at {} uses newer schema v{uv} than this skellycode binary supports (v{SCHEMA_USER_VERSION}); upgrade or restart the skellycode binary/MCP server",
+                db_path.display()
+            );
+        }
         if uv < SCHEMA_USER_VERSION {
             store.init_schema(uv)?;
         }
@@ -208,6 +223,15 @@ impl SkellyStore {
         let _ = conn.execute_batch(
             "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; PRAGMA mmap_size=134217728;",
         );
+        let uv: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if uv > SCHEMA_USER_VERSION {
+            anyhow::bail!(
+                "SQLite graph at {} uses newer schema v{uv} than this skellycode binary supports (v{SCHEMA_USER_VERSION}); upgrade or restart the skellycode binary/MCP server",
+                db_path.display()
+            );
+        }
         let mut store = Self {
             conn,
             db_path: db_path.to_path_buf(),
@@ -2057,7 +2081,7 @@ impl SkellyStore {
                         .unwrap_or((None, false));
                     let key_files = files
                         .iter()
-                        .take(12)
+                        .take(32)
                         .map(|(p, l, lc)| FileOutline {
                             path: p.clone(),
                             language: l.clone(),
@@ -3085,13 +3109,18 @@ pub fn build_semantic_card(path: &str, syms: &str, ann_txt: &str) -> String {
 
 pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(400);
-    let langs = r
+    let mut langs = r
         .languages
         .iter()
-        .take(6)
+        .take(8)
         .map(|(l, c)| format!("{}:{c}", sanitize_inline_untrusted(l)))
         .collect::<Vec<_>>()
         .join(", ");
+    if r.languages.len() > 8 {
+        let rem_langs = r.languages.len() - 8;
+        let rem_files: usize = r.languages.iter().skip(8).map(|(_, c)| *c).sum();
+        langs.push_str(&format!(", +{rem_langs} other ({rem_files}f)"));
+    }
     let mut header = format!(
         "SKELLYCODE {} [{}] mode={}\nstats: {} files, {} nodes, {} edges | langs: {langs}\n",
         sanitize_inline_untrusted(&r.project_id),
@@ -3170,6 +3199,10 @@ pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> Strin
                 format!(" [{picked}]")
             };
             blk.push_str(&format!("   · {fname} ({}L){syms}\n", f.line_count));
+        }
+        if !d.key_files.is_empty() && d.file_count > d.key_files.len() {
+            let extra_files = d.file_count - d.key_files.len();
+            blk.push_str(&format!("   · ... (+{extra_files} more files)\n"));
         }
         if header.len() + body.len() + blk.len() + 180 > cap {
             omitted = r.directories.len() - idx;
@@ -4851,5 +4884,77 @@ mod tests {
         let q = crate::embeddings::Embedder::embed_one(&MockEmbB, "payment");
         let ranked = store.vector_search(&q, "model-b", None, false, 2).unwrap();
         assert_eq!(ranked[0].0, "file:src/payments.rs");
+    }
+
+    #[test]
+    fn open_and_open_read_only_reject_newer_schema_user_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("future.db");
+        {
+            let store = SkellyStore::open(&db).unwrap();
+            store
+                .conn
+                .execute_batch("PRAGMA user_version = 999;")
+                .unwrap();
+        }
+        let err_rw = SkellyStore::open(&db)
+            .err()
+            .expect("open must reject newer schema");
+        assert!(err_rw.to_string().contains("newer schema v999"), "{err_rw}");
+        let err_ro = SkellyStore::open_read_only(&db)
+            .err()
+            .expect("open_read_only must reject newer schema");
+        assert!(err_ro.to_string().contains("newer schema v999"), "{err_ro}");
+    }
+
+    #[test]
+    fn overview_lists_up_to_32_files_marks_overflow_and_reconciles_languages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("ov.db")).unwrap();
+        let langs = [
+            "rust",
+            "python",
+            "json",
+            "yaml",
+            "toml",
+            "markdown",
+            "bash",
+            "javascript",
+            "go",
+            "java",
+        ];
+        let mut files = Vec::new();
+        let mut nodes = Vec::new();
+        for i in 0..35 {
+            let lang = langs[i % langs.len()];
+            let p = format!("src/f{i:02}.rs");
+            files.push(mk_file(&p, lang, "h"));
+            nodes.push(NodeRecord::simple(
+                format!("file:{p}"),
+                NodeKind::File,
+                format!("f{i:02}.rs"),
+                &p,
+                lang,
+                "h",
+                0.7,
+                "src",
+            ));
+        }
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
+        let rep = store.overview(&id, "solo", 30, true).unwrap();
+        assert_eq!(rep.directories[0].key_files.len(), 32);
+        let txt = format_overview_compact(&rep, 8000);
+        assert!(txt.contains("f12.rs"), "13th file must be visible:\n{txt}");
+        assert!(
+            txt.contains("(+3 more files)"),
+            "overflow indicator must be printed:\n{txt}"
+        );
+        assert!(
+            txt.contains("+2 other ("),
+            "langs header must account for >8 languages:\n{txt}"
+        );
     }
 }
