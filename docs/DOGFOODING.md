@@ -75,3 +75,31 @@ Strict map-first, route-by-route dogfooding audit comparing SkellyCode's generat
 
 **Result:** **0 discrepancies** across all 10 directory routes (27 files, 268 nodes, 571 edges; bogus callable symbols `bracketLeft`, `attempts`, `perfectAttempts`, `drillPerfectAttempts`, `fullSongs`, `midis` eliminated; `createMemoryStorage` and React components/arrow functions preserved).
 **Total rounds across SkellyCode (2) + Piano (2):** 4 (threshold `< 4` for Inkview not met -> dogfooding loop complete).
+
+---
+
+## Round 5 (Inkview Round 1) — `/home/marmv/Dev/inkview` (Read-Only Target)
+
+**Scope:** All 7 directory routes from `overview` (`./`, `.engram/`, `odd/tasks/`, `src/`, `src/app/`, `src/app/ui/`, `src/canvas/` — 32 files, 569 nodes, 1649 edges). Note: `data/dev.inkview.Inkview.{desktop,svg}` are non-code desktop/icon assets intentionally outside code graph indexing.
+
+**Discrepancies Found (4 engine bugs):**
+
+- **I1 (High) — Rust fully-qualified crate/module calls without `use` disconnected (`treesitter.rs`, `resolver.rs`, `indexer.rs`):**
+  - `src/main.rs` calls `inkview::app::run()` without a `use` statement, leaving `src/main.rs` with 0 `imports` and `main` with 0 `calls` to `src/app/mod.rs#run`. Similarly, `src/canvas/decode.rs` calls `resvg::render(...)` without `use resvg::...`, missing `ext:import:resvg`.
+  - **Fix:** Capture Rust lowercase qualified call paths (`raw_qualified_calls`) and resolve them via `RepoResolutionContext::resolve_rust_qualified_path` (resolving internal paths to `file:*` and declared Cargo external crates to `ext:import:<crate>` without false positives on imported submodules like `fs`).
+- **I2 (High) — Rust associated `type` items inside `impl`/`trait` pollute top-level symbols (`treesitter.rs`):**
+  - `src/canvas_widget.rs` emitted standalone top-level `Type` nodes `Type` and `ParentType` from `impl ObjectSubclass for InkCanvas`.
+  - **Fix:** Skip `type_item` when `ctx.lang == CodeLang::Rust && parent_scope.is_some()`.
+- **I3 (Medium) — Rust crate aliases emit phantom external crates (`resolver.rs`, `indexer.rs`):**
+  - `use libadwaita as adw; use adw::prelude::*;` across 5 files in `src/app/` emitted phantom `ext:import:adw` alongside `ext:import:libadwaita`.
+  - **Fix:** Collect per-file Rust `use <orig> as <alias>;` aliases via `collect_rust_use_aliases`, canonicalize external targets, and deduplicate `ext:import:*` per file.
+- **I4 (Critical) — Generic static calls falsely resolve to unrelated local/imported `new` methods (`treesitter.rs`, `store.rs`, `indexer.rs`):**
+  - `static VIRTUAL_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);` in `src/app/mod.rs` falsely resolved to `file:src/app/mod.rs -> calls -> AppController::new`.
+  - `gtk4::GestureDrag::new()` in `src/app/input.rs` falsely resolved to `AppController::setup_canvas_gestures -> calls -> InkCanvas::new`, corrupting `bridge --from InkCanvas --to ImageDocument`.
+  - **Fix:** Preserve `Type::method` qualifier (including `Self::method` -> `EnclosingType::method`) on qualified static calls in `treesitter.rs` and index scoped methods under both `short_name` and `Type::method` in `store.rs` and `indexer.rs`.
+
+---
+
+## Round 6 (Inkview Round 2) — `/home/marmv/Dev/inkview` (Read-Only Target)
+
+**Result:** **0 discrepancies** across all 7 directory routes (`src/main.rs` -> `imports src/app/mod.rs` & `main` -> `calls run`; `src/canvas_widget.rs` free of `Type`/`ParentType` noise; `src/app/*` free of phantom `ext:import:adw` and bogus `AtomicU64::new`/`GestureDrag::new` calls; `src/canvas/decode.rs` imports `ext:import:resvg`; `bridge InkCanvas <-> ImageDocument` routes through real `render_canvas_snapshot -> ImageDocument::has_alpha` edges).

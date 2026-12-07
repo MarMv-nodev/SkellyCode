@@ -281,6 +281,7 @@ pub struct RepoResolutionContext {
     rust_crates: HashMap<String, String>,
     rust_crate_entries: HashMap<String, String>,
     rust_ws_deps: HashMap<String, String>,
+    rust_declared_ext_crates: HashSet<String>,
     js_aliases: Vec<(String, String)>,
     js_packages: HashMap<String, String>,
     js_package_manifests: HashMap<String, String>,
@@ -361,8 +362,17 @@ impl RepoResolutionContext {
             }
         }
 
-        let (mut rust_crates, mut rust_crate_entries, mut rust_ws_deps) =
-            (HashMap::new(), HashMap::new(), HashMap::new());
+        let (
+            mut rust_crates,
+            mut rust_crate_entries,
+            mut rust_ws_deps,
+            mut rust_declared_ext_crates,
+        ) = (
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashSet::new(),
+        );
         let (mut js_aliases, mut js_packages, mut js_package_manifests) =
             (Vec::new(), HashMap::new(), HashMap::new());
 
@@ -394,6 +404,24 @@ impl RepoResolutionContext {
                             {
                                 rust_crates.insert(name.into(), dir.into());
                                 rust_crates.insert(name.replace('-', "_"), dir.into());
+                            }
+                        }
+                        let mut collect_ext = |t: &toml::Table| {
+                            for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                                if let Some(deps) = t.get(sec).and_then(|v| v.as_table()) {
+                                    for dep in deps.keys() {
+                                        rust_declared_ext_crates.insert(dep.clone());
+                                        rust_declared_ext_crates.insert(dep.replace('-', "_"));
+                                    }
+                                }
+                            }
+                        };
+                        collect_ext(&tbl);
+                        if let Some(targets) = tbl.get("target").and_then(|v| v.as_table()) {
+                            for tv in targets.values() {
+                                if let Some(tt) = tv.as_table() {
+                                    collect_ext(tt);
+                                }
                             }
                         }
                         if let Some(ws) = tbl
@@ -508,6 +536,7 @@ impl RepoResolutionContext {
             rust_crates,
             rust_crate_entries,
             rust_ws_deps,
+            rust_declared_ext_crates,
             js_aliases,
             js_packages,
             js_package_manifests,
@@ -515,6 +544,35 @@ impl RepoResolutionContext {
             go_dir_files,
             suffix_index,
             stem_index,
+        }
+    }
+
+    pub fn is_internal_rust_crate(&self, name: &str) -> bool {
+        self.rust_crates.contains_key(name)
+    }
+
+    pub fn resolve_rust_qualified_path(
+        &self,
+        src: &str,
+        path: &str,
+    ) -> (Vec<(String, Confidence)>, Option<String>) {
+        let res = self.resolve_rust(src, &format!("use {path};"));
+        if !res.is_empty() {
+            return (res, None);
+        }
+        let first = path
+            .trim()
+            .trim_start_matches("::")
+            .split("::")
+            .next()
+            .unwrap_or("");
+        if !first.is_empty()
+            && !self.rust_crates.contains_key(first)
+            && self.rust_declared_ext_crates.contains(first)
+        {
+            (Vec::new(), Some(first.to_string()))
+        } else {
+            (Vec::new(), None)
         }
     }
 
@@ -1290,6 +1348,32 @@ fn strip_rust_vis(s: &str) -> &str {
         }
     }
     s
+}
+
+pub fn collect_rust_use_aliases(raw_imports: &[String]) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for raw in raw_imports {
+        let body = strip_rust_vis(raw.trim().trim_end_matches(';').trim());
+        let Some(use_expr) = body.strip_prefix("use ") else {
+            continue;
+        };
+        for path_str in expand_rust_use_tree(use_expr) {
+            if let Some((orig, alias)) = path_str.split_once(" as ") {
+                let alias = alias.trim();
+                let first = orig
+                    .trim()
+                    .trim_start_matches("::")
+                    .split("::")
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !alias.is_empty() && alias != "_" && !first.is_empty() {
+                    aliases.insert(alias.to_string(), first.to_string());
+                }
+            }
+        }
+    }
+    aliases
 }
 
 fn expand_rust_use_tree(expr: &str) -> Vec<String> {

@@ -2723,30 +2723,36 @@ impl SkellyStore {
 
     pub fn load_symbol_candidates(&self) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::new();
-        for r in self.conn.prepare_cached("SELECT short_name, id, path, language, subsystem, is_test FROM nodes WHERE kind IN ('callable','type')")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, SymbolCandidate {
-                id: r.get(1)?, file_path: r.get(2)?, language: r.get(3)?, subsystem: r.get(4)?, is_test: r.get::<_, i64>(5)? != 0,
+        for r in self.conn.prepare_cached("SELECT name, short_name, id, path, language, subsystem, is_test FROM nodes WHERE kind IN ('callable','type')")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, SymbolCandidate {
+                id: r.get(2)?, file_path: r.get(3)?, language: r.get(4)?, subsystem: r.get(5)?, is_test: r.get::<_, i64>(6)? != 0,
             })))?
         {
-            let (sn, cand) = r?;
+            let (full_name, sn, cand) = r?;
+            if full_name != sn && full_name.contains("::") {
+                map.entry(full_name).or_default().push(cand.clone());
+            }
             map.entry(sn).or_default().push(cand);
         }
         Ok(map)
     }
 
-    /// Indexed lookup of symbol candidates ONLY for the specific callee short names referenced in an incremental edit.
+    /// Indexed lookup of symbol candidates ONLY for the specific callee names referenced in an incremental edit.
     /// Also queries `base_snap.nodes` when a CI base snapshot is attached so sparse-checkout edits resolve cross-cone calls.
     pub fn load_symbol_candidates_for(
         &self,
         names: &[&str],
     ) -> Result<HashMap<String, Vec<SymbolCandidate>>> {
         let mut map: HashMap<String, Vec<SymbolCandidate>> = HashMap::with_capacity(names.len());
-        let mut st = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND kind IN ('callable','type')")?;
+        let mut st_short = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND kind IN ('callable','type')")?;
+        let mut st_qual = self.conn.prepare_cached("SELECT id, path, language, subsystem, is_test FROM nodes WHERE short_name=?1 AND name=?2 AND kind IN ('callable','type')")?;
         let has_base = self.base_snapshot_path.is_some();
         for &name in names {
             let mut list = Vec::new();
             let mut seen_ids = HashSet::new();
-            for r in st.query_map(params![name], |r| {
+            let is_qual = name.contains("::");
+            let short = name.rsplit("::").next().unwrap_or(name);
+            let mapper = |r: &rusqlite::Row<'_>| {
                 Ok(SymbolCandidate {
                     id: r.get(0)?,
                     file_path: r.get(1)?,
@@ -2754,31 +2760,48 @@ impl SkellyStore {
                     subsystem: r.get(3)?,
                     is_test: r.get::<_, i64>(4)? != 0,
                 })
-            })? {
-                let c = r?;
-                if seen_ids.insert(c.id.clone()) {
-                    list.push(c);
-                }
-            }
-            if has_base {
-                let mut bst = self.conn.prepare_cached(
-                    "SELECT id, path, language, subsystem, is_test FROM base_snap.nodes bn
-                     WHERE bn.short_name=?1 AND bn.kind IN ('callable','type')
-                       AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
-                       AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)",
-                )?;
-                for r in bst.query_map(params![name], |r| {
-                    Ok(SymbolCandidate {
-                        id: r.get(0)?,
-                        file_path: r.get(1)?,
-                        language: r.get(2)?,
-                        subsystem: r.get(3)?,
-                        is_test: r.get::<_, i64>(4)? != 0,
-                    })
-                })? {
+            };
+            if is_qual {
+                for r in st_qual.query_map(params![short, name], mapper)? {
                     let c = r?;
                     if seen_ids.insert(c.id.clone()) {
                         list.push(c);
+                    }
+                }
+            } else {
+                for r in st_short.query_map(params![name], mapper)? {
+                    let c = r?;
+                    if seen_ids.insert(c.id.clone()) {
+                        list.push(c);
+                    }
+                }
+            }
+            if has_base {
+                if is_qual {
+                    let mut bst = self.conn.prepare_cached(
+                        "SELECT id, path, language, subsystem, is_test FROM base_snap.nodes bn
+                         WHERE bn.short_name=?1 AND bn.name=?2 AND bn.kind IN ('callable','type')
+                           AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
+                           AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)",
+                    )?;
+                    for r in bst.query_map(params![short, name], mapper)? {
+                        let c = r?;
+                        if seen_ids.insert(c.id.clone()) {
+                            list.push(c);
+                        }
+                    }
+                } else {
+                    let mut bst = self.conn.prepare_cached(
+                        "SELECT id, path, language, subsystem, is_test FROM base_snap.nodes bn
+                         WHERE bn.short_name=?1 AND bn.kind IN ('callable','type')
+                           AND NOT EXISTS (SELECT 1 FROM main.tombstones t WHERE t.path = bn.path)
+                           AND NOT EXISTS (SELECT 1 FROM main.files mf WHERE mf.path = bn.path)",
+                    )?;
+                    for r in bst.query_map(params![name], mapper)? {
+                        let c = r?;
+                        if seen_ids.insert(c.id.clone()) {
+                            list.push(c);
+                        }
                     }
                 }
             }

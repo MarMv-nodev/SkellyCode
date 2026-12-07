@@ -13,6 +13,7 @@ pub struct ParsedCode {
     pub edges: Vec<EdgeRecord>,
     pub raw_imports: Vec<String>,
     pub raw_calls: Vec<(String, String)>,
+    pub raw_qualified_calls: Vec<String>,
     pub raw_impls: Vec<(String, String)>,
 }
 
@@ -554,10 +555,49 @@ fn extract_env_member_or_subscript(curr: Node<'_>, caller_id: &str, ctx: &mut Wa
     }
 }
 
+fn qualify_static_call(callee: &str, term: &str, enclosing_type: Option<&str>) -> Option<String> {
+    if !callee.contains("::") {
+        return None;
+    }
+    let trimmed = callee.trim();
+    let before_term = trimmed.strip_suffix(term)?.trim_end();
+    let before_sep = before_term.strip_suffix("::")?.trim_end();
+    let raw_qual = before_sep.rsplit("::").next()?.trim();
+    let qual_no_gen = raw_qual.split('<').next().unwrap_or(raw_qual).trim();
+    let qual = if qual_no_gen == "Self" {
+        enclosing_type?
+    } else {
+        qual_no_gen
+    };
+    if qual.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && qual.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(format!("{qual}::{term}"))
+    } else {
+        None
+    }
+}
+
+fn record_rust_qualified_path(callee: &str, ctx: &mut WalkCtx<'_>) {
+    if ctx.lang != CodeLang::Rust
+        || !callee.contains("::")
+        || callee.contains('.')
+        || callee.contains('(')
+    {
+        return;
+    }
+    let clean = callee.trim().trim_start_matches("::");
+    let first = clean.split("::").next().unwrap_or("");
+    if first.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) && first != "self" {
+        ctx.result.raw_qualified_calls.push(clean.to_string());
+    }
+}
+
 fn extract_single_call<'a>(
     curr: Node<'a>,
     caller_id: &str,
-    seen: &mut HashSet<&'a str>,
+    enclosing_type: Option<&str>,
+    seen: &mut HashSet<String>,
     ctx: &mut WalkCtx<'a>,
 ) {
     let callee = curr
@@ -566,6 +606,7 @@ fn extract_single_call<'a>(
         .or_else(|| curr.child_by_field_name("method"))
         .map(|n| txt(n, ctx.bytes))
         .unwrap_or("");
+    record_rust_qualified_path(callee, ctx);
     let term = callee
         .rsplit([':', '.', ' ', '>'])
         .next()
@@ -576,9 +617,12 @@ fn extract_single_call<'a>(
         && term
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && seen.insert(term)
     {
-        ctx.result.raw_calls.push((caller_id.into(), term.into()));
+        let call_key =
+            qualify_static_call(callee, term, enclosing_type).unwrap_or_else(|| term.to_string());
+        if seen.insert(call_key.clone()) {
+            ctx.result.raw_calls.push((caller_id.into(), call_key));
+        }
     }
     if let Some((pfx, ek)) = classify_channel_call(term, callee) {
         let args = curr.child_by_field_name("arguments").unwrap_or(curr);
@@ -588,10 +632,15 @@ fn extract_single_call<'a>(
     }
 }
 
-fn extract_calls_and_channels<'a>(node: Node<'a>, caller_id: &str, ctx: &mut WalkCtx<'a>) {
+fn extract_calls_and_channels<'a>(
+    node: Node<'a>,
+    caller_id: &str,
+    enclosing_type: Option<&str>,
+    ctx: &mut WalkCtx<'a>,
+) {
     let mut stack = Vec::with_capacity(32);
     stack.push(node);
-    let mut seen: HashSet<&'a str> = HashSet::with_capacity(8);
+    let mut seen: HashSet<String> = HashSet::with_capacity(8);
     while let Some(curr) = stack.pop() {
         if matches!(
             curr.kind(),
@@ -603,7 +652,7 @@ fn extract_calls_and_channels<'a>(node: Node<'a>, caller_id: &str, ctx: &mut Wal
                 | "function_call_expression"
                 | "member_call_expression"
         ) {
-            extract_single_call(curr, caller_id, &mut seen, ctx);
+            extract_single_call(curr, caller_id, enclosing_type, &mut seen, ctx);
         } else if ctx.lang == CodeLang::Rust && curr.kind() == "token_tree" {
             let mut tc = curr.walk();
             let children: Vec<Node<'a>> = curr.children(&mut tc).collect();
@@ -618,13 +667,6 @@ fn extract_calls_and_channels<'a>(node: Node<'a>, caller_id: &str, ctx: &mut Wal
                     continue;
                 }
                 let term = txt(children[i], ctx.bytes);
-                if term.len() >= 2
-                    && !is_rust_macro_call_noise(term)
-                    && term.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && seen.insert(term)
-                {
-                    ctx.result.raw_calls.push((caller_id.into(), term.into()));
-                }
                 let mut qual_start = i;
                 while qual_start >= 2
                     && txt(children[qual_start - 1], ctx.bytes) == "::"
@@ -641,6 +683,17 @@ fn extract_calls_and_channels<'a>(node: Node<'a>, caller_id: &str, ctx: &mut Wal
                 } else {
                     term.to_string()
                 };
+                record_rust_qualified_path(&callee, ctx);
+                if term.len() >= 2
+                    && !is_rust_macro_call_noise(term)
+                    && term.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let call_key = qualify_static_call(&callee, term, enclosing_type)
+                        .unwrap_or_else(|| term.to_string());
+                    if seen.insert(call_key.clone()) {
+                        ctx.result.raw_calls.push((caller_id.into(), call_key));
+                    }
+                }
                 if let Some((pfx, ek)) = classify_channel_call(term, &callee)
                     && let Some(topic) = first_string_literal(*next, ctx.bytes)
                 {
@@ -742,7 +795,7 @@ fn walk_node<'a>(
     let mut stack: Vec<(Node<'a>, Option<&'a str>, bool)> = Vec::with_capacity(64);
     stack.push((root, init_scope, init_test));
     let mut child_buf: Vec<Node<'a>> = Vec::with_capacity(16);
-    let mut top_seen: HashSet<&'a str> = HashSet::new();
+    let mut top_seen: HashSet<String> = HashSet::new();
 
     while let Some((node, parent_scope, in_test)) = stack.pop() {
         let kind = node.kind();
@@ -906,12 +959,13 @@ fn walk_node<'a>(
                     Confidence::ResolvedAst,
                     "",
                 ));
-                extract_calls_and_channels(val_n, &sym_id, ctx);
+                extract_calls_and_channels(val_n, &sym_id, parent_scope, ctx);
                 continue;
             }
         }
 
-        if let Some(nk) = classify_symbol(ctx.lang, kind)
+        if !(ctx.lang == CodeLang::Rust && kind == "type_item" && parent_scope.is_some())
+            && let Some(nk) = classify_symbol(ctx.lang, kind)
             && let Some(name) = child_name(node, ctx.bytes)
         {
             let (start_line, end_line) = (
@@ -971,7 +1025,7 @@ fn walk_node<'a>(
                 "",
             ));
             if nk == NodeKind::Callable {
-                extract_calls_and_channels(node, &sym_id, ctx);
+                extract_calls_and_channels(node, &sym_id, parent_scope, ctx);
                 continue;
             }
             let mut c = node.walk();
@@ -995,7 +1049,7 @@ fn walk_node<'a>(
                     | "member_call_expression"
             )
         {
-            extract_single_call(node, ctx.file_id, &mut top_seen, ctx);
+            extract_single_call(node, ctx.file_id, parent_scope, &mut top_seen, ctx);
         } else {
             extract_env_member_or_subscript(node, ctx.file_id, ctx);
         }

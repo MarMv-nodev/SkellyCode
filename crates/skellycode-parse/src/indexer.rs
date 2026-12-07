@@ -21,7 +21,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "9";
+pub const PARSER_VERSION: &str = "10";
 
 fn normalize_idl_token(raw: &str) -> String {
     raw.chars()
@@ -94,6 +94,7 @@ struct ParsedBundle {
     edges: Vec<EdgeRecord>,
     raw_imports: Vec<String>,
     raw_calls: Vec<(String, String)>,
+    raw_qualified_calls: Vec<String>,
     raw_impls: Vec<(String, String)>,
     cargo_deps: Vec<CargoDepRaw>,
     npm_deps: Vec<(String, String)>,
@@ -332,12 +333,14 @@ fn parse_one(
         mut edges,
         mut raw_imports,
         mut raw_calls,
+        mut raw_qualified_calls,
         mut raw_impls,
         mut cargo_deps,
         mut npm_deps,
         mut file_refs,
     ) = (
         vec![fnode],
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -354,6 +357,7 @@ fn parse_one(
             edges.extend(p.edges);
             raw_imports = p.raw_imports;
             raw_calls = p.raw_calls;
+            raw_qualified_calls = p.raw_qualified_calls;
             raw_impls = p.raw_impls;
         }
         FileCategory::Config(cfg) => {
@@ -379,6 +383,7 @@ fn parse_one(
         edges,
         raw_imports,
         raw_calls,
+        raw_qualified_calls,
         raw_impls,
         cargo_deps,
         npm_deps,
@@ -448,17 +453,36 @@ fn resolve_bundle(
         }
     }
     let mut resolved_targets: Vec<String> = Vec::new();
+    let rust_aliases = if b.file.language == "rust" {
+        crate::resolver::collect_rust_use_aliases(&b.raw_imports)
+    } else {
+        HashMap::new()
+    };
+    let mut seen_ext: HashSet<String> = HashSet::new();
     for imp in &b.raw_imports {
         let res = resolver.resolve_import(&b.file.path, &b.file.language, imp);
         if res.is_empty() {
             for ext in resolver.external_import_targets(&b.file.language, imp) {
-                edges.push(EdgeRecord::new(
-                    &file_id,
-                    format!("ext:import:{ext}"),
-                    EdgeKind::Imports,
-                    Confidence::ResolvedAst,
-                    "",
-                ));
+                let canon = if b.file.language == "rust" {
+                    let mapped = rust_aliases.get(&ext).cloned().unwrap_or(ext);
+                    if matches!(mapped.as_str(), "crate" | "super" | "self" | "*")
+                        || resolver.is_internal_rust_crate(&mapped)
+                    {
+                        continue;
+                    }
+                    mapped
+                } else {
+                    ext
+                };
+                if seen_ext.insert(canon.clone()) {
+                    edges.push(EdgeRecord::new(
+                        &file_id,
+                        format!("ext:import:{canon}"),
+                        EdgeKind::Imports,
+                        Confidence::ResolvedAst,
+                        "",
+                    ));
+                }
             }
         } else {
             let meta: String = imp.chars().take(80).collect();
@@ -471,6 +495,33 @@ fn resolve_bundle(
                     &meta,
                 ));
                 resolved_targets.push(t);
+            }
+        }
+    }
+    for q in &b.raw_qualified_calls {
+        let (q_res, q_ext) = resolver.resolve_rust_qualified_path(&b.file.path, q);
+        for (t, conf) in q_res {
+            if !resolved_targets.contains(&t) {
+                edges.push(EdgeRecord::new(
+                    &file_id,
+                    format!("file:{t}"),
+                    EdgeKind::Imports,
+                    conf,
+                    q,
+                ));
+                resolved_targets.push(t);
+            }
+        }
+        if let Some(ext_crate) = q_ext {
+            let canon = rust_aliases.get(&ext_crate).cloned().unwrap_or(ext_crate);
+            if !resolver.is_internal_rust_crate(&canon) && seen_ext.insert(canon.clone()) {
+                edges.push(EdgeRecord::new(
+                    &file_id,
+                    format!("ext:import:{canon}"),
+                    EdgeKind::Imports,
+                    Confidence::ResolvedAst,
+                    "",
+                ));
             }
         }
     }
@@ -902,6 +953,7 @@ pub fn index_repository(
             caller_is_test: bool,
             raw_imports: Vec<String>,
             raw_calls: Vec<(String, String)>,
+            raw_qualified_calls: Vec<String>,
             raw_impls: Vec<(String, String)>,
             cargo_deps: Vec<CargoDepRaw>,
             npm_deps: Vec<(String, String)>,
@@ -958,6 +1010,13 @@ pub fn index_repository(
                         if n.kind == NodeKind::Callable {
                             callables.push((n.id.clone(), short.clone()));
                         }
+                        if n.name.contains("::") && n.name != short {
+                            sym_candidates.entry(n.name.clone()).or_default().push((
+                                n.id.clone(),
+                                fidx,
+                                n.is_test,
+                            ));
+                        }
                         sym_candidates.entry(short).or_default().push((
                             n.id.clone(),
                             fidx,
@@ -972,6 +1031,7 @@ pub fn index_repository(
                     || !b.file_refs.is_empty()
                     || !b.raw_imports.is_empty()
                     || !b.raw_calls.is_empty()
+                    || !b.raw_qualified_calls.is_empty()
                     || !b.raw_impls.is_empty()
                     || !callables.is_empty()
                 {
@@ -980,6 +1040,7 @@ pub fn index_repository(
                         caller_is_test,
                         raw_imports: b.raw_imports,
                         raw_calls: b.raw_calls,
+                        raw_qualified_calls: b.raw_qualified_calls,
                         raw_impls: b.raw_impls,
                         cargo_deps: b.cargo_deps,
                         npm_deps: b.npm_deps,
@@ -1059,17 +1120,36 @@ pub fn index_repository(
                 }
             }
             let mut resolved_targets: Vec<String> = Vec::new();
+            let rust_aliases = if lang == "rust" {
+                crate::resolver::collect_rust_use_aliases(&p.raw_imports)
+            } else {
+                HashMap::new()
+            };
+            let mut seen_ext: HashSet<String> = HashSet::new();
             for imp in &p.raw_imports {
                 let res = resolver.resolve_import(rel_path, lang, imp);
                 if res.is_empty() {
                     for ext in resolver.external_import_targets(lang, imp) {
-                        edges.push(EdgeRecord::new(
-                            &file_id,
-                            format!("ext:import:{ext}"),
-                            EdgeKind::Imports,
-                            Confidence::ResolvedAst,
-                            "",
-                        ));
+                        let canon = if lang == "rust" {
+                            let mapped = rust_aliases.get(&ext).cloned().unwrap_or(ext);
+                            if matches!(mapped.as_str(), "crate" | "super" | "self" | "*")
+                                || resolver.is_internal_rust_crate(&mapped)
+                            {
+                                continue;
+                            }
+                            mapped
+                        } else {
+                            ext
+                        };
+                        if seen_ext.insert(canon.clone()) {
+                            edges.push(EdgeRecord::new(
+                                &file_id,
+                                format!("ext:import:{canon}"),
+                                EdgeKind::Imports,
+                                Confidence::ResolvedAst,
+                                "",
+                            ));
+                        }
                     }
                 } else {
                     let m: String = imp.chars().take(80).collect();
@@ -1082,6 +1162,33 @@ pub fn index_repository(
                             &m,
                         ));
                         resolved_targets.push(t);
+                    }
+                }
+            }
+            for q in &p.raw_qualified_calls {
+                let (q_res, q_ext) = resolver.resolve_rust_qualified_path(rel_path, q);
+                for (t, conf) in q_res {
+                    if !resolved_targets.contains(&t) {
+                        edges.push(EdgeRecord::new(
+                            &file_id,
+                            format!("file:{t}"),
+                            EdgeKind::Imports,
+                            conf,
+                            q,
+                        ));
+                        resolved_targets.push(t);
+                    }
+                }
+                if let Some(ext_crate) = q_ext {
+                    let canon = rust_aliases.get(&ext_crate).cloned().unwrap_or(ext_crate);
+                    if !resolver.is_internal_rust_crate(&canon) && seen_ext.insert(canon.clone()) {
+                        edges.push(EdgeRecord::new(
+                            &file_id,
+                            format!("ext:import:{canon}"),
+                            EdgeKind::Imports,
+                            Confidence::ResolvedAst,
+                            "",
+                        ));
                     }
                 }
             }
@@ -1406,16 +1513,20 @@ pub fn index_repository(
             for n in &b.nodes {
                 if matches!(n.kind, NodeKind::Callable | NodeKind::Type) {
                     let short = n.name.rsplit("::").next().unwrap_or(&n.name).to_string();
-                    symbol_candidates
-                        .entry(short)
-                        .or_default()
-                        .push(SymbolCandidate {
-                            id: n.id.clone(),
-                            file_path: b.file.path.clone(),
-                            language: b.file.language.clone(),
-                            subsystem: b.subsystem.clone(),
-                            is_test: n.is_test,
-                        });
+                    let cand = SymbolCandidate {
+                        id: n.id.clone(),
+                        file_path: b.file.path.clone(),
+                        language: b.file.language.clone(),
+                        subsystem: b.subsystem.clone(),
+                        is_test: n.is_test,
+                    };
+                    if n.name.contains("::") && n.name != short {
+                        symbol_candidates
+                            .entry(n.name.clone())
+                            .or_default()
+                            .push(cand.clone());
+                    }
+                    symbol_candidates.entry(short).or_default().push(cand);
                 }
             }
         }
@@ -2363,6 +2474,88 @@ mod tests {
             e.src_id == "sym:crates/a/src/lib.rs#Engine"
                 && e.dst_id == "sym:crates/b/src/main.rs#Runner"
                 && e.kind == "implements"
+        }));
+    }
+
+    #[test]
+    fn inkview_dogfooding_fixes_qualified_calls_assoc_types_use_aliases_and_static_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (id, paths, mut store) = open_test_repo(
+            tmp.path(),
+            "inkview_demo",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"inkdemo\"\nversion = \"0.1.0\"\n\n[dependencies]\nlibadwaita = \"0.9\"\nresvg = \"0.50\"\n",
+                ),
+                ("src/lib.rs", "pub mod app;\npub mod widget;\n"),
+                ("src/main.rs", "fn main() {\n    inkdemo::app::run();\n}\n"),
+                (
+                    "src/widget.rs",
+                    "pub struct Canvas;\nimpl ObjectSubclass for Canvas {\n    type Type = Canvas;\n    type ParentType = Widget;\n}\nimpl Default for Canvas {\n    fn default() -> Self { Self::new() }\n}\nimpl Canvas {\n    pub fn new() -> Self { Self }\n}\n",
+                ),
+                (
+                    "src/app/mod.rs",
+                    "use std::fs;\nuse adw::prelude::*;\nuse libadwaita as adw;\nuse crate::widget::Canvas;\n\nstatic SEQ: AtomicU64 = AtomicU64::new(1);\n\npub struct AppController;\nimpl AppController {\n    pub fn new() -> Self {\n        let _ = gtk4::GestureDrag::new();\n        let _ = fs::read(\"x\");\n        let _ = resvg::render();\n        Self\n    }\n}\npub fn run() {\n    let _ = AppController::new();\n}\n",
+                ),
+            ],
+        );
+
+        index_repository(&id, &paths, &mut store).unwrap();
+        let (nodes, edges) = store.export_graph_snapshot().unwrap();
+
+        // I1: src/main.rs qualified call resolves import & call to src/app/mod.rs#run; resvg::render -> ext:import:resvg; fs::read does NOT emit ext:import:fs
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:src/main.rs"
+                && e.dst_id == "file:src/app/mod.rs"
+                && e.kind == "imports"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:src/main.rs#main"
+                && e.dst_id == "sym:src/app/mod.rs#run"
+                && e.kind == "calls"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:src/app/mod.rs"
+                && e.dst_id == "ext:import:resvg"
+                && e.kind == "imports"
+        }));
+        assert!(!edges.iter().any(|e| e.dst_id == "ext:import:fs"));
+
+        // I2: Associated `type Type` / `type ParentType` inside impl are NOT top-level nodes
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| n.name == "Type" || n.name == "ParentType")
+        );
+
+        // I3: `use libadwaita as adw; use adw::prelude::*;` emits libadwaita and NOT phantom adw
+        assert!(edges.iter().any(|e| {
+            e.src_id == "file:src/app/mod.rs"
+                && e.dst_id == "ext:import:libadwaita"
+                && e.kind == "imports"
+        }));
+        assert!(!edges.iter().any(|e| e.dst_id == "ext:import:adw"));
+
+        // I4: AtomicU64::new & GestureDrag::new do NOT misresolve; AppController::new & Self::new DO resolve
+        assert!(!edges.iter().any(|e| {
+            e.src_id == "file:src/app/mod.rs"
+                && e.dst_id == "sym:src/app/mod.rs#AppController::new"
+                && e.kind == "calls"
+        }));
+        assert!(!edges.iter().any(|e| {
+            e.src_id == "sym:src/app/mod.rs#AppController::new"
+                && e.dst_id == "sym:src/widget.rs#Canvas::new"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:src/app/mod.rs#run"
+                && e.dst_id == "sym:src/app/mod.rs#AppController::new"
+                && e.kind == "calls"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.src_id == "sym:src/widget.rs#Canvas::default"
+                && e.dst_id == "sym:src/widget.rs#Canvas::new"
+                && e.kind == "calls"
         }));
     }
 }
