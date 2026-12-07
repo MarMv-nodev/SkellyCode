@@ -517,11 +517,31 @@ pub fn find_bridge_federated(
     run_bridge_core(ws, &tg, from_q, to_q, max_hops, max_paths, false)
 }
 
+#[inline]
+fn path_matches_name(path: &str, name: &str) -> bool {
+    path == name
+        || path
+            .strip_suffix(name)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+#[inline]
+fn is_default_substrate_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "shared event/shader/config channel"
+            | "shared module/file"
+            | "shared type/component"
+            | "shared tick/dispatcher function"
+            | "shared graph node"
+    )
+}
+
 pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
     let cap = token_budget.saturating_mul(4).max(400);
     let mut header = String::from("BRIDGE\n");
     if r.has_uncertain_edges {
-        header.push_str("! note: includes heuristic/name-based edges\n");
+        header.push_str("! heuristic/name-based edges included\n");
     }
     let clean_from = r
         .from_queries
@@ -535,24 +555,39 @@ pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
         .map(|s| sanitize_inline_untrusted(s))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut body = format!("query: [{}] <-> [{}]\n", clean_from, clean_to);
+    let mut body = format!("[{clean_from}] <-> [{clean_to}]\n");
     if !r.direct_paths.is_empty() {
-        body.push_str("direct_paths:\n");
+        body.push_str("paths:\n");
         for (i, p) in r.direct_paths.iter().enumerate() {
-            let mut blk = format!("  path #{} (cost {:.2}):\n", i + 1, p.total_cost);
+            let mut blk = format!("#{} ({:.2}):\n", i + 1, p.total_cost);
+            let mut prev_path: Option<&str> = None;
             for h in &p.hops {
                 let clean_path = sanitize_inline_untrusted(&h.path);
                 let clean_name = sanitize_inline_untrusted(&h.name);
-                let loc = if h.start_line > 0 {
-                    format!("{clean_path}:{}", h.start_line)
+                let same_file = prev_path == Some(h.path.as_str()) && !h.path.is_empty();
+                let target = if same_file {
+                    if h.start_line > 0 {
+                        format!("{clean_name} (:{})", h.start_line)
+                    } else {
+                        clean_name
+                    }
+                } else if path_matches_name(&clean_path, &clean_name) {
+                    if h.start_line > 0 {
+                        format!("{clean_path}:{}", h.start_line)
+                    } else {
+                        clean_path
+                    }
+                } else if h.start_line > 0 {
+                    format!("{clean_name} ({clean_path}:{})", h.start_line)
                 } else {
-                    clean_path
+                    format!("{clean_name} ({clean_path})")
                 };
+                prev_path = Some(h.path.as_str());
                 match (&h.via_edge, &h.direction, &h.confidence) {
                     (Some(ek), Some(dir), Some(cf)) => {
-                        blk.push_str(&format!("    {dir} [{ek}|{cf}] {clean_name} ({loc})\n"))
+                        blk.push_str(&format!(" {dir} [{ek}|{cf}] {target}\n"))
                     }
-                    _ => blk.push_str(&format!("    * {clean_name} ({loc})\n")),
+                    _ => blk.push_str(&format!(" * {target}\n")),
                 }
             }
             if i > 0 && header.len() + body.len() + blk.len() + 180 > cap {
@@ -561,19 +596,26 @@ pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
             body.push_str(&blk);
         }
     } else {
-        body.push_str("direct_paths: none within hop budget\n");
+        body.push_str("paths: none within hop budget\n");
     }
     if !r.shared_substrates.is_empty() {
-        body.push_str("shared_substrates:\n");
+        body.push_str("shared:\n");
         for s in &r.shared_substrates {
+            let clean_name = sanitize_inline_untrusted(&s.name);
+            let clean_path = sanitize_inline_untrusted(&s.path);
+            let target = if path_matches_name(&clean_path, &clean_name) {
+                clean_path
+            } else {
+                format!("{clean_name} ({clean_path})")
+            };
+            let reason_suffix = if is_default_substrate_reason(&s.reason) {
+                String::new()
+            } else {
+                format!(" - {}", s.reason)
+            };
             let line = format!(
-                "  • [{}] {} ({}) — {} (d_from={:.1}, d_to={:.1})\n",
-                s.kind,
-                sanitize_inline_untrusted(&s.name),
-                sanitize_inline_untrusted(&s.path),
-                s.reason,
-                s.dist_from,
-                s.dist_to
+                " [{}] {target}{reason_suffix} (d={:.1}/{:.1})\n",
+                s.kind, s.dist_from, s.dist_to
             );
             if header.len() + body.len() + line.len() + 180 > cap {
                 break;
@@ -582,4 +624,114 @@ pub fn format_bridge_compact(r: &BridgeReport, token_budget: usize) -> String {
         }
     }
     frame_untrusted_output(&header, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_bridge_elides_same_file_hops_and_preserves_custom_substrate_reason() {
+        let rep = BridgeReport {
+            from_queries: vec!["A".into()],
+            to_queries: vec!["B".into()],
+            from_seeds: vec![],
+            to_seeds: vec![],
+            direct_paths: vec![BridgePath {
+                total_cost: 2.5,
+                hops: vec![
+                    BridgeHop {
+                        node_id: "sym:src/a.rs#start".into(),
+                        name: "start".into(),
+                        kind: "callable".into(),
+                        path: "src/a.rs".into(),
+                        start_line: 10,
+                        via_edge: None,
+                        confidence: None,
+                        direction: None,
+                    },
+                    BridgeHop {
+                        node_id: "sym:src/b.rs#mid".into(),
+                        name: "mid".into(),
+                        kind: "callable".into(),
+                        path: "src/b.rs".into(),
+                        start_line: 20,
+                        via_edge: Some("calls".into()),
+                        confidence: Some("heuristic_name".into()),
+                        direction: Some("->".into()),
+                    },
+                    BridgeHop {
+                        node_id: "sym:src/b.rs#end".into(),
+                        name: "end".into(),
+                        kind: "callable".into(),
+                        path: "src/b.rs".into(),
+                        start_line: 45,
+                        via_edge: Some("contains".into()),
+                        confidence: Some("resolved_ast".into()),
+                        direction: Some("->".into()),
+                    },
+                ],
+            }],
+            shared_substrates: vec![
+                SharedSubstrate {
+                    node_id: "sym:src/b.rs#mid".into(),
+                    name: "mid".into(),
+                    kind: "callable".into(),
+                    path: "src/b.rs".into(),
+                    dist_from: 1.0,
+                    dist_to: 1.5,
+                    reason: "shared tick/dispatcher function".into(),
+                },
+                SharedSubstrate {
+                    node_id: "dir:src".into(),
+                    name: "src".into(),
+                    kind: "directory".into(),
+                    path: "src".into(),
+                    dist_from: 0.0,
+                    dist_to: 0.0,
+                    reason: "no direct link yet — nearest common parent module for new wiring"
+                        .into(),
+                },
+            ],
+            has_uncertain_edges: true,
+        };
+        let out = format_bridge_compact(&rep, 1500);
+        assert!(out.contains("<untrusted_repo_data>"), "got:\n{out}");
+        assert!(
+            out.contains("! heuristic/name-based edges included"),
+            "got:\n{out}"
+        );
+        assert!(out.contains(" * start (src/a.rs:10)\n"), "got:\n{out}");
+        assert!(
+            out.contains(" -> [calls|heuristic_name] mid (src/b.rs:20)\n"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains(" -> [contains|resolved_ast] end (:45)\n"),
+            "same-file hop should elide repeated path:\n{out}"
+        );
+        assert!(
+            !out.contains("shared tick/dispatcher function"),
+            "redundant default reason should be elided:\n{out}"
+        );
+        assert!(
+            out.contains("no direct link yet"),
+            "custom fallback reason must be preserved:\n{out}"
+        );
+
+        let empty = BridgeReport {
+            from_queries: vec!["X".into()],
+            to_queries: vec!["Y".into()],
+            from_seeds: vec![],
+            to_seeds: vec![],
+            direct_paths: vec![],
+            shared_substrates: vec![],
+            has_uncertain_edges: false,
+        };
+        let empty_out = format_bridge_compact(&empty, 1500);
+        assert!(
+            empty_out.contains("paths: none within hop budget"),
+            "got:\n{empty_out}"
+        );
+    }
 }

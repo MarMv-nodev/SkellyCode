@@ -37,77 +37,77 @@ pub fn canonicalize_allowed_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct OverviewArgs {
-    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
+    /// Absolute workspace root path.
     pub project_root: Option<String>,
-    /// Maximum directories to list (default: 30).
+    /// Max dirs (default 30).
     pub max_dirs: Option<usize>,
-    /// Include per-file symbol outlines (enabled automatically on small repos).
+    /// Include per-file symbol outlines.
     pub outlines: Option<bool>,
-    /// Maximum approximate token budget for the compact response (default: 1500).
+    /// Max tokens (default 1500).
     pub token_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    /// Search query (concept, symbol name, filename, or annotated domain tag).
+    /// Concept, symbol, filename, or tag.
     pub query: String,
-    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
+    /// Absolute workspace root path.
     pub project_root: Option<String>,
-    /// Optional path prefix scope (e.g. "crates/skellycode-core").
+    /// Path prefix filter.
     pub scope: Option<String>,
-    /// Optional node kind filter: file, type, callable, data_channel, directory.
+    /// Filter: file, type, callable, data_channel, directory.
     pub kind: Option<String>,
-    /// Maximum hits (default: 15).
+    /// Max hits (default 15).
     pub limit: Option<usize>,
-    /// Maximum approximate token budget (default: 1500).
+    /// Max tokens (default 1500).
     pub token_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TraverseArgs {
-    /// Target node ID, file path, or symbol name to traverse from.
+    /// Node ID, file path, or symbol.
     pub entity: String,
-    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
+    /// Absolute workspace root path.
     pub project_root: Option<String>,
-    /// Direction: "both", "in" (callers/importers), or "out" (callees/imports).
+    /// both, in (callers/importers), or out (callees/imports).
     pub direction: Option<String>,
-    /// Optional edge kind filters: contains, imports, calls, implements, configures.
+    /// Filter: contains, imports, calls, implements, configures.
     pub edge_kinds: Option<Vec<String>>,
-    /// Hop depth 1..=4 (default: 2).
+    /// Depth 1..=8 (default 2).
     pub max_hops: Option<u32>,
-    /// Maximum edges to display (default: 30).
+    /// Max edges (default 30).
     pub limit: Option<usize>,
-    /// Maximum approximate token budget (default: 1500).
+    /// Max tokens (default 1500).
     pub token_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct BridgeArgs {
-    /// Concept/symbol/module queries for Anchor A (e.g. ["vehicle velocity", "player speed"]).
+    /// Anchor A concepts/symbols/modules.
     pub from_queries: Vec<String>,
-    /// Concept/symbol/module queries for Anchor B (e.g. ["grass movement", "foliage bend"]).
+    /// Anchor B concepts/symbols/modules.
     pub to_queries: Vec<String>,
-    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
+    /// Absolute workspace root path.
     pub project_root: Option<String>,
-    /// Maximum hop depth 1..=8 (default: 5).
+    /// Depth 1..=8 (default 5).
     pub max_hops: Option<usize>,
-    /// Maximum paths to return (default: 5).
+    /// Max paths (default 5).
     pub max_paths: Option<usize>,
-    /// Maximum approximate token budget (default: 1500).
+    /// Max tokens (default 1500).
     pub token_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AnnotateArgs {
-    /// Target node ID, directory ("dir:crates/foo"), or file path.
+    /// Node ID, dir:<path>, or file path.
     pub target_id: String,
-    /// Concise architectural summary (1-3 sentences; secrets and <private> blocks are auto-redacted).
+    /// 1-3 sentence architectural summary (redacted).
     pub summary: String,
-    /// Domain keywords/aliases (e.g., ["foliage", "pasto", "wind"]).
+    /// Domain keywords/aliases.
     pub tags: Option<Vec<String>>,
-    /// Optional invariants or contracts to remember.
+    /// Invariants or contracts.
     pub invariants: Option<Vec<String>>,
-    /// Absolute path to the active workspace/repository root (always pass this when calling via plugin MCP).
+    /// Absolute workspace root path.
     pub project_root: Option<String>,
 }
 
@@ -239,7 +239,7 @@ impl SkellyCodeMcp {
 impl SkellyCodeMcp {
     #[tool(
         name = "skelly_overview",
-        description = "Get a compact architectural atlas of the project (scale tier, languages, directory/module tree, and semantic annotations). Always pass project_root set to the active workspace path."
+        description = "Compact architectural map: scale tier, languages, directory/file tree, outlines, and notes."
     )]
     pub async fn skelly_overview(
         &self,
@@ -260,7 +260,7 @@ impl SkellyCodeMcp {
 
     #[tool(
         name = "skelly_search",
-        description = "Search code symbols, files, config channels, and agent domain notes using code-aware camelCase/snake_case BM25 within a strict token budget. Always pass project_root."
+        description = "Search symbols, files, config channels, and domain notes (code-aware BM25 + optional RRF)."
     )]
     pub async fn skelly_search(
         &self,
@@ -291,7 +291,7 @@ impl SkellyCodeMcp {
 
     #[tool(
         name = "skelly_traverse",
-        description = "Traverse callers, callees, imports, or config edges from any file, directory, or symbol with bounded hops, hub damping, and epistemic confidence markers. Always pass project_root."
+        description = "Traverse callers, callees, imports, or config edges from a file, dir, or symbol (bounded)."
     )]
     pub async fn skelly_traverse(
         &self,
@@ -323,7 +323,7 @@ impl SkellyCodeMcp {
 
     #[tool(
         name = "skelly_bridge",
-        description = "Locate direct hub-damped paths between two distinct domain concepts/subsystems (e.g. vehicle velocity <-> grass movement), or return the nearest shared architectural substrate when no direct link exists yet. Always pass project_root."
+        description = "Find shortest paths or nearest shared architectural substrate between two concepts/subsystems."
     )]
     pub async fn skelly_bridge(
         &self,
@@ -354,7 +354,7 @@ impl SkellyCodeMcp {
 
     #[tool(
         name = "skelly_annotate",
-        description = "Save or update a concise semantic summary and domain tags for a directory, file, or symbol. Anchored to content hash for automatic stale detection; redacts <private> blocks and secrets. Always pass project_root."
+        description = "Save/update semantic summary, tags, and invariants for a dir/file/symbol (hash-anchored, redacted)."
     )]
     pub async fn skelly_annotate(
         &self,
@@ -378,7 +378,7 @@ impl ServerHandler for SkellyCodeMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("skellycode", env!("CARGO_PKG_VERSION")))
-            .with_instructions("SkellyCode: adaptive-scale polyglot codebase graph & architectural map. Always pass project_root set to the active workspace directory. Start with skelly_overview, locate concepts with skelly_search, inspect dependencies with skelly_traverse, connect distant subsystems with skelly_bridge, and keep architectural/[STALE] domain notes current with skelly_annotate.")
+            .with_instructions("SkellyCode codebase graph & map. Always pass project_root. Use skelly_overview to orient, skelly_search to locate, skelly_traverse for deps, skelly_bridge across subsystems, skelly_annotate for notes.")
     }
 }
 
@@ -508,5 +508,72 @@ mod tests {
             serde_json::to_string(&SkellyCodeMcp::new(Some(repo)).get_info()).unwrap(),
             info_before
         );
+    }
+
+    #[test]
+    fn mcp_static_schemas_stay_compact_and_preserve_all_parameters() {
+        let tools = SkellyCodeMcp::tool_router().list_all();
+        assert_eq!(tools.len(), 5);
+        let serialized = serde_json::to_string(&tools).unwrap();
+        assert!(
+            serialized.len() <= 4400,
+            "MCP tools/list schema regressed in size: {} bytes",
+            serialized.len()
+        );
+        let by_name: std::collections::HashMap<&str, serde_json::Value> = tools
+            .iter()
+            .map(|t| (t.name.as_ref(), serde_json::to_value(t).unwrap()))
+            .collect();
+        for (tool, expected_props) in [
+            (
+                "skelly_overview",
+                &["project_root", "max_dirs", "outlines", "token_budget"][..],
+            ),
+            (
+                "skelly_search",
+                &[
+                    "query",
+                    "project_root",
+                    "scope",
+                    "kind",
+                    "limit",
+                    "token_budget",
+                ][..],
+            ),
+            (
+                "skelly_traverse",
+                &[
+                    "entity",
+                    "project_root",
+                    "direction",
+                    "edge_kinds",
+                    "max_hops",
+                    "limit",
+                    "token_budget",
+                ][..],
+            ),
+            (
+                "skelly_bridge",
+                &[
+                    "from_queries",
+                    "to_queries",
+                    "project_root",
+                    "max_hops",
+                    "max_paths",
+                    "token_budget",
+                ][..],
+            ),
+            (
+                "skelly_annotate",
+                &["target_id", "summary", "tags", "invariants", "project_root"][..],
+            ),
+        ] {
+            let props = by_name[tool]["inputSchema"]["properties"]
+                .as_object()
+                .expect("properties object");
+            for p in expected_props {
+                assert!(props.contains_key(*p), "tool {tool} missing parameter {p}");
+            }
+        }
     }
 }
