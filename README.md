@@ -6,9 +6,9 @@
 
 - **Agent-first, zero boilerplate:** Fixed opinionated 4-level graph schema exposed through **5 orthogonal tools** (CLI = MCP `stdio`, plus optional `--features http-mcp` Streamable HTTP) so agents never waste tokens grepping blindly or inventing mapping scripts.
 - **Scales adaptively from 15 files to 200k–10M+ files:**
-  - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens), zero embeddings.
-  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + FTS5 trigram substring search (mid-token fragments & error codes) + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems), zero embeddings downloaded.
-  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + code-aware FTS5 BM25 + FTS5 trigram substring search + **zero-egress pluggable semantic embedding architecture** (no default weights bundled; decoupled `Embedder` trait, pure-Rust `F32`/`F16` safetensors loader with immutable commit SHA + streaming SHA-256 manifest verification via `SKELLYCODE_MODEL_MANIFEST`, opt-in loopback `HttpLocalEmbedder` for Ollama/vLLM, `0600` quantized `int8` sidecar `vectors.q8`, and Reciprocal Rank Fusion).
+  - **Tier 0 (`< 100 files`):** SQLite WAL + automatic per-file public symbol outlines (~1–2k tokens); zero-egress by default (automatically enables hybrid RRF once the local model is prefetched).
+  - **Tier 1 (`100 – 5,000 files`):** Disk-backed SQLite WAL + code-aware FTS5 BM25 + FTS5 trigram substring search (mid-token fragments & error codes) + compact CSR graph analytics (PageRank, $k$-core, structurally anchored subsystems); zero-egress by default (hybrid RRF activates automatically once cached).
+  - **Tier 2 (`> 5,000 files`):** Streaming chunked indexing + code-aware FTS5 BM25 + FTS5 trigram substring search + **zero-egress local semantic embeddings** (official built-in **SkellyEmbed-v1.1-256d**, Apache-2.0, `51.4 MiB` `F16` WordPiece, bilingual ES↔EN + code, hosted on GitHub Releases and verified via streaming SHA-256 + `size_bytes`; decoupled `Embedder` trait, pure-Rust `F32`/`F16` safetensors loader, custom `SKELLYCODE_MODEL_MANIFEST` & loopback `HttpLocalEmbedder` support, `0600` quantized `int8` sidecar `vectors.q8`, and Reciprocal Rank Fusion).
   - **Monorepo & Multi-Repo Scale:** Automatic **Git Sparse-Checkout** detection (`core.sparseCheckout=true` with Git-driven materialized-cone discovery), bounded `TransientGraph`, **Multi-Repo Federation** (`--workspace .skellycode/workspace.toml` unifying shared IDL/event/env channels across repos), and opt-in compiler-exact **SCIP Protobuf** overlay (`--features scip` -> `skellycode ingest-scip`, `Confidence::ExactScip`).
 - **Security-by-Design & Privacy-by-Design (OWASP MCP03/MCP06 & air-gap ready):**
   - **Zero-egress default & cryptographic model pinning:** No silent downloads in `search`/`index`; strict `SKELLYCODE_OFFLINE=1` / `HF_HUB_OFFLINE=1`; `.safetensors`-only with streaming SHA-256 verification and private mirror/CA/local-dir support.
@@ -102,9 +102,13 @@ skellycode mode solo
 # Optional MCP Streamable HTTP (requires `cargo build -p skellycode-cli --features http-mcp`)
 skellycode serve --http --port 7879 --allowed-root /path/to/repo --allow-host mybox.tailnet.ts.net
 
-# Optional bring-your-own pinned semantic model (zero-egress by default; SHA-256 + commit SHA verified)
+# Optional local semantic embeddings — official SkellyEmbed-v1.1-256d (Apache-2.0, 51.4 MiB F16, ES↔EN + code)
+# Zero-egress by default: `search`/`index` never download. Once cached, `embeddings = "auto"` enables hybrid RRF on any tier.
 skellycode models status
-SKELLYCODE_MODEL_MANIFEST=/path/to/manifest.json skellycode models prefetch --model <org/model> --from-dir /offline/mirror/<model>
+skellycode models prefetch                                          # online from GitHub Releases (SHA-256 + size verified)
+skellycode models prefetch --from-dir /path/to/skellyembed-v1.1-256d # offline air-gap import
+# Custom pinned model / corporate mirror:
+SKELLYCODE_MODEL_MANIFEST=/path/to/manifest.json skellycode models prefetch --model <org/model> --base-url https://mirror.internal/models
 
 # Multi-repo federation, PR drift check & optional SCIP overlay (`--features scip`)
 skellycode bridge --workspace .skellycode/workspace.toml --from Checkout --to Charge

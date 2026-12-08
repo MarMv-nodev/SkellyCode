@@ -1,9 +1,10 @@
-//! Zero-egress semantic embedding seam (Tier 2 Massive repos) + Reciprocal Rank Fusion (RRF).
+//! Zero-egress semantic embedding seam + Reciprocal Rank Fusion (RRF).
 //!
-//! No default embedding weights are bundled in the binary, and models are NEVER downloaded
-//! silently during `search` or `index`. Users opt in explicitly via `SKELLYCODE_MODEL_ID` +
-//! `SKELLYCODE_MODEL_MANIFEST` and `skellycode models prefetch --model <id>` (which verifies
-//! immutable commit SHA + streaming SHA-256 and allows only `tokenizer.json` and `*.safetensors`),
+//! No embedding weights are bundled in the binary, and models are NEVER downloaded
+//! silently during `search` or `index`. The official built-in model (`SkellyEmbed`, Apache-2.0,
+//! hosted on GitHub Releases) is installed explicitly via `skellycode models prefetch` (online
+//! with streaming SHA-256 + size verification) or `--from-dir` (offline air-gap import).
+//! Custom pinned models can also be supplied via `SKELLYCODE_MODEL_ID` + `SKELLYCODE_MODEL_MANIFEST`,
 //! or by plugging a custom [`Embedder`] / loopback [`HttpLocalEmbedder`].
 
 use crate::fs_sec::{atomic_write_private, create_dir_all_private, harden_file_mode_private};
@@ -22,18 +23,36 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const RRF_K: f64 = 60.0;
 const MAX_SAFETENSORS_HEADER_BYTES: usize = 10 * 1024 * 1024;
 
+/// Official built-in SkellyEmbed model release hosted on GitHub Releases (Apache-2.0).
+/// Update this single block when promoting a newer verified release (e.g. v1.2).
+pub const OFFICIAL_SKELLYEMBED_MODEL_ID: &str = "skellyembed/skellyembed-v1.1-256d";
+const OFFICIAL_SKELLYEMBED_RELEASE_TAG: &str = "skellyembed-v1.1-256d";
+const OFFICIAL_SKELLYEMBED_RELEASE_BASE_URL: &str =
+    "https://github.com/MarMv-nodev/SkellyCode/releases/download";
+const OFFICIAL_SKELLYEMBED_TOKENIZER_SHA256: &str =
+    "adf69806e843f093b6197dfdc8ca9f57ff0d6514bfbf6cb6c1d8f309f0375cb0";
+const OFFICIAL_SKELLYEMBED_TOKENIZER_SIZE_BYTES: u64 = 1_926_872;
+const OFFICIAL_SKELLYEMBED_WEIGHTS_SHA256: &str =
+    "f4bb3a871ac3f1d793b9dbd4fead92611ee7a1b9a15dec7d2e2cfdb842e7ddd7";
+const OFFICIAL_SKELLYEMBED_WEIGHTS_SIZE_BYTES: u64 = 53_913_776;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinnedArtifact {
     pub filename: String,
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinnedModelSpec {
     pub model_id: String,
+    #[serde(default)]
     pub commit_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_base_url: Option<String>,
     pub artifacts: Vec<PinnedArtifact>,
 }
 
@@ -44,11 +63,30 @@ pub struct ModelDownloadOptions {
     pub from_dir: Option<PathBuf>,
 }
 
-/// Built-in cryptographically pinned local models.
-/// Intentionally empty until a dedicated first-party code embedding model is published;
-/// custom pinned models can be supplied via `SKELLYCODE_MODEL_MANIFEST`.
+/// Built-in cryptographically pinned local models (hosted on GitHub Releases, Apache-2.0).
+/// Custom pinned models can also be supplied via `SKELLYCODE_MODEL_MANIFEST`.
 pub fn builtin_pinned_models() -> Vec<PinnedModelSpec> {
-    Vec::new()
+    vec![PinnedModelSpec {
+        model_id: OFFICIAL_SKELLYEMBED_MODEL_ID.to_string(),
+        commit_sha: String::new(),
+        download_base_url: Some(format!(
+            "{OFFICIAL_SKELLYEMBED_RELEASE_BASE_URL}/{OFFICIAL_SKELLYEMBED_RELEASE_TAG}"
+        )),
+        artifacts: vec![
+            PinnedArtifact {
+                filename: "tokenizer.json".to_string(),
+                sha256: OFFICIAL_SKELLYEMBED_TOKENIZER_SHA256.to_string(),
+                size_bytes: Some(OFFICIAL_SKELLYEMBED_TOKENIZER_SIZE_BYTES),
+                url: None,
+            },
+            PinnedArtifact {
+                filename: "model.safetensors".to_string(),
+                sha256: OFFICIAL_SKELLYEMBED_WEIGHTS_SHA256.to_string(),
+                size_bytes: Some(OFFICIAL_SKELLYEMBED_WEIGHTS_SIZE_BYTES),
+                url: None,
+            },
+        ],
+    }]
 }
 
 /// Returns the first official built-in pinned model ID, if any.
@@ -305,6 +343,12 @@ fn is_strict_loopback_http_url(trimmed: &str) -> bool {
 }
 
 fn validate_model_base_url(raw: &str) -> Result<String> {
+    if raw.chars().any(|c| c.is_control()) {
+        bail!(
+            "unsafe model base URL '{}': control characters are not allowed",
+            crate::identity::strip_url_credentials(raw)
+        );
+    }
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty()
         || trimmed.contains('@')
@@ -319,7 +363,18 @@ fn validate_model_base_url(raw: &str) -> Result<String> {
         );
     }
     let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("https://") || is_strict_loopback_http_url(trimmed) {
+    if low.starts_with("https://") {
+        let rest = &trimmed["https://".len()..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() {
+            bail!(
+                "unsafe model base URL '{}': missing host",
+                crate::identity::strip_url_credentials(raw)
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+    if is_strict_loopback_http_url(trimmed) {
         return Ok(trimmed.to_string());
     }
     bail!(
@@ -328,7 +383,7 @@ fn validate_model_base_url(raw: &str) -> Result<String> {
     );
 }
 
-fn validate_model_id_and_sha(model_id: &str, commit_sha: &str) -> Result<()> {
+fn validate_model_id(model_id: &str) -> Result<()> {
     let valid_seg = |s: &str| {
         !s.is_empty()
             && s != "."
@@ -340,10 +395,74 @@ fn validate_model_id_and_sha(model_id: &str, commit_sha: &str) -> Result<()> {
     if !(1..=2).contains(&parts.len()) || !parts.iter().all(|p| valid_seg(p)) {
         bail!("invalid model_id '{model_id}'");
     }
+    Ok(())
+}
+
+fn validate_commit_sha(commit_sha: &str) -> Result<()> {
     if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("invalid pinned commit_sha '{commit_sha}': expected 40-char hex SHA");
     }
     Ok(())
+}
+
+fn resolve_artifact_download_url(
+    spec: &PinnedModelSpec,
+    art: &PinnedArtifact,
+    override_base_url: Option<&str>,
+) -> Result<String> {
+    validate_model_id(&spec.model_id)?;
+    validate_artifact_filename(&art.filename)?;
+
+    let has_direct_source = spec
+        .download_base_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || art.url.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+    if let Some(raw_override) = override_base_url.filter(|s| !s.trim().is_empty()) {
+        let base = validate_model_base_url(raw_override)?;
+        if has_direct_source && spec.commit_sha.trim().is_empty() {
+            return Ok(format!("{base}/{}", art.filename));
+        }
+        validate_commit_sha(&spec.commit_sha)?;
+        return Ok(format!(
+            "{base}/{}/resolve/{}/{}",
+            spec.model_id, spec.commit_sha, art.filename
+        ));
+    }
+
+    if let Some(art_url) = art.url.as_deref().filter(|s| !s.trim().is_empty()) {
+        let validated = validate_model_base_url(art_url)?;
+        let after_scheme = validated
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let has_path = after_scheme
+            .split_once('/')
+            .is_some_and(|(_, p)| !p.is_empty());
+        if !has_path {
+            bail!(
+                "unsafe artifact URL '{}': missing artifact path",
+                crate::identity::strip_url_credentials(art_url)
+            );
+        }
+        return Ok(validated);
+    }
+
+    if let Some(spec_base) = spec
+        .download_base_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let base = validate_model_base_url(spec_base)?;
+        return Ok(format!("{base}/{}", art.filename));
+    }
+
+    validate_commit_sha(&spec.commit_sha)?;
+    Ok(format!(
+        "https://huggingface.co/{}/resolve/{}/{}",
+        spec.model_id, spec.commit_sha, art.filename
+    ))
 }
 
 fn download_and_verify_atomic(
@@ -431,11 +550,15 @@ fn download_and_verify_atomic(
     Ok(())
 }
 
-pub fn should_activate_embeddings(tier: ScaleTier, policy: &str) -> bool {
+/// Evaluates whether local semantic embeddings should run for a search query.
+/// - `"off"` / `"false"` / `"disabled"` / `"none"` -> never.
+/// - `"on"` / `"always"` / `"true"` / `"local"` -> always (zero-egress: falls back to BM25 with prefetch hint if uncached).
+/// - `"auto"` (default) -> activates on any tier when a verified model is already cached locally (zero-egress, zero noise when uncached).
+pub fn should_activate_embeddings(_tier: ScaleTier, policy: &str, model_cached: bool) -> bool {
     match policy.trim().to_ascii_lowercase().as_str() {
         "off" | "false" | "disabled" | "none" => false,
         "on" | "always" | "true" | "local" => true,
-        _ => tier == ScaleTier::Massive,
+        _ => model_cached,
     }
 }
 
@@ -1089,6 +1212,16 @@ impl LocalEmbedder {
                 let tmp = dst.with_extension("copy.tmp");
                 fs::copy(&src, &tmp)
                     .with_context(|| format!("failed copying {} to cache", src.display()))?;
+                if let Some(exp_sz) = art.size_bytes {
+                    let got_sz = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    if got_sz != exp_sz {
+                        let _ = fs::remove_file(&tmp);
+                        bail!(
+                            "size mismatch for {}: expected {exp_sz} bytes, got {got_sz} bytes",
+                            src.display()
+                        );
+                    }
+                }
                 let got_sha = sha256_file_streaming(&tmp)?;
                 let exp_sha = art.sha256.trim().to_ascii_lowercase();
                 if !constant_time_eq::constant_time_eq(got_sha.as_bytes(), exp_sha.as_bytes()) {
@@ -1115,13 +1248,12 @@ impl LocalEmbedder {
         let env_base = std::env::var("SKELLYCODE_MODEL_BASE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let base_raw = opts
+        let override_base = opts
             .base_url
             .as_deref()
-            .or(env_base.as_deref())
-            .unwrap_or("https://huggingface.co");
-        let base_url = validate_model_base_url(base_raw)?;
-        validate_model_id_and_sha(model_id, &spec.commit_sha)?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(env_base.as_deref());
         let env_ca = std::env::var("SKELLYCODE_CA_BUNDLE")
             .or_else(|_| std::env::var("SSL_CERT_FILE"))
             .or_else(|_| std::env::var("CURL_CA_BUNDLE"))
@@ -1133,7 +1265,11 @@ impl LocalEmbedder {
         for art in &spec.artifacts {
             validate_artifact_filename(&art.filename)?;
             let dest = dir.join(&art.filename);
+            let size_ok = art
+                .size_bytes
+                .is_none_or(|exp| fs::metadata(&dest).ok().is_some_and(|m| m.len() == exp));
             let already_valid = dest.is_file()
+                && size_ok
                 && sha256_file_streaming(&dest).ok().is_some_and(|h| {
                     constant_time_eq::constant_time_eq(
                         h.as_bytes(),
@@ -1141,10 +1277,7 @@ impl LocalEmbedder {
                     )
                 });
             if !already_valid {
-                let url = format!(
-                    "{base_url}/{model_id}/resolve/{}/{}",
-                    spec.commit_sha, art.filename
-                );
+                let url = resolve_artifact_download_url(&spec, art, override_base)?;
                 download_and_verify_atomic(&url, &dest, &art.sha256, art.size_bytes, ca_bundle)?;
             }
         }
@@ -1467,16 +1600,15 @@ mod tests {
     }
 
     #[test]
-    fn auto_policy_keeps_tier0_and_tier1_at_zero_downloads() {
-        assert!(
-            !should_activate_embeddings(ScaleTier::Micro, "auto")
-                && !should_activate_embeddings(ScaleTier::Medium, "auto")
-        );
-        assert!(
-            should_activate_embeddings(ScaleTier::Massive, "auto")
-                && should_activate_embeddings(ScaleTier::Micro, "on")
-                && !should_activate_embeddings(ScaleTier::Massive, "off")
-        );
+    fn auto_policy_activates_any_tier_only_when_cached_and_respects_on_off() {
+        for tier in [ScaleTier::Micro, ScaleTier::Medium, ScaleTier::Massive] {
+            assert!(!should_activate_embeddings(tier, "auto", false));
+            assert!(should_activate_embeddings(tier, "auto", true));
+            assert!(should_activate_embeddings(tier, "on", false));
+            assert!(should_activate_embeddings(tier, "on", true));
+            assert!(!should_activate_embeddings(tier, "off", false));
+            assert!(!should_activate_embeddings(tier, "off", true));
+        }
     }
 
     #[test]
@@ -1886,13 +2018,33 @@ mod tests {
             std::env::remove_var("SKELLYCODE_EMBEDDINGS");
         }
 
-        // Clean empty slot: no built-in pinned model by default
-        assert!(builtin_pinned_models().is_empty());
-        assert_eq!(default_local_model_id(), None);
-        assert_eq!(resolve_local_model_id(None), None);
-        assert_eq!(resolve_local_model_id(Some("   ")), None);
+        // Official built-in pinned model (SkellyEmbed hosted on GitHub Releases)
+        let builtins = builtin_pinned_models();
+        assert_eq!(builtins.len(), 1);
+        assert_eq!(builtins[0].model_id, OFFICIAL_SKELLYEMBED_MODEL_ID);
+        assert!(builtins[0].download_base_url.as_deref().is_some_and(|u| {
+            u.starts_with("https://github.com/MarMv-nodev/SkellyCode/releases/download/")
+        }));
+        assert_eq!(builtins[0].artifacts.len(), 2);
+        for art in &builtins[0].artifacts {
+            assert_eq!(art.sha256.len(), 64);
+            assert!(art.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(art.size_bytes.is_some_and(|s| s > 0));
+        }
+        assert_eq!(
+            default_local_model_id().as_deref(),
+            Some(OFFICIAL_SKELLYEMBED_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_local_model_id(None).as_deref(),
+            Some(OFFICIAL_SKELLYEMBED_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_local_model_id(Some("   ")).as_deref(),
+            Some(OFFICIAL_SKELLYEMBED_MODEL_ID)
+        );
 
-        // config.toml overrides empty built-in
+        // config.toml overrides built-in default
         assert_eq!(
             resolve_local_model_id(Some("org/from-config")).as_deref(),
             Some("org/from-config")
@@ -1928,7 +2080,8 @@ mod tests {
         assert_eq!(resolve_embeddings_policy("auto"), "on");
         assert!(should_activate_embeddings(
             ScaleTier::Micro,
-            &resolve_embeddings_policy("auto")
+            &resolve_embeddings_policy("auto"),
+            false
         ));
         unsafe {
             std::env::set_var("SKELLYCODE_EMBEDDINGS", "off");
@@ -1936,7 +2089,8 @@ mod tests {
         assert_eq!(resolve_embeddings_policy("on"), "off");
         assert!(!should_activate_embeddings(
             ScaleTier::Massive,
-            &resolve_embeddings_policy("on")
+            &resolve_embeddings_policy("on"),
+            true
         ));
         unsafe {
             std::env::set_var("SKELLYCODE_EMBEDDINGS", "   ");
@@ -2129,6 +2283,275 @@ mod tests {
             std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
+        }
+    }
+
+    #[test]
+    fn prefetch_direct_release_url_verifies_sha256_and_rejects_unsafe_schemes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _g = EMB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (tok_bytes, st_bytes) = make_synthetic_model_bytes();
+        let tok_tmp = tmp.path().join("src_tok.json");
+        let st_tmp = tmp.path().join("src_model.safetensors");
+        fs::write(&tok_tmp, &tok_bytes).unwrap();
+        fs::write(&st_tmp, &st_bytes).unwrap();
+        let tok_sha = sha256_file_streaming(&tok_tmp).unwrap();
+        let st_sha = sha256_file_streaming(&st_tmp).unwrap();
+
+        // Reject unsafe schemes, credentials, empty hosts, and control characters
+        let dummy_art = PinnedArtifact {
+            filename: "model.safetensors".into(),
+            sha256: st_sha.clone(),
+            size_bytes: Some(st_bytes.len() as u64),
+            url: None,
+        };
+        for bad_base in [
+            "http://github.com/MarMv-nodev/SkellyCode/releases/download/v1",
+            "file:///etc/passwd",
+            "ftp://example.com/releases/v1",
+            "https://user:pass@github.com/releases/v1",
+            "https://",
+            "https://github.com/releases/v1\n",
+        ] {
+            let bad_spec = PinnedModelSpec {
+                model_id: "skellyembed/test-release".into(),
+                commit_sha: String::new(),
+                download_base_url: Some(bad_base.into()),
+                artifacts: vec![dummy_art.clone()],
+            };
+            assert!(
+                resolve_artifact_download_url(&bad_spec, &dummy_art, None).is_err(),
+                "expected rejection for base URL: {bad_base:?}"
+            );
+        }
+        let bare_origin_art = PinnedArtifact {
+            filename: "model.safetensors".into(),
+            sha256: st_sha.clone(),
+            size_bytes: Some(st_bytes.len() as u64),
+            url: Some("https://github.com".into()),
+        };
+        let bare_spec = PinnedModelSpec {
+            model_id: "skellyembed/test-release".into(),
+            commit_sha: String::new(),
+            download_base_url: None,
+            artifacts: vec![bare_origin_art.clone()],
+        };
+        assert!(resolve_artifact_download_url(&bare_spec, &bare_origin_art, None).is_err());
+
+        // Loopback server emulating GitHub Releases flat URLs
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tok_srv = tok_bytes.clone();
+        let st_srv = st_bytes.clone();
+        let tamper = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tamper_c = Arc::clone(&tamper);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..7 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if path
+                    == "/releases/download/v-test/tokenizer.json"
+                    || path == "/mirror/tokenizer.json"
+                {
+                    ("200 OK", tok_srv.clone())
+                } else if path == "/releases/download/v-test/model.safetensors"
+                    || path == "/mirror/model.safetensors"
+                {
+                    let mut b = st_srv.clone();
+                    if tamper_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        b[0] ^= 0xff;
+                    }
+                    ("200 OK", b)
+                } else {
+                    ("404 Not Found", b"not found".to_vec())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let manifest_path = tmp.path().join("release_manifest.json");
+        let manifest = serde_json::json!([
+            {
+                "model_id": "skellyembed/release-base",
+                "download_base_url": format!("http://{addr}/releases/download/v-test"),
+                "artifacts": [
+                    {"filename": "tokenizer.json", "sha256": tok_sha, "size_bytes": tok_bytes.len()},
+                    {"filename": "model.safetensors", "sha256": st_sha, "size_bytes": st_bytes.len()}
+                ]
+            },
+            {
+                "model_id": "skellyembed/release-explicit-url",
+                "artifacts": [
+                    {
+                        "filename": "tokenizer.json",
+                        "sha256": tok_sha,
+                        "size_bytes": tok_bytes.len(),
+                        "url": format!("http://{addr}/releases/download/v-test/tokenizer.json")
+                    },
+                    {
+                        "filename": "model.safetensors",
+                        "sha256": st_sha,
+                        "size_bytes": st_bytes.len(),
+                        "url": format!("http://{addr}/releases/download/v-test/model.safetensors")
+                    }
+                ]
+            }
+        ]);
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+        let cache_dir = tmp.path().join("cache");
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache_dir);
+            std::env::set_var("SKELLYCODE_MODEL_MANIFEST", &manifest_path);
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+            std::env::remove_var("HF_HUB_OFFLINE");
+            std::env::remove_var("SKELLYCODE_MODEL_BASE_URL");
+        }
+
+        // 1. Tampered weights fail closed on SHA-256 and leave no final file
+        let err =
+            LocalEmbedder::prefetch("skellyembed/release-base", &ModelDownloadOptions::default())
+                .unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("sha-256"),
+            "got: {err}"
+        );
+        assert!(
+            !cache_dir
+                .join("models/skellyembed_release-base/model.safetensors")
+                .exists()
+        );
+
+        // 2. Valid download via download_base_url succeeds
+        tamper.store(false, std::sync::atomic::Ordering::SeqCst);
+        let emb =
+            LocalEmbedder::prefetch("skellyembed/release-base", &ModelDownloadOptions::default())
+                .unwrap();
+        assert_eq!(emb.dims(), 4);
+        assert!(
+            LocalEmbedder::load_cached_only("skellyembed/release-base")
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. Per-artifact explicit `url` succeeds
+        let emb2 = LocalEmbedder::prefetch(
+            "skellyembed/release-explicit-url",
+            &ModelDownloadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(emb2.dims(), 4);
+
+        // 4. `--base-url` overrides `download_base_url` cleanly for flat-layout models
+        let cache_dir2 = tmp.path().join("cache_mirror");
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache_dir2);
+        }
+        let mirror_opts = ModelDownloadOptions {
+            base_url: Some(format!("http://{addr}/mirror")),
+            ..Default::default()
+        };
+        let emb3 = LocalEmbedder::prefetch("skellyembed/release-base", &mirror_opts).unwrap();
+        assert_eq!(emb3.dims(), 4);
+
+        let _ = srv.join();
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
+            std::env::remove_var("SKELLYCODE_MODEL_BASE_URL");
+        }
+    }
+
+    #[test]
+    fn external_manifest_preserves_hf_backwards_compatibility_and_overrides_builtin() {
+        let _g = EMB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        // Legacy JSON manifest (no download_base_url / url fields)
+        let json_path = tmp.path().join("legacy.json");
+        let json_manifest = serde_json::json!([{
+            "model_id": "org/legacy-hf",
+            "commit_sha": commit,
+            "artifacts": [
+                {"filename": "tokenizer.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "size_bytes": 128}
+            ]
+        }]);
+        fs::write(&json_path, json_manifest.to_string()).unwrap();
+
+        unsafe {
+            std::env::set_var("SKELLYCODE_MODEL_MANIFEST", &json_path);
+        }
+        let hf_spec = lookup_pinned_model("org/legacy-hf").unwrap().unwrap();
+        let hf_url = resolve_artifact_download_url(&hf_spec, &hf_spec.artifacts[0], None).unwrap();
+        assert_eq!(
+            hf_url,
+            format!("https://huggingface.co/org/legacy-hf/resolve/{commit}/tokenizer.json")
+        );
+        let mirror_url = resolve_artifact_download_url(
+            &hf_spec,
+            &hf_spec.artifacts[0],
+            Some("https://mirror.internal/hf"),
+        )
+        .unwrap();
+        assert_eq!(
+            mirror_url,
+            format!("https://mirror.internal/hf/org/legacy-hf/resolve/{commit}/tokenizer.json")
+        );
+        // Built-in model remains available when not overridden in external manifest
+        let builtin = lookup_pinned_model(OFFICIAL_SKELLYEMBED_MODEL_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(builtin.model_id, OFFICIAL_SKELLYEMBED_MODEL_ID);
+
+        // Legacy TOML manifest + override of built-in model_id
+        let toml_path = tmp.path().join("legacy.toml");
+        fs::write(
+            &toml_path,
+            format!(
+                r#"
+[[models]]
+model_id = "{OFFICIAL_SKELLYEMBED_MODEL_ID}"
+download_base_url = "https://mirror.corp.example/skellyembed"
+
+[[models.artifacts]]
+filename = "tokenizer.json"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+"#
+            ),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("SKELLYCODE_MODEL_MANIFEST", &toml_path);
+        }
+        let overridden = lookup_pinned_model(OFFICIAL_SKELLYEMBED_MODEL_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            overridden.download_base_url.as_deref(),
+            Some("https://mirror.corp.example/skellyembed")
+        );
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
         }
     }
 }

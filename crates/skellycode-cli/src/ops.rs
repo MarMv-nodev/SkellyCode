@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use skellycode_core::{
     EdgeKind, LocalEmbedder, NodeKind, OverviewReport, PersistenceMode, ProjectIdentity,
     ProjectPaths, ScaleTier, SkellyStore, TraverseDirection, VfsMode, annotations_fingerprint,
-    create_dir_all_private, detect_active_mode, format_overview_compact, format_search_compact,
-    format_traverse_compact, frame_untrusted_output, harden_file_mode_private, is_code_workspace,
-    load_effective_config, load_merged_annotations, redact_sensitive, resolve_embeddings_policy,
-    resolve_local_model_id, resolve_project_identity, resolve_project_paths, rrf_fuse_hits,
-    sanitize_inline_untrusted, should_activate_embeddings, switch_persistence_mode,
-    write_annotation,
+    create_dir_all_private, default_local_model_id, detect_active_mode, format_overview_compact,
+    format_search_compact, format_traverse_compact, frame_untrusted_output,
+    harden_file_mode_private, is_code_workspace, load_effective_config, load_merged_annotations,
+    redact_sensitive, resolve_embeddings_policy, resolve_local_model_id, resolve_project_identity,
+    resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings,
+    switch_persistence_mode, write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
@@ -576,8 +576,9 @@ pub fn search_on(
     let allow_file_vectors = kind_parsed.is_none() || kind_parsed == Some(NodeKind::File);
     let mut missing_model_notice: Option<String> = None;
     let embeddings_policy = resolve_embeddings_policy(&cfg.embeddings);
+    let policy_disabled = !should_activate_embeddings(tier, &embeddings_policy, true);
     let hits = if allow_file_vectors
-        && should_activate_embeddings(tier, &embeddings_policy)
+        && !policy_disabled
         && let Some(model_id) = resolve_local_model_id(cfg.embeddings_model.as_deref())
     {
         match LocalEmbedder::load_cached_only_cached(&model_id)? {
@@ -604,7 +605,9 @@ pub fn search_on(
                 }
             }
             None => {
-                missing_model_notice = Some(model_id);
+                if should_activate_embeddings(tier, &embeddings_policy, false) {
+                    missing_model_notice = Some(model_id);
+                }
                 bm25
             }
         }
@@ -614,8 +617,13 @@ pub fn search_on(
     fmt_or_json(&hits, json, || {
         let mut out = format_search_compact(query, &hits, token_budget);
         if let Some(ref model_id) = missing_model_notice {
+            let cmd = if default_local_model_id().as_deref() == Some(model_id.as_str()) {
+                "skellycode models prefetch".to_string()
+            } else {
+                format!("skellycode models prefetch --model {model_id}")
+            };
             out.push_str(&format!(
-                "info: configured semantic model '{model_id}' not cached (BM25 only; run `skellycode models prefetch --model {model_id}` for offline hybrid RRF)\n"
+                "info: configured semantic model '{model_id}' not cached (BM25 only; run `{cmd}` for offline hybrid RRF)\n"
             ));
         }
         out
@@ -1524,7 +1532,39 @@ mod tests {
         )
         .unwrap();
 
-        // 1. With no model configured (default clean slot), runs pure BM25 with zero nag.
+        // 1. With embeddings = "auto" and no cached model, runs pure BM25 with zero nag.
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"auto\"\n",
+        )
+        .unwrap();
+        let out_auto = search_on(
+            &paths,
+            &mut store,
+            "zero_egress_target",
+            None,
+            None,
+            10,
+            1500,
+            false,
+        )
+        .unwrap();
+        assert!(
+            out_auto.contains("zero_egress_target"),
+            "expected BM25 hit, got:\n{out_auto}"
+        );
+        assert!(
+            !out_auto.contains("skellycode models prefetch"),
+            "unexpected hint in auto mode when uncached:\n{out_auto}"
+        );
+
+        // 1b. With embeddings = "on" and no explicit embeddings_model, resolves built-in SkellyEmbed,
+        // never downloads, and emits the default prefetch hint.
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"on\"\n",
+        )
+        .unwrap();
         let out_default = search_on(
             &paths,
             &mut store,
@@ -1541,8 +1581,8 @@ mod tests {
             "expected BM25 hit, got:\n{out_default}"
         );
         assert!(
-            !out_default.contains("skellycode models prefetch"),
-            "unexpected hint when no model configured:\n{out_default}"
+            out_default.contains("skellycode models prefetch`"),
+            "expected built-in prefetch hint when embeddings=on:\n{out_default}"
         );
 
         // 2. config.toml embeddings_model activates zero-egress lookup and emits hint.
@@ -1646,6 +1686,123 @@ mod tests {
 
         unsafe {
             std::env::remove_var("SKELLYCODE_EMBEDDINGS");
+            std::env::remove_var("SKELLYCODE_MODEL_ID");
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn search_on_auto_activates_cached_model_on_tier0_and_off_disables_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (
+            tmp.path().join("proj_auto_tier0"),
+            tmp.path().join("cache"),
+            tmp.path().join("data"),
+        );
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/foliage.rs"),
+            "pub fn foliage_render_pass() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/vehicle.rs"),
+            "pub fn vehicle_physics_step() {}\n",
+        )
+        .unwrap();
+
+        // Build a tiny synthetic verified model in cache
+        let model_dir = cache.join("models/org_tier0-synth");
+        fs::create_dir_all(&model_dir).unwrap();
+        let tok = serde_json::json!({
+            "model": {
+                "type": "WordPiece",
+                "continuing_subword_prefix": "##",
+                "vocab": {"[UNK]": 0, "grass": 1, "foliage": 2, "vehicle": 3}
+            }
+        });
+        let rows: [[f32; 4]; 4] = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.95, 0.30, 0.0, 0.0],
+            [0.92, 0.38, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let tensor: Vec<u8> = rows
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let hdr = serde_json::json!({
+            "embeddings": {"dtype": "F32", "shape": [4, 4], "data_offsets": [0, tensor.len()]}
+        })
+        .to_string();
+        let mut st = (hdr.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(hdr.as_bytes());
+        st.extend_from_slice(&tensor);
+        fs::write(model_dir.join("tokenizer.json"), tok.to_string()).unwrap();
+        fs::write(model_dir.join("model.safetensors"), &st).unwrap();
+        let tok_sha =
+            skellycode_core::sha256_file_streaming(&model_dir.join("tokenizer.json")).unwrap();
+        let st_sha =
+            skellycode_core::sha256_file_streaming(&model_dir.join("model.safetensors")).unwrap();
+        let manifest_path = tmp.path().join("manifest.json");
+        let manifest = serde_json::json!([{
+            "model_id": "org/tier0-synth",
+            "download_base_url": "https://example.invalid/releases/v0",
+            "artifacts": [
+                {"filename": "tokenizer.json", "sha256": tok_sha, "size_bytes": tok.to_string().len()},
+                {"filename": "model.safetensors", "sha256": st_sha, "size_bytes": st.len()}
+            ]
+        }]);
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data);
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+            std::env::set_var("SKELLYCODE_MODEL_ID", "org/tier0-synth");
+            std::env::set_var("SKELLYCODE_MODEL_MANIFEST", &manifest_path);
+            std::env::remove_var("SKELLYCODE_EMBEDDINGS");
+        }
+
+        let (_, paths, mut store, _) = open_and_refresh(Some(&repo)).unwrap();
+        fs::create_dir_all(&paths.solo_data_dir).unwrap();
+
+        // With embeddings = "off", semantic-only query "grass" does NOT match foliage.rs
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"off\"\n",
+        )
+        .unwrap();
+        let out_off = search_on(&paths, &mut store, "grass", None, None, 10, 1500, false).unwrap();
+        assert!(
+            !out_off.contains("foliage.rs"),
+            "embeddings=off must not run semantic search, got:\n{out_off}"
+        );
+        assert!(!paths.worktree_cache_dir.join("vectors.q8").exists());
+
+        // With embeddings = "auto" and cached model, Tier 0 activates hybrid RRF automatically
+        fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"auto\"\n",
+        )
+        .unwrap();
+        let out_auto = search_on(&paths, &mut store, "grass", None, None, 10, 1500, false).unwrap();
+        assert!(
+            out_auto.contains("foliage.rs"),
+            "expected cached model to activate in auto mode on Tier 0, got:\n{out_auto}"
+        );
+        assert!(
+            paths.worktree_cache_dir.join("vectors.q8").is_file(),
+            "expected vectors.q8 sidecar to be created"
+        );
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_EMBEDDINGS");
+            std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
             std::env::remove_var("SKELLYCODE_MODEL_ID");
             std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
