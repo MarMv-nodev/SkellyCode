@@ -14,13 +14,14 @@ pub mod vault;
 
 pub use drift::{extract_note_references, reference_exists, target_ids_for_touched_paths};
 pub use embeddings::{
-    Embedder, HttpLocalEmbedder, LocalEmbedder, ModelDownloadOptions, PinnedArtifact,
-    PinnedModelSpec, QuantizedVectorEntry, QuantizedVectorIndex, binary_cosine_approx,
-    builtin_pinned_models, configured_local_model_id, cosine_similarity, decode_f16_blob,
-    decode_f32_blob, default_local_model_id, dir_size_bytes, dot_f32_i8, encode_f32_blob,
-    f16_to_f32, is_offline_mode, lookup_pinned_model, models_cache_dir, quantize_f32_to_binary,
-    quantize_f32_to_i8, resolve_embeddings_policy, resolve_local_model_id, resolve_model_dir,
-    rrf_fuse_hits, sha256_file_streaming, should_activate_embeddings, validate_artifact_filename,
+    Embedder, HttpLocalEmbedder, LocalEmbedder, ModelDownloadOptions,
+    OFFICIAL_SKELLYEMBED_MODEL_ID, PinnedArtifact, PinnedModelSpec, QuantizedVectorEntry,
+    QuantizedVectorIndex, binary_cosine_approx, builtin_pinned_models, configured_local_model_id,
+    cosine_similarity, decode_f16_blob, decode_f32_blob, default_local_model_id, dir_size_bytes,
+    dot_f32_i8, encode_f32_blob, f16_to_f32, is_offline_mode, lookup_pinned_model,
+    models_cache_dir, quantize_f32_to_binary, quantize_f32_to_i8, resolve_embeddings_policy,
+    resolve_local_model_id, resolve_model_dir, rrf_fuse_hits, sha256_file_streaming,
+    should_activate_embeddings, validate_artifact_filename,
 };
 pub use federation::{
     FederatedRepo, FederatedRepoSpec, FederatedWorkspace, WorkspaceManifest, federated_node_id,

@@ -35,17 +35,17 @@ enum ModeArg {
 
 #[derive(Debug, Subcommand)]
 enum ModelsAction {
-    /// Show cached local embedding models and zero-egress Tier 2 policy.
+    /// Show cached local embedding models and zero-egress policy.
     Status,
     /// Explicitly download/verify a pinned local CPU embedding model into ~/.cache/skellycode/models/.
     Prefetch {
-        /// Model ID defined in SKELLYCODE_MODEL_MANIFEST (or set via SKELLYCODE_MODEL_ID).
+        /// Model ID to prefetch (defaults to built-in SkellyEmbed, or SKELLYCODE_MODEL_ID / SKELLYCODE_MODEL_MANIFEST).
         #[arg(long)]
         model: Option<String>,
-        /// Optional pre-downloaded local directory (air-gap import with SHA-256 verification).
+        /// Optional pre-downloaded local directory (offline air-gap import with SHA-256 verification).
         #[arg(long)]
         from_dir: Option<PathBuf>,
-        /// Optional private mirror base URL (or SKELLYCODE_MODEL_BASE_URL).
+        /// Optional private mirror base URL (overrides GitHub Releases / Hugging Face; or SKELLYCODE_MODEL_BASE_URL).
         #[arg(long)]
         base_url: Option<String>,
         /// Optional custom CA certificate bundle path (or SKELLYCODE_CA_BUNDLE / SSL_CERT_FILE).
@@ -496,9 +496,9 @@ fn main() -> Result<()> {
                     .is_some();
                 let model_label = configured
                     .as_deref()
-                    .unwrap_or("none (BM25 + FTS5 trigram active; set SKELLYCODE_MODEL_ID + SKELLYCODE_MODEL_MANIFEST to opt in)");
+                    .unwrap_or("none (BM25 + FTS5 trigram active)");
                 println!(
-                    "MODELS CACHE: {}\npolicy: zero-egress (search/index never download; no default weights bundled)\noffline_mode: {}\nconfigured_model: {}\nbuiltin_pinned_models: {}\nverified_local_cache: {}\ncached_size: {:.1} MB",
+                    "MODELS CACHE: {}\npolicy: zero-egress (search/index never download; auto activates on any tier once cached locally)\noffline_mode: {}\nconfigured_model: {}\nbuiltin_pinned_models: {}\nverified_local_cache: {}\ncached_size: {:.1} MB",
                     dir.display(),
                     is_offline_mode(),
                     model_label,
@@ -506,6 +506,11 @@ fn main() -> Result<()> {
                     cached,
                     dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0)
                 );
+                if !cached {
+                    println!(
+                        "install: skellycode models prefetch   (or offline: skellycode models prefetch --from-dir <dir>)"
+                    );
+                }
             }
             ModelsAction::Prefetch {
                 model,
