@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const SCHEMA_USER_VERSION: i32 = 7;
+const META_EMB_SYNC_STATE: &str = "emb_sync_state";
 pub const DEFAULT_MAX_BRIDGE_NODES: usize = 250_000;
 
 const SECONDARY_INDEXES_CREATE: &str = "
@@ -755,6 +756,10 @@ impl SkellyStore {
         if let Some(pv) = parser_version {
             ms.execute(params!["parser_version", pv])?;
         }
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![META_EMB_SYNC_STATE],
+        )?;
         Ok(())
     }
 
@@ -769,6 +774,10 @@ impl SkellyStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::write_batch_in_tx(&tx, existing_dirty, files, nodes, edges)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![META_EMB_SYNC_STATE],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1003,6 +1012,10 @@ impl SkellyStore {
                 }
             }
         }
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![META_EMB_SYNC_STATE],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1758,7 +1771,14 @@ impl SkellyStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("DELETE FROM edges; DELETE FROM nodes; DELETE FROM files; DELETE FROM search_fts WHERE rowid >= 0; DELETE FROM search_trigram WHERE rowid >= 0; DELETE FROM embeddings;")?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![META_EMB_SYNC_STATE],
+        )?;
         tx.commit()?;
+        let q8_path = self.vector_index_path();
+        let _ = std::fs::remove_file(&q8_path);
+        crate::embeddings::QuantizedVectorIndex::invalidate_cached(&q8_path);
         self.post_write_maintenance();
         Ok(())
     }
@@ -2130,6 +2150,12 @@ impl SkellyStore {
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('scip_overlay_at', ?1)",
             params![Utc::now().to_rfc3339()],
         )?;
+        if nodes_added > 0 {
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![META_EMB_SYNC_STATE],
+            )?;
+        }
         tx.commit()?;
         Ok((nodes_added, edges_upserted))
     }
@@ -2220,10 +2246,12 @@ impl SkellyStore {
                 idx.push(id, path, is_test, &vec);
             }
         }
+        let q8_path = self.vector_index_path();
         if !idx.entries.is_empty() {
-            idx.save_to_file(&self.vector_index_path())?;
+            idx.save_to_file(&q8_path)?;
         } else {
-            let _ = std::fs::remove_file(self.vector_index_path());
+            let _ = std::fs::remove_file(&q8_path);
+            crate::embeddings::QuantizedVectorIndex::invalidate_cached(&q8_path);
         }
         Ok(())
     }
@@ -2233,58 +2261,223 @@ impl SkellyStore {
         embedder: &dyn crate::embeddings::Embedder,
     ) -> Result<usize> {
         let model_id = embedder.model_id();
-        self.conn.execute("DELETE FROM embeddings WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = embeddings.entity_id AND n.kind = 'file')", [])?;
-        let existing: HashMap<String, (String, String)> = self
-            .conn
-            .prepare("SELECT entity_id, model_id, content_hash FROM embeddings")?
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-            .collect::<std::result::Result<_, _>>()?;
-        let mut file_syms: HashMap<String, Vec<String>> = HashMap::new();
-        for r in self.conn.prepare("SELECT path, name FROM nodes WHERE kind IN ('type','callable') ORDER BY rank_score DESC")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        {
-            let (p, n) = r?;
-            let e = file_syms.entry(p).or_default();
-            if e.len() < 12 { e.push(n); }
+        let dims = embedder.dims();
+        if dims == 0 {
+            return Ok(0);
         }
-        let anns = self.load_indexed_annotations()?;
-        let mut pending = Vec::new();
-        for r in self
-            .conn
-            .prepare("SELECT id, path, content_hash FROM nodes WHERE kind='file'")?
-            .query_map([], |r| {
+        let q8_path = self.vector_index_path();
+
+        // Zero-write hot fast-path: 1 PK lookup in `meta` + cached/header check on `vectors.q8`.
+        let mut saved_state_matches_model_dims = false;
+        let mut saved_state_count: Option<usize> = None;
+        if let Some(state_raw) = self.get_meta(META_EMB_SYNC_STATE)?
+            && let Some((saved_model, saved_dims, saved_count)) = parse_emb_sync_state(&state_raw)
+            && saved_model == model_id
+            && saved_dims == dims
+        {
+            saved_state_matches_model_dims = true;
+            saved_state_count = Some(saved_count);
+            let q8_ok = if saved_count == 0 {
+                !q8_path.is_file()
+            } else {
+                crate::embeddings::QuantizedVectorIndex::header_matches(
+                    &q8_path,
+                    model_id,
+                    dims,
+                    Some(saved_count),
+                )
+            };
+            if q8_ok {
+                return Ok(0);
+            }
+        }
+
+        // Read-only diff check: detect orphaned embeddings and pending files without writing or loading symbols.
+        let has_orphans: bool = self.conn.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM embeddings e
+                WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = e.entity_id AND n.kind = 'file')
+            )",
+        )?
+        .query_row([], |r| r.get::<_, i64>(0))?
+            != 0;
+
+        struct PendingFileCard {
+            id: String,
+            path: String,
+            card_hash: String,
+            ann: Option<(String, String)>,
+        }
+
+        let mut total_files = 0usize;
+        let mut pending_meta: Vec<PendingFileCard> = Vec::new();
+        {
+            let mut st = self.conn.prepare_cached(
+                "SELECT n.id, n.path, n.content_hash, e.model_id, e.content_hash, e.dims, a.summary, a.tags
+                 FROM nodes n
+                 LEFT JOIN embeddings e ON e.entity_id = n.id
+                 LEFT JOIN annotations_index a ON a.target_id = n.id
+                 WHERE n.kind = 'file'",
+            )?;
+            for r in st.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
-            })?
-        {
-            let (id, path, hash) = r?;
-            if existing
-                .get(&id)
-                .is_some_and(|(m, h)| m == model_id && h == &hash)
-            {
-                continue;
+            })? {
+                let (id, path, file_hash, emb_model, emb_hash, emb_dims, ann_summary, ann_tags) =
+                    r?;
+                total_files += 1;
+                let ann_pair = match (ann_summary, ann_tags) {
+                    (Some(sum), Some(tags)) => Some((sum, tags)),
+                    (Some(sum), None) => Some((sum, String::new())),
+                    _ => None,
+                };
+                let card_hash = semantic_card_hash(
+                    &file_hash,
+                    ann_pair
+                        .as_ref()
+                        .map(|(sum, tags)| (sum.as_str(), tags.as_str())),
+                );
+                let up_to_date = emb_model.as_deref() == Some(model_id)
+                    && emb_hash.as_deref() == Some(card_hash.as_str())
+                    && emb_dims == Some(dims as i64);
+                if !up_to_date {
+                    pending_meta.push(PendingFileCard {
+                        id,
+                        path,
+                        card_hash,
+                        ann: ann_pair,
+                    });
+                }
             }
-            let syms = file_syms
-                .get(&path)
-                .map(|v| v.join(" "))
-                .unwrap_or_default();
-            let ann_txt = anns
-                .get(&id)
-                .map(|a| format!(" {} {}", a.summary, a.tags.join(" ")))
-                .unwrap_or_default();
-            let card = build_semantic_card(&path, &syms, &ann_txt);
-            pending.push((id, hash, card));
         }
+
+        // Pure read-only exit when no orphans and no pending files: zero SQLite writes
+        // when `emb_sync_state` already matches; otherwise persist it once to restore the fast-path.
+        if !has_orphans && pending_meta.is_empty() {
+            if total_files == 0 {
+                if q8_path.is_file() {
+                    let _ = std::fs::remove_file(&q8_path);
+                    crate::embeddings::QuantizedVectorIndex::invalidate_cached(&q8_path);
+                }
+            } else if !crate::embeddings::QuantizedVectorIndex::header_matches(
+                &q8_path,
+                model_id,
+                dims,
+                Some(total_files),
+            ) {
+                self.rebuild_quantized_vector_index(model_id, dims)?;
+            }
+            if !(saved_state_matches_model_dims && saved_state_count == Some(total_files)) {
+                self.set_meta(
+                    META_EMB_SYNC_STATE,
+                    &encode_emb_sync_state(model_id, dims, total_files),
+                )?;
+            }
+            return Ok(0);
+        }
+
+        let sync_state = encode_emb_sync_state(model_id, dims, total_files);
+
+        // Orphan-only cleanup (e.g. files deleted without any new/modified files).
+        if pending_meta.is_empty() {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = tx.execute(
+                "DELETE FROM embeddings WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = embeddings.entity_id AND n.kind = 'file')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1,?2)",
+                params![META_EMB_SYNC_STATE, sync_state],
+            )?;
+            tx.commit()?;
+            if deleted > 0
+                || (total_files > 0
+                    && !crate::embeddings::QuantizedVectorIndex::header_matches(
+                        &q8_path,
+                        model_id,
+                        dims,
+                        Some(total_files),
+                    ))
+            {
+                self.rebuild_quantized_vector_index(model_id, dims)?;
+            }
+            return Ok(0);
+        }
+
+        // Load symbols selectively for small incremental batches (using `idx_nodes_path`),
+        // or in bulk when a large fraction of the repo is pending (cold index / model switch).
+        let use_selective_syms =
+            pending_meta.len() <= 256 || pending_meta.len().saturating_mul(10) < total_files;
+        let mut pending: Vec<(String, String, String)> = Vec::with_capacity(pending_meta.len());
+        if use_selective_syms {
+            let mut sym_st = self.conn.prepare_cached(
+                "SELECT name FROM nodes WHERE path = ?1 AND kind IN ('type','callable') ORDER BY rank_score DESC LIMIT 12",
+            )?;
+            for item in pending_meta {
+                let syms: Vec<String> = sym_st
+                    .query_map(params![&item.path], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                let ann_txt = format_annotation_card_text(item.ann.as_ref());
+                let card = build_semantic_card(&item.path, &syms.join(" "), &ann_txt);
+                pending.push((item.id, item.card_hash, card));
+            }
+        } else {
+            let pending_paths: HashSet<&str> =
+                pending_meta.iter().map(|item| item.path.as_str()).collect();
+            let mut file_syms: HashMap<String, Vec<String>> =
+                HashMap::with_capacity(pending_paths.len());
+            {
+                let mut sym_st = self.conn.prepare_cached(
+                    "SELECT path, name FROM nodes WHERE kind IN ('type','callable') ORDER BY rank_score DESC",
+                )?;
+                for r in sym_st
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                {
+                    let (p, n) = r?;
+                    if !pending_paths.contains(p.as_str()) {
+                        continue;
+                    }
+                    let e = file_syms.entry(p).or_default();
+                    if e.len() < 12 {
+                        e.push(n);
+                    }
+                }
+            }
+            for item in pending_meta {
+                let syms = file_syms
+                    .get(&item.path)
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default();
+                let ann_txt = format_annotation_card_text(item.ann.as_ref());
+                let card = build_semantic_card(&item.path, &syms, &ann_txt);
+                pending.push((item.id, item.card_hash, card));
+            }
+        }
+
         let mut total = 0usize;
-        for chunk in pending.chunks(2000) {
+        let num_chunks = pending.len().div_ceil(2000);
+        for (chunk_idx, chunk) in pending.chunks(2000).enumerate() {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
             let vectors = embedder.embed_batch(&texts);
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if chunk_idx == 0 && has_orphans {
+                tx.execute(
+                    "DELETE FROM embeddings WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = embeddings.entity_id AND n.kind = 'file')",
+                    [],
+                )?;
+            }
             {
                 let mut st =
                     tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES (?1,?2,?3,?4,?5)")?;
@@ -2299,15 +2492,15 @@ impl SkellyStore {
                     total += 1;
                 }
             }
+            if chunk_idx + 1 == num_chunks {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1,?2)",
+                    params![META_EMB_SYNC_STATE, &sync_state],
+                )?;
+            }
             tx.commit()?;
         }
-        let stale_q8 = !self.vector_index_path().is_file()
-            || crate::embeddings::QuantizedVectorIndex::read_header(&self.vector_index_path())
-                .ok()
-                .is_none_or(|(mid, dims, _)| mid != model_id || dims != embedder.dims());
-        if total > 0 || (!existing.is_empty() && stale_q8) {
-            self.rebuild_quantized_vector_index(model_id, embedder.dims())?;
-        }
+        self.rebuild_quantized_vector_index(model_id, dims)?;
         Ok(total)
     }
 
@@ -2392,6 +2585,42 @@ impl SkellyStore {
         .collect::<std::result::Result<_, _>>()
         .map_err(Into::into)
     }
+}
+
+fn encode_emb_sync_state(model_id: &str, dims: usize, file_count: usize) -> String {
+    format!("v1|{model_id}|{dims}|{file_count}")
+}
+
+fn parse_emb_sync_state(raw: &str) -> Option<(&str, usize, usize)> {
+    let rest = raw.strip_prefix("v1|")?;
+    let (rest, count_str) = rest.rsplit_once('|')?;
+    let (model_id, dims_str) = rest.rsplit_once('|')?;
+    let dims = dims_str.parse::<usize>().ok()?;
+    let count = count_str.parse::<usize>().ok()?;
+    Some((model_id, dims, count))
+}
+
+fn semantic_card_hash(content_hash: &str, ann: Option<(&str, &str)>) -> String {
+    match ann {
+        Some((summary, tags_json))
+            if !summary.is_empty() || (!tags_json.is_empty() && tags_json != "[]") =>
+        {
+            let mut h = blake3::Hasher::new();
+            h.update(summary.as_bytes());
+            h.update(b"\0");
+            h.update(tags_json.as_bytes());
+            format!("{content_hash}|ann:{}", &h.finalize().to_hex()[..16])
+        }
+        _ => content_hash.to_string(),
+    }
+}
+
+fn format_annotation_card_text(ann: Option<&(String, String)>) -> String {
+    ann.map(|(summary, tags_json)| {
+        let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
+        format!(" {summary} {}", tags.join(" "))
+    })
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -4054,6 +4283,338 @@ mod tests {
         assert!(
             txt.contains("+2 other ("),
             "langs header must account for >8 languages:\n{txt}"
+        );
+    }
+
+    #[test]
+    fn sync_semantic_card_embeddings_hot_path_is_zero_write_and_restores_missing_q8() {
+        struct CountingEmbedder(std::sync::atomic::AtomicUsize);
+        impl crate::embeddings::Embedder for CountingEmbedder {
+            fn model_id(&self) -> &str {
+                "hot-path-model"
+            }
+            fn dims(&self) -> usize {
+                8
+            }
+            fn embed_one(&self, text: &str) -> Vec<f32> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut v = vec![0.1f32; 8];
+                if text.contains("payment") {
+                    v[0] = 1.0;
+                } else {
+                    v[1] = 1.0;
+                }
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("hot.db");
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&db_path).unwrap();
+        let files = vec![
+            mk_file("src/payments.rs", "rust", "h1"),
+            mk_file("src/graphics.rs", "rust", "h2"),
+        ];
+        let nodes = vec![
+            NodeRecord::simple(
+                "file:src/payments.rs",
+                NodeKind::File,
+                "payments.rs",
+                "src/payments.rs",
+                "rust",
+                "h1",
+                0.9,
+                "src",
+            ),
+            NodeRecord::simple(
+                "file:src/graphics.rs",
+                NodeKind::File,
+                "graphics.rs",
+                "src/graphics.rs",
+                "rust",
+                "h2",
+                0.8,
+                "src",
+            ),
+        ];
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
+
+        let emb = CountingEmbedder(std::sync::atomic::AtomicUsize::new(0));
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 2);
+        assert_eq!(emb.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let q8_path = store.vector_index_path();
+        assert!(q8_path.is_file());
+
+        // Second connection observes PRAGMA data_version; same connection observes total_changes().
+        let reader = SkellyStore::open_read_only(&db_path).unwrap();
+        let dv_before = reader.data_version().unwrap();
+        let changes_before = store.conn.total_changes();
+        let q8_bytes_before = std::fs::read(&q8_path).unwrap();
+        let q8_mtime_before = std::fs::metadata(&q8_path).unwrap().modified().unwrap();
+
+        // Warm second call with zero changes: must return 0, perform zero writes, and keep vectors.q8 intact.
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 0);
+        assert_eq!(emb.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(store.conn.total_changes(), changes_before);
+        assert_eq!(reader.data_version().unwrap(), dv_before);
+        assert_eq!(std::fs::read(&q8_path).unwrap(), q8_bytes_before);
+        assert_eq!(
+            std::fs::metadata(&q8_path).unwrap().modified().unwrap(),
+            q8_mtime_before
+        );
+
+        // Removing vectors.q8 must trigger a sidecar rebuild with 0 re-embeddings and 0 SQLite writes.
+        std::fs::remove_file(&q8_path).unwrap();
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 0);
+        assert_eq!(emb.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(store.conn.total_changes(), changes_before);
+        assert!(q8_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&q8_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Deleting `emb_sync_state` (e.g. upgraded DB or non-file annotation sync) must self-heal
+        // once with 0 re-embeddings so the following call hits the zero-write fast-path again.
+        store
+            .conn
+            .execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![META_EMB_SYNC_STATE],
+            )
+            .unwrap();
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 0);
+        assert_eq!(emb.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(store.get_meta(META_EMB_SYNC_STATE).unwrap().is_some());
+        let changes_after_heal = store.conn.total_changes();
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 0);
+        assert_eq!(store.conn.total_changes(), changes_after_heal);
+    }
+
+    #[test]
+    fn sync_semantic_card_embeddings_incremental_edit_and_annotation_update_reembed_only_dirty_file()
+     {
+        struct KeywordEmbedder(std::sync::atomic::AtomicUsize);
+        impl crate::embeddings::Embedder for KeywordEmbedder {
+            fn model_id(&self) -> &str {
+                "inc-model-v1"
+            }
+            fn dims(&self) -> usize {
+                4
+            }
+            fn embed_one(&self, text: &str) -> Vec<f32> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut v = if text.contains("quantum") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else if text.contains("billing") {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 0.0, 1.0, 0.0]
+                };
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("inc.db")).unwrap();
+        let mut files = Vec::new();
+        let mut nodes = Vec::new();
+        for i in 0..15 {
+            let p = format!("src/mod_{i:02}.rs");
+            let h = format!("h{i}");
+            files.push(mk_file(&p, "rust", &h));
+            nodes.push(NodeRecord::simple(
+                format!("file:{p}"),
+                NodeKind::File,
+                format!("mod_{i:02}.rs"),
+                &p,
+                "rust",
+                &h,
+                0.7,
+                "src",
+            ));
+            nodes.push(NodeRecord::simple(
+                format!("sym:{p}#helper_{i}"),
+                NodeKind::Callable,
+                format!("helper_{i}"),
+                &p,
+                "rust",
+                &h,
+                0.8,
+                "src",
+            ));
+        }
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
+
+        let emb = KeywordEmbedder(std::sync::atomic::AtomicUsize::new(0));
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 15);
+        assert_eq!(emb.0.load(std::sync::atomic::Ordering::SeqCst), 15);
+
+        // Edit 1 file among 15 with a new symbol ("quantum_solver"): only that 1 file must re-embed.
+        let edited_file = vec![mk_file("src/mod_07.rs", "rust", "h7_v2")];
+        let edited_nodes = vec![
+            NodeRecord::simple(
+                "file:src/mod_07.rs",
+                NodeKind::File,
+                "mod_07.rs",
+                "src/mod_07.rs",
+                "rust",
+                "h7_v2",
+                0.7,
+                "src",
+            ),
+            NodeRecord::simple(
+                "sym:src/mod_07.rs#quantum_solver",
+                NodeKind::Callable,
+                "quantum_solver",
+                "src/mod_07.rs",
+                "rust",
+                "h7_v2",
+                0.95,
+                "src",
+            ),
+        ];
+        store
+            .apply_incremental_update(&id, &[], &edited_file, &edited_nodes, &[])
+            .unwrap();
+
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 1);
+        assert_eq!(emb.0.load(std::sync::atomic::Ordering::SeqCst), 16);
+
+        let q_quantum = crate::embeddings::Embedder::embed_one(&emb, "quantum");
+        let hits = store
+            .vector_search(&q_quantum, "inc-model-v1", None, false, 3)
+            .unwrap();
+        assert_eq!(hits[0].0, "file:src/mod_07.rs");
+
+        // Annotate another file with "billing" summary/tags: only that 1 file must re-embed.
+        let ann = SemanticAnnotation {
+            target_id: "file:src/mod_02.rs".into(),
+            source_layer: "local".into(),
+            summary: "Handles billing invoices".into(),
+            tags: vec!["billing".into()],
+            invariants: vec![],
+            content_hash: "h2".into(),
+            lamport: 1,
+            machine_id: "m1".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            stale: false,
+        };
+        store.sync_annotations(&[ann]).unwrap();
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 1);
+
+        let q_billing = crate::embeddings::Embedder::embed_one(&emb, "billing");
+        let billing_hits = store
+            .vector_search(&q_billing, "inc-model-v1", None, false, 3)
+            .unwrap();
+        assert_eq!(billing_hits[0].0, "file:src/mod_02.rs");
+    }
+
+    #[test]
+    fn sync_semantic_card_embeddings_purges_deleted_files_and_rebuilds_q8() {
+        struct MockEmb;
+        impl crate::embeddings::Embedder for MockEmb {
+            fn model_id(&self) -> &str {
+                "purge-model"
+            }
+            fn dims(&self) -> usize {
+                4
+            }
+            fn embed_one(&self, text: &str) -> Vec<f32> {
+                let mut v = if text.contains("payment") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                };
+                crate::embeddings::l2_normalize(&mut v);
+                v
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("purge.db")).unwrap();
+        let files = vec![
+            mk_file("src/payments.rs", "rust", "h1"),
+            mk_file("src/graphics.rs", "rust", "h2"),
+        ];
+        let nodes = vec![
+            NodeRecord::simple(
+                "file:src/payments.rs",
+                NodeKind::File,
+                "payments.rs",
+                "src/payments.rs",
+                "rust",
+                "h1",
+                0.8,
+                "src",
+            ),
+            NodeRecord::simple(
+                "file:src/graphics.rs",
+                NodeKind::File,
+                "graphics.rs",
+                "src/graphics.rs",
+                "rust",
+                "h2",
+                0.8,
+                "src",
+            ),
+        ];
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
+
+        let emb = MockEmb;
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 2);
+        let q_pay = crate::embeddings::Embedder::embed_one(&emb, "payment");
+        let before = store
+            .vector_search(&q_pay, "purge-model", None, false, 5)
+            .unwrap();
+        assert!(before.iter().any(|(id, _)| id == "file:src/payments.rs"));
+
+        // Delete src/payments.rs -> sync must purge orphan embedding and rebuild vectors.q8.
+        store
+            .apply_incremental_update(&id, &["src/payments.rs".into()], &[], &[], &[])
+            .unwrap();
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 0);
+
+        let emb_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(emb_rows, 1);
+
+        let q8_path = store.vector_index_path();
+        let idx = crate::embeddings::QuantizedVectorIndex::load_from_file(&q8_path).unwrap();
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].entity_id, "file:src/graphics.rs");
+
+        let after = store
+            .vector_search(&q_pay, "purge-model", None, false, 5)
+            .unwrap();
+        assert!(
+            !after.iter().any(|(id, _)| id == "file:src/payments.rs"),
+            "deleted file must not appear in vector_search after sync: {after:?}"
+        );
+
+        // Delete last remaining file -> sync must purge last embedding and remove vectors.q8.
+        store
+            .apply_incremental_update(&id, &["src/graphics.rs".into()], &[], &[], &[])
+            .unwrap();
+        assert_eq!(store.sync_semantic_card_embeddings(&emb).unwrap(), 0);
+        assert!(
+            !q8_path.exists(),
+            "vectors.q8 should be removed when no files remain"
         );
     }
 }
