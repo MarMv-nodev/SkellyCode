@@ -630,17 +630,32 @@ pub fn quantize_f32_to_i8(v: &[f32]) -> (Vec<i8>, f32) {
     (codes, scale)
 }
 
-/// Fast dot product between an L2-normalized `f32` query and a quantized `i8` vector.
+/// Fast SIMD-friendly dot product between an L2-normalized `f32` query and a quantized `i8` vector.
 #[inline]
 pub fn dot_f32_i8(q: &[f32], qv: &[i8], scale: f32) -> f32 {
-    if q.len() != qv.len() || scale <= 0.0 {
+    if q.len() != qv.len() || scale <= 0.0 || !scale.is_finite() {
         return 0.0;
     }
-    let mut acc = 0.0f32;
-    for (&a, &b) in q.iter().zip(qv) {
-        acc += a * (b as f32);
+    let mut acc = [0.0f32; 8];
+    let (q_chunks, q_rem) = q.as_chunks::<8>();
+    let (v_chunks, v_rem) = qv.as_chunks::<8>();
+    for (qc, vc) in q_chunks.iter().zip(v_chunks) {
+        acc[0] += qc[0] * (vc[0] as f32);
+        acc[1] += qc[1] * (vc[1] as f32);
+        acc[2] += qc[2] * (vc[2] as f32);
+        acc[3] += qc[3] * (vc[3] as f32);
+        acc[4] += qc[4] * (vc[4] as f32);
+        acc[5] += qc[5] * (vc[5] as f32);
+        acc[6] += qc[6] * (vc[6] as f32);
+        acc[7] += qc[7] * (vc[7] as f32);
     }
-    acc * scale
+    let mut tail = 0.0f32;
+    for (&a, &b) in q_rem.iter().zip(v_rem) {
+        tail += a * (b as f32);
+    }
+    let sum =
+        ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + tail;
+    sum * scale
 }
 
 /// 1-bit sign quantization packed into `u64` words (32x smaller than `f32`).
@@ -693,6 +708,8 @@ pub struct QuantizedVectorIndex {
 
 const Q8_MAGIC: &[u8; 4] = b"SKQ8";
 const Q8_VERSION: u32 = 1;
+type Q8CacheKey = (PathBuf, u128, u64);
+type Q8CacheEntry = (Q8CacheKey, Arc<QuantizedVectorIndex>);
 
 impl QuantizedVectorIndex {
     pub fn new(model_id: impl Into<String>, dims: usize) -> Self {
@@ -738,7 +755,9 @@ impl QuantizedVectorIndex {
             buf.extend_from_slice(&e.scale.to_le_bytes());
         }
         buf.extend(self.codes.iter().map(|&b| b as u8));
-        atomic_write_private(path, &buf)
+        atomic_write_private(path, &buf)?;
+        Self::invalidate_cached(path);
+        Ok(())
     }
 
     /// Reads only the header `(model_id, dims, count)` from `vectors.q8` without deserializing entries or codes.
@@ -824,20 +843,62 @@ impl QuantizedVectorIndex {
         })
     }
 
-    /// Process-wide cached loader keyed by `(path, mtime_nanos, len)` (bounded to 4 entries).
-    pub fn load_cached(path: &Path) -> Result<Arc<Self>> {
-        type CacheKey = (PathBuf, u128, u64);
-        type CacheEntry = (CacheKey, Arc<QuantizedVectorIndex>);
-        static Q8_CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+    fn cache() -> &'static Mutex<Vec<Q8CacheEntry>> {
+        static Q8_CACHE: OnceLock<Mutex<Vec<Q8CacheEntry>>> = OnceLock::new();
+        Q8_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn cache_key(path: &Path) -> Result<Q8CacheKey> {
         let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            bail!(
+                "quantized vector index {} is not a regular file",
+                path.display()
+            );
+        }
         let mtime = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let key = (path.to_path_buf(), mtime, meta.len());
-        let cache = Q8_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        Ok((path.to_path_buf(), mtime, meta.len()))
+    }
+
+    /// Evicts any cached `vectors.q8` entry for `path` (e.g. after atomic rebuild or removal).
+    pub fn invalidate_cached(path: &Path) {
+        let mut guard = Self::cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(k, _)| k.0 != path);
+    }
+
+    /// Verifies that `vectors.q8` matches `(model_id, dims)` and optional `expected_count`.
+    /// Uses the process-wide `(path, mtime_nanos, len)` cache when hot to avoid reopening the file.
+    pub fn header_matches(
+        path: &Path,
+        model_id: &str,
+        dims: usize,
+        expected_count: Option<usize>,
+    ) -> bool {
+        let Ok(key) = Self::cache_key(path) else {
+            return false;
+        };
+        {
+            let guard = Self::cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, idx)) = guard.iter().find(|(k, _)| k == &key) {
+                return idx.model_id == model_id
+                    && idx.dims == dims
+                    && expected_count.is_none_or(|c| idx.entries.len() == c);
+            }
+        }
+        Self::read_header(path).ok().is_some_and(|(mid, d, count)| {
+            mid == model_id && d == dims && expected_count.is_none_or(|c| count == c)
+        })
+    }
+
+    /// Process-wide cached loader keyed by `(path, mtime_nanos, len)` (bounded to 4 entries).
+    pub fn load_cached(path: &Path) -> Result<Arc<Self>> {
+        let key = Self::cache_key(path)?;
+        let cache = Self::cache();
         {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, idx)) = guard.iter().find(|(k, _)| k == &key) {
@@ -2552,6 +2613,48 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
 
         unsafe {
             std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
+        }
+    }
+    #[test]
+    fn dot_f32_i8_matches_scalar_reference_and_handles_edge_cases() {
+        fn scalar_ref(q: &[f32], qv: &[i8], scale: f32) -> f32 {
+            if q.len() != qv.len() || scale <= 0.0 || !scale.is_finite() {
+                return 0.0;
+            }
+            let mut acc = 0.0f32;
+            for (&a, &b) in q.iter().zip(qv) {
+                acc += a * (b as f32);
+            }
+            acc * scale
+        }
+
+        // Edge cases: empty, mismatched lengths, non-positive or non-finite scale
+        assert_eq!(dot_f32_i8(&[], &[], 0.5), 0.0);
+        assert_eq!(dot_f32_i8(&[1.0, 2.0], &[1], 0.5), 0.0);
+        assert_eq!(dot_f32_i8(&[1.0; 8], &[10; 8], 0.0), 0.0);
+        assert_eq!(dot_f32_i8(&[1.0; 8], &[10; 8], -0.25), 0.0);
+        assert_eq!(dot_f32_i8(&[1.0; 8], &[10; 8], f32::NAN), 0.0);
+        assert_eq!(dot_f32_i8(&[1.0; 8], &[10; 8], f32::INFINITY), 0.0);
+
+        // Numerical equivalence across multiples and non-multiples of 8 (including 256d)
+        for &len in &[
+            1usize, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 257, 384,
+        ] {
+            let mut q: Vec<f32> = (0..len)
+                .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            l2_normalize(&mut q);
+            let raw: Vec<f32> = (0..len)
+                .map(|i| (((i * 53 + 7) % 89) as f32 - 44.0) / 44.0)
+                .collect();
+            let (qv, scale) = quantize_f32_to_i8(&raw);
+            let got = dot_f32_i8(&q, &qv, scale);
+            let expected = scalar_ref(&q, &qv, scale);
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "len={len}: got={got}, expected={expected}, diff={}",
+                (got - expected).abs()
+            );
         }
     }
 }
