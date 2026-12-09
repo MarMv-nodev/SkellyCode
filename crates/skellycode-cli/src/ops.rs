@@ -585,24 +585,15 @@ pub fn search_on(
             Some(emb) => {
                 store.sync_semantic_card_embeddings(emb.as_ref())?;
                 let wants_tests = query.to_ascii_lowercase().contains("test");
-                match emb.embed_batch(&[query.to_string()]).first() {
-                    Some(q_vec) => {
-                        let vec_ranked = store.vector_search(
-                            q_vec,
-                            &emb.model_id,
-                            scope,
-                            wants_tests,
-                            limit * 2,
-                        )?;
-                        rrf_fuse_hits(
-                            bm25,
-                            &vec_ranked,
-                            |id| store.lookup_node_as_hit(id).ok().flatten(),
-                            limit,
-                        )
-                    }
-                    None => bm25,
-                }
+                let q_vec = emb.embed_one(query);
+                let vec_ranked =
+                    store.vector_search(&q_vec, &emb.model_id, scope, wants_tests, limit * 2)?;
+                rrf_fuse_hits(
+                    bm25,
+                    &vec_ranked,
+                    |id| store.lookup_node_as_hit(id).ok().flatten(),
+                    limit,
+                )
             }
             None => {
                 if should_activate_embeddings(tier, &embeddings_policy, false) {
