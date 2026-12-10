@@ -60,6 +60,15 @@ jobs:
       - name: Verify npm CLI launcher syntax
         run: node --check npm/cli/bin/skellycode.js
 
+      - name: Run optional temp verification script
+        shell: bash
+        run: |
+          if [ -f scripts/temp-verify.sh ]; then
+            bash scripts/temp-verify.sh
+          else
+            echo "scripts/temp-verify.sh not present; skipping."
+          fi
+
   benchmarks-offline:
     name: Benchmarks Harness (Offline Unit & Smoke)
     runs-on: ubuntu-latest
