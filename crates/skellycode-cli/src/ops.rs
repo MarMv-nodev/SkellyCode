@@ -5,14 +5,14 @@ use notify_debouncer_mini::{
 };
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    EdgeKind, LocalEmbedder, NodeKind, OverviewReport, PersistenceMode, ProjectIdentity,
-    ProjectPaths, ScaleTier, SkellyStore, TraverseDirection, VfsMode, annotations_fingerprint,
-    create_dir_all_private, default_local_model_id, detect_active_mode, format_overview_compact,
-    format_search_compact, format_traverse_compact, frame_untrusted_output,
-    harden_file_mode_private, is_code_workspace, load_effective_config, load_merged_annotations,
-    redact_sensitive, resolve_embeddings_policy, resolve_local_model_id, resolve_project_identity,
-    resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings,
-    switch_persistence_mode, write_annotation,
+    EdgeKind, LocalEmbedder, NodeKind, OverviewReport, PersistenceMode, ProjectConfig,
+    ProjectIdentity, ProjectPaths, ScaleTier, SkellyStore, TraverseDirection, VfsMode,
+    annotations_fingerprint, create_dir_all_private, default_local_model_id, detect_active_mode,
+    format_overview_compact, format_search_compact, format_traverse_compact,
+    frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_effective_config,
+    load_merged_annotations, redact_sensitive, resolve_embeddings_policy, resolve_local_model_id,
+    resolve_project_identity, resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted,
+    should_activate_embeddings, switch_persistence_mode, write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
@@ -347,6 +347,8 @@ struct CachedRepo {
     last_used: Instant,
     last_data_ver: i64,
     last_ann_sig: String,
+    cached_config: ProjectConfig,
+    cached_file_count: usize,
     transient_graph: Option<TransientGraph>,
     cached_overview: Option<((usize, bool), OverviewReport)>,
 }
@@ -397,6 +399,8 @@ impl RepoSessionCache {
                 refresh_opened_locked(&identity, &paths, &mut store)?;
                 let last_data_ver = store.data_version().unwrap_or(0);
                 let last_ann_sig = annotations_fingerprint(&paths);
+                let cached_config = load_effective_config(&paths);
+                let cached_file_count = store.file_count().unwrap_or(0);
                 let now = Instant::now();
                 map.insert(
                     wt_key.clone(),
@@ -410,6 +414,8 @@ impl RepoSessionCache {
                         last_used: now,
                         last_data_ver,
                         last_ann_sig,
+                        cached_config,
+                        cached_file_count,
                         transient_graph: None,
                         cached_overview: None,
                     },
@@ -441,14 +447,18 @@ impl RepoSessionCache {
                 if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
                     repo.transient_graph = None;
                     repo.cached_overview = None;
+                    repo.cached_file_count =
+                        repo.store.file_count().unwrap_or(repo.cached_file_count);
                 }
                 repo.last_data_ver = repo.store.data_version().unwrap_or(0);
                 repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+                repo.cached_config = load_effective_config(&repo.paths);
             }
         }
         Ok(repo)
     }
 
+    #[cfg(test)]
     pub fn with_repo<T>(
         &self,
         root: Option<&Path>,
@@ -462,6 +472,8 @@ impl RepoSessionCache {
         if new_dv != repo.last_data_ver || new_ann != repo.last_ann_sig {
             repo.transient_graph = None;
             repo.cached_overview = None;
+            repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
+            repo.cached_config = load_effective_config(&repo.paths);
             repo.last_data_ver = new_dv;
             repo.last_ann_sig = new_ann;
         }
@@ -492,6 +504,7 @@ impl RepoSessionCache {
         repo.cached_overview = None;
         repo.last_data_ver = repo.store.data_version().unwrap_or(repo.last_data_ver);
         repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+        repo.cached_config = load_effective_config(&repo.paths);
         Ok(res)
     }
 
@@ -541,6 +554,58 @@ impl RepoSessionCache {
             format_bridge_compact(&report, token_budget)
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_cached(
+        &self,
+        root: Option<&Path>,
+        query: &str,
+        scope: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        token_budget: usize,
+        json: bool,
+    ) -> Result<String> {
+        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        let repo = Self::lock_and_ensure(&mut map, root)?;
+        search_on_with_context(
+            &mut repo.store,
+            &repo.cached_config,
+            repo.cached_file_count,
+            query,
+            scope,
+            kind,
+            limit,
+            token_budget,
+            json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn traverse_cached(
+        &self,
+        root: Option<&Path>,
+        entity: &str,
+        direction: &str,
+        edge_kinds: Option<&[String]>,
+        max_hops: u32,
+        limit: usize,
+        token_budget: usize,
+        json: bool,
+    ) -> Result<String> {
+        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        let repo = Self::lock_and_ensure(&mut map, root)?;
+        traverse_on(
+            &repo.store,
+            entity,
+            direction,
+            edge_kinds,
+            max_hops,
+            limit,
+            token_budget,
+            json,
+        )
+    }
 }
 
 pub fn overview_on(
@@ -569,10 +634,36 @@ pub fn search_on(
     token_budget: usize,
     json: bool,
 ) -> Result<String> {
+    let cfg = load_effective_config(paths);
+    let file_count = store.file_count()?;
+    search_on_with_context(
+        store,
+        &cfg,
+        file_count,
+        query,
+        scope,
+        kind,
+        limit,
+        token_budget,
+        json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_on_with_context(
+    store: &mut SkellyStore,
+    cfg: &ProjectConfig,
+    file_count: usize,
+    query: &str,
+    scope: Option<&str>,
+    kind: Option<&str>,
+    limit: usize,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
     let kind_parsed = kind.and_then(NodeKind::parse);
     let bm25 = store.search(query, scope, kind_parsed, limit)?;
-    let cfg = load_effective_config(paths);
-    let tier = ScaleTier::from_file_count(store.file_count()?);
+    let tier = ScaleTier::from_file_count(file_count);
     let allow_file_vectors = kind_parsed.is_none() || kind_parsed == Some(NodeKind::File);
     let mut missing_model_notice: Option<String> = None;
     let embeddings_policy = resolve_embeddings_policy(&cfg.embeddings);
@@ -1798,6 +1889,84 @@ mod tests {
             std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn session_cache_search_and_traverse_cached_invalidate_config_and_handle_missing() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache_root = dir.path().join("cache");
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn helper_target() -> i32 { 42 }\npub fn caller_entry() -> i32 { helper_target() }\n",
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache_root);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data_root);
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+        }
+
+        let cache = RepoSessionCache::default();
+        let search_out = cache
+            .search_cached(Some(&repo), "caller_entry", None, None, 10, 1500, false)
+            .unwrap();
+        assert!(
+            search_out.contains("caller_entry"),
+            "expected search_cached hit, got:\n{search_out}"
+        );
+
+        // Traverse happy path + failure/not-found case
+        let trav_ok = cache
+            .traverse_cached(Some(&repo), "caller_entry", "out", None, 2, 20, 1500, false)
+            .unwrap();
+        assert!(
+            trav_ok.contains("helper_target"),
+            "expected traverse_cached to find callee, got:\n{trav_ok}"
+        );
+        let trav_missing = cache
+            .traverse_cached(
+                Some(&repo),
+                "nonexistent_symbol_xyz",
+                "both",
+                None,
+                2,
+                20,
+                1500,
+                false,
+            )
+            .unwrap();
+        assert!(
+            trav_missing.contains("not found") || trav_missing.contains("No entity"),
+            "expected clean not-found response for unknown entity, got:\n{trav_missing}"
+        );
+
+        // External config.toml edit must invalidate cached_config immediately on next search_cached
+        let identity = resolve_project_identity(&repo).unwrap();
+        let paths = resolve_project_paths(&identity).unwrap();
+        std::fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        std::fs::write(
+            paths.solo_data_dir.join("config.toml"),
+            "mode = \"solo\"\nembeddings = \"on\"\nembeddings_model = \"nonexistent-test-model\"\n",
+        )
+        .unwrap();
+        let after_cfg = cache
+            .search_cached(Some(&repo), "caller_entry", None, None, 10, 1500, false)
+            .unwrap();
+        assert!(
+            after_cfg.contains("nonexistent-test-model"),
+            "expected cached_config to reload after external config.toml change, got:\n{after_cfg}"
+        );
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+            std::env::remove_var("SKELLYCODE_OFFLINE");
         }
     }
 }
