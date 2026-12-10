@@ -1150,7 +1150,7 @@ pub fn cosine_similarity_le_bytes(a: &[f32], blob: &[u8]) -> f32 {
 pub fn rrf_fuse_hits(
     bm25_hits: Vec<SearchHit>,
     vec_ranked: &[(String, f32)],
-    extra_lookup: impl Fn(&str) -> Option<SearchHit>,
+    batch_lookup: impl FnOnce(&[String]) -> HashMap<String, SearchHit>,
     limit: usize,
 ) -> Vec<SearchHit> {
     let (mut scores, mut map) = (
@@ -1161,15 +1161,20 @@ pub fn rrf_fuse_hits(
         *scores.entry(hit.id.clone()).or_default() += 1.0 / (RRF_K + r as f64 + 1.0);
         map.insert(hit.id.clone(), hit);
     }
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_missing = std::collections::HashSet::<&str>::new();
     for (r, (id, sim)) in vec_ranked.iter().enumerate() {
         if *sim <= 0.08 {
             continue;
         }
         *scores.entry(id.clone()).or_default() += 1.0 / (RRF_K + r as f64 + 1.0);
-        if !map.contains_key(id)
-            && let Some(h) = extra_lookup(id)
-        {
-            map.insert(id.clone(), h);
+        if !map.contains_key(id) && seen_missing.insert(id.as_str()) {
+            missing.push(id.clone());
+        }
+    }
+    if !missing.is_empty() {
+        for (id, h) in batch_lookup(&missing) {
+            map.entry(id).or_insert(h);
         }
     }
     let mut fused: Vec<SearchHit> = map
@@ -1713,11 +1718,58 @@ mod tests {
                 mk_hit("file:b.rs", "b.rs", 8.0),
             ],
             &[("file:b.rs".into(), 0.85), ("file:foliage.rs".into(), 0.82)],
-            |id| (id == "file:foliage.rs").then(|| mk_hit("file:foliage.rs", "foliage.rs", 0.0)),
+            |ids| {
+                ids.iter()
+                    .filter(|id| *id == "file:foliage.rs")
+                    .map(|id| (id.clone(), mk_hit(id, "foliage.rs", 0.0)))
+                    .collect()
+            },
             5,
         );
         assert_eq!(fused[0].id, "file:b.rs");
         assert!(fused.iter().any(|h| h.id == "file:foliage.rs"));
+    }
+
+    #[test]
+    fn rrf_fusion_batches_lookup_once_with_deduped_missing_ids_and_skips_when_none() {
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        let fused = rrf_fuse_hits(
+            vec![mk_hit("file:a.rs", "a.rs", 10.0)],
+            &[
+                ("file:a.rs".into(), 0.9),
+                ("file:x.rs".into(), 0.8),
+                ("file:x.rs".into(), 0.7),
+                ("file:low.rs".into(), 0.05),
+                ("file:ghost.rs".into(), 0.5),
+            ],
+            |ids| {
+                calls.borrow_mut().push(ids.to_vec());
+                ids.iter()
+                    .filter(|i| *i != "file:ghost.rs")
+                    .map(|i| (i.clone(), mk_hit(i, "x.rs", 0.0)))
+                    .collect()
+            },
+            10,
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![vec!["file:x.rs".to_string(), "file:ghost.rs".to_string()]]
+        );
+        let ids: Vec<_> = fused.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["file:a.rs", "file:x.rs"]);
+        // a.rs: ranks bm25 0 + vec 0; x.rs: vec rank 1 + dup rank 2 (both counted, as before).
+        let exp_a = 1.0 / (RRF_K + 1.0) + 1.0 / (RRF_K + 1.0);
+        let exp_x = 1.0 / (RRF_K + 2.0) + 1.0 / (RRF_K + 3.0);
+        assert!((fused[0].score - exp_a).abs() < 1e-12);
+        assert!((fused[1].score - exp_x).abs() < 1e-12);
+
+        let never = rrf_fuse_hits(
+            vec![mk_hit("file:a.rs", "a.rs", 1.0)],
+            &[("file:a.rs".into(), 0.9)],
+            |_| panic!("no lookup expected when nothing is missing"),
+            5,
+        );
+        assert_eq!(never.len(), 1);
     }
 
     static EMB_ENV_LOCK: Mutex<()> = Mutex::new(());

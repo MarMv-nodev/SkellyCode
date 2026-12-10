@@ -2562,6 +2562,41 @@ impl SkellyStore {
         })).optional().map_err(Into::into)
     }
 
+    /// Batched node lookup (`IN (...)`), chunked below SQLite's bound-parameter limit.
+    /// Empty input yields an empty map; unknown IDs are simply absent from the result.
+    pub fn lookup_nodes_as_hits(&self, ids: &[String]) -> Result<HashMap<String, SearchHit>> {
+        const CHUNK: usize = 500;
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT n.id, n.kind, n.name, n.path, n.start_line, n.end_line, n.signature, n.subsystem, a.summary, COALESCE(a.stale,0)
+                 FROM nodes n LEFT JOIN annotations_index a ON a.target_id=n.id WHERE n.id IN ({placeholders})"
+            );
+            let mut st = self.conn.prepare_cached(&sql)?;
+            let rows = st.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(SearchHit {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    name: r.get(2)?,
+                    path: r.get(3)?,
+                    start_line: r.get::<_, i64>(4)? as u32,
+                    end_line: r.get::<_, i64>(5)? as u32,
+                    signature: r.get(6)?,
+                    subsystem: r.get(7)?,
+                    score: 0.0,
+                    annotation_summary: r.get(8)?,
+                    annotation_stale: r.get::<_, i64>(9)? != 0,
+                })
+            })?;
+            for hit in rows {
+                let hit = hit?;
+                out.insert(hit.id.clone(), hit);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn load_indexed_annotations(&self) -> Result<HashMap<String, SemanticAnnotation>> {
         let mut st = self.conn.prepare_cached("SELECT target_id, source_layer, summary, tags, invariants, content_hash, lamport, machine_id, updated_at, stale FROM annotations_index")?;
         st.query_map([], |r| {
@@ -2781,6 +2816,63 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(SkellyStore::open(&db).unwrap().file_count().unwrap(), 4);
+    }
+
+    #[test]
+    fn lookup_nodes_as_hits_handles_empty_missing_and_matches_single_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("graph.db")).unwrap();
+        let (mut files, mut nodes) = (Vec::new(), Vec::new());
+        for i in 0..1200 {
+            let p = format!("src/m{i}.rs");
+            files.push(mk_file(&p, "rust", &format!("h{i}")));
+            nodes.push(NodeRecord::simple(
+                format!("file:{p}"),
+                NodeKind::File,
+                format!("m{i}.rs"),
+                p,
+                "rust",
+                format!("h{i}"),
+                0.5,
+                "src",
+            ));
+        }
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
+
+        assert!(store.lookup_nodes_as_hits(&[]).unwrap().is_empty());
+        let none = store
+            .lookup_nodes_as_hits(&["file:nope.rs".to_string(), "bogus".to_string()])
+            .unwrap();
+        assert!(none.is_empty());
+
+        // >CHUNK ids (spanning several chunks) mixed with unknown ids.
+        let mut ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        ids.push("file:missing.rs".into());
+        let batch = store.lookup_nodes_as_hits(&ids).unwrap();
+        assert_eq!(batch.len(), 1200);
+        for n in &nodes {
+            let single = store.lookup_node_as_hit(&n.id).unwrap().unwrap();
+            let b = &batch[&n.id];
+            assert_eq!(
+                (&b.id, &b.kind, &b.name, &b.path, b.start_line, b.end_line),
+                (
+                    &single.id,
+                    &single.kind,
+                    &single.name,
+                    &single.path,
+                    single.start_line,
+                    single.end_line
+                )
+            );
+            assert_eq!(b.signature, single.signature);
+            assert_eq!(b.subsystem, single.subsystem);
+            assert_eq!(b.annotation_summary, single.annotation_summary);
+            assert_eq!(b.annotation_stale, single.annotation_stale);
+            assert_eq!(b.score, single.score);
+        }
     }
 
     #[test]
