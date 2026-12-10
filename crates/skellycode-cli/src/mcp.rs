@@ -1,4 +1,4 @@
-use crate::ops::{self, RepoSessionCache};
+use crate::ops::RepoSessionCache;
 use anyhow::{Context, Result, bail};
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -271,18 +271,15 @@ impl SkellyCodeMcp {
         let limit = a.limit.unwrap_or(15).clamp(1, 200);
         let budget = a.token_budget.unwrap_or(1500).clamp(200, 16_000);
         let res = tokio::task::spawn_blocking(move || {
-            cache.with_repo(root.as_deref(), |_, p, s| {
-                ops::search_on(
-                    p,
-                    s,
-                    &a.query,
-                    a.scope.as_deref(),
-                    a.kind.as_deref(),
-                    limit,
-                    budget,
-                    false,
-                )
-            })
+            cache.search_cached(
+                root.as_deref(),
+                &a.query,
+                a.scope.as_deref(),
+                a.kind.as_deref(),
+                limit,
+                budget,
+                false,
+            )
         })
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -303,18 +300,16 @@ impl SkellyCodeMcp {
         let limit = a.limit.unwrap_or(30).clamp(1, 200);
         let budget = a.token_budget.unwrap_or(1500).clamp(200, 16_000);
         let res = tokio::task::spawn_blocking(move || {
-            cache.with_repo(root.as_deref(), |_, _, s| {
-                ops::traverse_on(
-                    s,
-                    &a.entity,
-                    a.direction.as_deref().unwrap_or("both"),
-                    a.edge_kinds.as_deref(),
-                    max_hops,
-                    limit,
-                    budget,
-                    false,
-                )
-            })
+            cache.traverse_cached(
+                root.as_deref(),
+                &a.entity,
+                a.direction.as_deref().unwrap_or("both"),
+                a.edge_kinds.as_deref(),
+                max_hops,
+                limit,
+                budget,
+                false,
+            )
         })
         .await
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
