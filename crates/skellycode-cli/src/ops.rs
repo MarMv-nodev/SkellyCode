@@ -682,7 +682,7 @@ fn search_on_with_context(
                 rrf_fuse_hits(
                     bm25,
                     &vec_ranked,
-                    |id| store.lookup_node_as_hit(id).ok().flatten(),
+                    |ids| store.lookup_nodes_as_hits(ids).unwrap_or_default(),
                     limit,
                 )
             }
