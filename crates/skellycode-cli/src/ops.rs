@@ -344,7 +344,6 @@ struct CachedRepo {
     watcher: Option<DirWatcher>,
     watcher_exceeded: bool,
     last_fs_scan: Instant,
-    last_used: Instant,
     last_data_ver: i64,
     last_ann_sig: String,
     cached_config: ProjectConfig,
@@ -354,111 +353,157 @@ struct CachedRepo {
     cached_overview: Option<((usize, bool), OverviewReport)>,
 }
 
+struct RepoSlot {
+    repo: Arc<Mutex<CachedRepo>>,
+    last_used: Instant,
+}
+
 /// Persistent warm session cache for long-lived MCP servers:
 /// keeps SQLite WAL, mmap, prepared statements, lazy `TransientGraph`, and `OverviewReport` hot,
 /// using kernel `inotify` (1 µs poll) to invalidate immediately with 0 ms staleness on any edit.
+/// Separates the short-lived map lock from per-repository locks so concurrent MCP calls across
+/// different repositories never block one another.
 #[derive(Default)]
 pub struct RepoSessionCache {
-    repos: Mutex<HashMap<PathBuf, CachedRepo>>,
+    repos: Mutex<HashMap<PathBuf, RepoSlot>>,
 }
 
 impl RepoSessionCache {
-    fn lock_and_ensure<'a>(
-        map: &'a mut HashMap<PathBuf, CachedRepo>,
-        root: Option<&Path>,
-    ) -> Result<&'a mut CachedRepo> {
+    fn get_or_open_repo(&self, root: Option<&Path>) -> Result<(Arc<Mutex<CachedRepo>>, bool)> {
         let raw_key = resolve_root(root)?;
         let canon_input = dunce::canonicalize(&raw_key).unwrap_or(raw_key);
+        {
+            let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get_mut(&canon_input) {
+                slot.last_used = Instant::now();
+                return Ok((Arc::clone(&slot.repo), false));
+            }
+        }
+
+        let identity = resolve_project_identity(&canon_input)?;
+        let wt_key = dunce::canonicalize(&identity.worktree_root)
+            .unwrap_or_else(|_| identity.worktree_root.clone());
+        {
+            let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get_mut(&wt_key) {
+                slot.last_used = Instant::now();
+                return Ok((Arc::clone(&slot.repo), false));
+            }
+        }
+
+        // Cold open & initial index outside the global map lock so other repos stay unblocked.
         let watch_limit = default_watch_limit();
-        let (key, first_open) = if map.contains_key(&canon_input) {
-            (canon_input, false)
+        let paths = resolve_project_paths(&identity)?;
+        let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+        let mut store = SkellyStore::open(&paths.db_path)?;
+        // Establish watcher BEFORE indexing on standard local FS; skip recursive walk on VFS/sparse repos to avoid hydrating virtual trees.
+        let watcher = if identity.vfs_mode == VfsMode::Standard {
+            DirWatcher::watch_tree(&identity.worktree_root, watch_limit).ok()
         } else {
-            let identity = resolve_project_identity(&canon_input)?;
-            let wt_key = dunce::canonicalize(&identity.worktree_root)
-                .unwrap_or_else(|_| identity.worktree_root.clone());
-            if map.contains_key(&wt_key) {
-                (wt_key, false)
+            None
+        };
+        let watcher_exceeded = watcher.is_none();
+        refresh_opened_locked(&identity, &paths, &mut store)?;
+        let last_data_ver = store.data_version().unwrap_or(0);
+        let last_ann_sig = annotations_fingerprint(&paths);
+        let cached_config = load_effective_config(&paths);
+        let cached_file_count = store.file_count().unwrap_or(0);
+        let now = Instant::now();
+        let opened = Arc::new(Mutex::new(CachedRepo {
+            identity,
+            paths,
+            store,
+            watcher,
+            watcher_exceeded,
+            last_fs_scan: now,
+            last_data_ver,
+            last_ann_sig,
+            cached_config,
+            cached_file_count,
+            transient_graph: None,
+            in_degrees: None,
+            cached_overview: None,
+        }));
+
+        let (existing_opt, evicted_opt) = {
+            let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get_mut(&wt_key) {
+                existing.last_used = Instant::now();
+                (Some(Arc::clone(&existing.repo)), None)
             } else {
-                if map.len() >= MAX_CACHED_REPOS
+                let evicted = if map.len() >= MAX_CACHED_REPOS
                     && let Some(oldest_k) = map
                         .iter()
-                        .min_by_key(|(_, r)| r.last_used)
+                        .min_by_key(|(_, s)| s.last_used)
                         .map(|(k, _)| k.clone())
                 {
-                    map.remove(&oldest_k);
-                }
-                let paths = resolve_project_paths(&identity)?;
-                let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
-                let mut store = SkellyStore::open(&paths.db_path)?;
-                // Establish watcher BEFORE indexing on standard local FS; skip recursive walk on VFS/sparse repos to avoid hydrating virtual trees.
-                let watcher = if identity.vfs_mode == VfsMode::Standard {
-                    DirWatcher::watch_tree(&identity.worktree_root, watch_limit).ok()
+                    map.remove(&oldest_k)
                 } else {
                     None
                 };
-                let watcher_exceeded = watcher.is_none();
-                refresh_opened_locked(&identity, &paths, &mut store)?;
-                let last_data_ver = store.data_version().unwrap_or(0);
-                let last_ann_sig = annotations_fingerprint(&paths);
-                let cached_config = load_effective_config(&paths);
-                let cached_file_count = store.file_count().unwrap_or(0);
-                let now = Instant::now();
                 map.insert(
-                    wt_key.clone(),
-                    CachedRepo {
-                        identity,
-                        paths,
-                        store,
-                        watcher,
-                        watcher_exceeded,
-                        last_fs_scan: now,
+                    wt_key,
+                    RepoSlot {
+                        repo: Arc::clone(&opened),
                         last_used: now,
-                        last_data_ver,
-                        last_ann_sig,
-                        cached_config,
-                        cached_file_count,
-                        transient_graph: None,
-                        in_degrees: None,
-                        cached_overview: None,
                     },
                 );
-                (wt_key, true)
+                (None, evicted)
             }
         };
-        let repo = map.get_mut(&key).unwrap();
-        repo.last_used = Instant::now();
-        if !first_open {
-            let (fs_dirty, needs_rewatch) = match repo.watcher.as_ref() {
-                Some(w) => w.poll_dirty(),
-                None => (repo.last_fs_scan.elapsed() >= Duration::from_secs(2), false),
-            };
-            let cur_dv = repo.store.data_version().unwrap_or(0);
-            let cur_ann = annotations_fingerprint(&repo.paths);
-            let db_or_ann_changed = cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig;
-            if fs_dirty || db_or_ann_changed {
-                if needs_rewatch && !repo.watcher_exceeded {
-                    repo.watcher =
-                        DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit).ok();
-                    if repo.watcher.is_none() {
-                        repo.watcher_exceeded = true;
-                    }
-                }
-                let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
-                let stats = refresh_opened_locked(&repo.identity, &repo.paths, &mut repo.store)?;
-                repo.last_fs_scan = Instant::now();
-                if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
-                    repo.transient_graph = None;
-                    repo.in_degrees = None;
-                    repo.cached_overview = None;
-                    repo.cached_file_count =
-                        repo.store.file_count().unwrap_or(repo.cached_file_count);
-                }
-                repo.last_data_ver = repo.store.data_version().unwrap_or(0);
-                repo.last_ann_sig = annotations_fingerprint(&repo.paths);
-                repo.cached_config = load_effective_config(&repo.paths);
-            }
+        // Drop any evicted or duplicate handles outside the map lock.
+        drop(evicted_opt);
+        if let Some(existing) = existing_opt {
+            drop(opened);
+            return Ok((existing, false));
         }
-        Ok(repo)
+        Ok((opened, true))
+    }
+
+    fn ensure_fresh(repo: &mut CachedRepo) -> Result<()> {
+        let watch_limit = default_watch_limit();
+        let (fs_dirty, needs_rewatch) = match repo.watcher.as_ref() {
+            Some(w) => w.poll_dirty(),
+            None => (repo.last_fs_scan.elapsed() >= Duration::from_secs(2), false),
+        };
+        let cur_dv = repo.store.data_version().unwrap_or(0);
+        let cur_ann = annotations_fingerprint(&repo.paths);
+        let db_or_ann_changed = cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig;
+        if fs_dirty || db_or_ann_changed {
+            if needs_rewatch && !repo.watcher_exceeded {
+                repo.watcher =
+                    DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit).ok();
+                if repo.watcher.is_none() {
+                    repo.watcher_exceeded = true;
+                }
+            }
+            let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
+            let stats = refresh_opened_locked(&repo.identity, &repo.paths, &mut repo.store)?;
+            repo.last_fs_scan = Instant::now();
+            if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
+                repo.transient_graph = None;
+                repo.in_degrees = None;
+                repo.cached_overview = None;
+                repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
+            }
+            repo.last_data_ver = repo.store.data_version().unwrap_or(0);
+            repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+            repo.cached_config = load_effective_config(&repo.paths);
+        }
+        Ok(())
+    }
+
+    fn with_cached_repo<T>(
+        &self,
+        root: Option<&Path>,
+        f: impl FnOnce(&mut CachedRepo) -> Result<T>,
+    ) -> Result<T> {
+        let (repo_arc, first_open) = self.get_or_open_repo(root)?;
+        let mut repo = repo_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !first_open {
+            Self::ensure_fresh(&mut repo)?;
+        }
+        f(&mut repo)
     }
 
     #[cfg(test)]
@@ -467,21 +512,21 @@ impl RepoSessionCache {
         root: Option<&Path>,
         f: impl FnOnce(&ProjectIdentity, &ProjectPaths, &mut SkellyStore) -> Result<T>,
     ) -> Result<T> {
-        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = Self::lock_and_ensure(&mut map, root)?;
-        let res = f(&repo.identity, &repo.paths, &mut repo.store);
-        let new_dv = repo.store.data_version().unwrap_or(repo.last_data_ver);
-        let new_ann = annotations_fingerprint(&repo.paths);
-        if new_dv != repo.last_data_ver || new_ann != repo.last_ann_sig {
-            repo.transient_graph = None;
-            repo.in_degrees = None;
-            repo.cached_overview = None;
-            repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
-            repo.cached_config = load_effective_config(&repo.paths);
-            repo.last_data_ver = new_dv;
-            repo.last_ann_sig = new_ann;
-        }
-        res
+        self.with_cached_repo(root, |repo| {
+            let res = f(&repo.identity, &repo.paths, &mut repo.store);
+            let new_dv = repo.store.data_version().unwrap_or(repo.last_data_ver);
+            let new_ann = annotations_fingerprint(&repo.paths);
+            if new_dv != repo.last_data_ver || new_ann != repo.last_ann_sig {
+                repo.transient_graph = None;
+                repo.in_degrees = None;
+                repo.cached_overview = None;
+                repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
+                repo.cached_config = load_effective_config(&repo.paths);
+                repo.last_data_ver = new_dv;
+                repo.last_ann_sig = new_ann;
+            }
+            res
+        })
     }
 
     pub fn annotate_cached(
@@ -492,25 +537,25 @@ impl RepoSessionCache {
         tags: &[String],
         invariants: &[String],
     ) -> Result<String> {
-        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = Self::lock_and_ensure(&mut map, root)?;
-        let res = annotate_on(
-            &repo.identity,
-            &repo.paths,
-            &mut repo.store,
-            target_id,
-            summary,
-            tags,
-            invariants,
-        )?;
-        // Explicit invalidation: SQLite PRAGMA data_version does not increment on same-connection writes.
-        repo.transient_graph = None;
-        repo.in_degrees = None;
-        repo.cached_overview = None;
-        repo.last_data_ver = repo.store.data_version().unwrap_or(repo.last_data_ver);
-        repo.last_ann_sig = annotations_fingerprint(&repo.paths);
-        repo.cached_config = load_effective_config(&repo.paths);
-        Ok(res)
+        self.with_cached_repo(root, |repo| {
+            let res = annotate_on(
+                &repo.identity,
+                &repo.paths,
+                &mut repo.store,
+                target_id,
+                summary,
+                tags,
+                invariants,
+            )?;
+            // Explicit invalidation: SQLite PRAGMA data_version does not increment on same-connection writes.
+            repo.transient_graph = None;
+            repo.in_degrees = None;
+            repo.cached_overview = None;
+            repo.last_data_ver = repo.store.data_version().unwrap_or(repo.last_data_ver);
+            repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+            repo.cached_config = load_effective_config(&repo.paths);
+            Ok(res)
+        })
     }
 
     pub fn overview_cached(
@@ -521,20 +566,20 @@ impl RepoSessionCache {
         token_budget: usize,
         json: bool,
     ) -> Result<String> {
-        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = Self::lock_and_ensure(&mut map, root)?;
-        let key = (max_dirs, outlines);
-        if repo.cached_overview.as_ref().is_none_or(|(k, _)| *k != key) {
-            let rep = repo.store.overview(
-                &repo.identity,
-                detect_active_mode(&repo.paths).as_str(),
-                max_dirs,
-                outlines,
-            )?;
-            repo.cached_overview = Some((key, rep));
-        }
-        let rep = &repo.cached_overview.as_ref().unwrap().1;
-        fmt_or_json(rep, json, || format_overview_compact(rep, token_budget))
+        self.with_cached_repo(root, |repo| {
+            let key = (max_dirs, outlines);
+            if repo.cached_overview.as_ref().is_none_or(|(k, _)| *k != key) {
+                let rep = repo.store.overview(
+                    &repo.identity,
+                    detect_active_mode(&repo.paths).as_str(),
+                    max_dirs,
+                    outlines,
+                )?;
+                repo.cached_overview = Some((key, rep));
+            }
+            let rep = &repo.cached_overview.as_ref().unwrap().1;
+            fmt_or_json(rep, json, || format_overview_compact(rep, token_budget))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -548,15 +593,16 @@ impl RepoSessionCache {
         token_budget: usize,
         json: bool,
     ) -> Result<String> {
-        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = Self::lock_and_ensure(&mut map, root)?;
-        if repo.transient_graph.is_none() {
-            repo.transient_graph = Some(TransientGraph::load_from_store(&repo.store)?);
-        }
-        let tg = repo.transient_graph.as_ref().unwrap();
-        let report = find_bridge_with_graph(&repo.store, tg, from_q, to_q, max_hops, max_paths)?;
-        fmt_or_json(&report, json, || {
-            format_bridge_compact(&report, token_budget)
+        self.with_cached_repo(root, |repo| {
+            if repo.transient_graph.is_none() {
+                repo.transient_graph = Some(TransientGraph::load_from_store(&repo.store)?);
+            }
+            let tg = repo.transient_graph.as_ref().unwrap();
+            let report =
+                find_bridge_with_graph(&repo.store, tg, from_q, to_q, max_hops, max_paths)?;
+            fmt_or_json(&report, json, || {
+                format_bridge_compact(&report, token_budget)
+            })
         })
     }
 
@@ -571,19 +617,19 @@ impl RepoSessionCache {
         token_budget: usize,
         json: bool,
     ) -> Result<String> {
-        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = Self::lock_and_ensure(&mut map, root)?;
-        search_on_with_context(
-            &mut repo.store,
-            &repo.cached_config,
-            repo.cached_file_count,
-            query,
-            scope,
-            kind,
-            limit,
-            token_budget,
-            json,
-        )
+        self.with_cached_repo(root, |repo| {
+            search_on_with_context(
+                &mut repo.store,
+                &repo.cached_config,
+                repo.cached_file_count,
+                query,
+                scope,
+                kind,
+                limit,
+                token_budget,
+                json,
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -598,22 +644,22 @@ impl RepoSessionCache {
         token_budget: usize,
         json: bool,
     ) -> Result<String> {
-        let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        let repo = Self::lock_and_ensure(&mut map, root)?;
-        if repo.in_degrees.is_none() {
-            repo.in_degrees = Some(repo.store.load_all_in_degrees()?);
-        }
-        traverse_on_with_in_degrees(
-            &repo.store,
-            repo.in_degrees.as_ref(),
-            entity,
-            direction,
-            edge_kinds,
-            max_hops,
-            limit,
-            token_budget,
-            json,
-        )
+        self.with_cached_repo(root, |repo| {
+            if repo.in_degrees.is_none() {
+                repo.in_degrees = Some(repo.store.load_all_in_degrees()?);
+            }
+            traverse_on_with_in_degrees(
+                &repo.store,
+                repo.in_degrees.as_ref(),
+                entity,
+                direction,
+                edge_kinds,
+                max_hops,
+                limit,
+                token_budget,
+                json,
+            )
+        })
     }
 }
 
@@ -1321,7 +1367,8 @@ mod tests {
         };
         let total = || -> Option<u32> {
             let map = sess.repos.lock().unwrap();
-            let r = map.values().next().expect("repo cached");
+            let slot = map.values().next().expect("repo cached");
+            let r = slot.repo.lock().unwrap();
             r.in_degrees.as_ref().map(|m| m.values().sum())
         };
         assert!(sess.repos.lock().unwrap().is_empty());
@@ -1607,8 +1654,11 @@ mod tests {
             .unwrap();
         // Simulate >8192 dirs (watcher_exceeded) and expired scan window
         {
-            let mut map = sess.repos.lock().unwrap();
-            let r = map.values_mut().next().unwrap();
+            let repo_arc = {
+                let map = sess.repos.lock().unwrap();
+                Arc::clone(&map.values().next().unwrap().repo)
+            };
+            let mut r = repo_arc.lock().unwrap();
             r.watcher = None;
             r.watcher_exceeded = true;
             r.last_fs_scan = Instant::now() - Duration::from_secs(10);
@@ -1619,8 +1669,11 @@ mod tests {
             .overview_cached(Some(&repo), 20, true, 1500, false)
             .unwrap();
         {
-            let map = sess.repos.lock().unwrap();
-            let r = map.values().next().unwrap();
+            let repo_arc = {
+                let map = sess.repos.lock().unwrap();
+                Arc::clone(&map.values().next().unwrap().repo)
+            };
+            let r = repo_arc.lock().unwrap();
             assert!(r.cached_overview.is_some());
         }
 
@@ -2052,6 +2105,126 @@ mod tests {
             after_cfg.contains("nonexistent-test-model"),
             "expected cached_config to reload after external config.toml change, got:\n{after_cfg}"
         );
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+        }
+    }
+
+    #[test]
+    fn session_cache_per_repo_locks_allow_concurrent_queries_across_repos_and_handle_errors() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo_a");
+        let repo_b = dir.path().join("repo_b");
+        let cache_root = dir.path().join("cache");
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::create_dir_all(repo_b.join("src")).unwrap();
+        std::fs::write(repo_a.join("src/lib.rs"), "pub fn alpha_service() {}\n").unwrap();
+        std::fs::write(repo_b.join("src/lib.rs"), "pub fn beta_service() {}\n").unwrap();
+
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache_root);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data_root);
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+        }
+
+        let cache = Arc::new(RepoSessionCache::default());
+        // Warm repo_a
+        let a_init = cache
+            .search_cached(Some(&repo_a), "alpha_service", None, None, 5, 1500, false)
+            .unwrap();
+        assert!(a_init.contains("alpha_service"));
+
+        // Hold repo_a's lock deterministically via channels while querying repo_b (cold open) and an invalid path
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cache_t = Arc::clone(&cache);
+        let repo_a_t = repo_a.clone();
+        let holder = std::thread::spawn(move || {
+            cache_t
+                .with_repo(Some(&repo_a_t), |_id, _paths, _store| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        // Wait until holder definitely owns repo_a's per-repo lock
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("holder thread should enter repo_a");
+
+        // Querying repo_b MUST succeed without blocking on repo_a's lock
+        let b_out = cache
+            .search_cached(Some(&repo_b), "beta_service", None, None, 5, 1500, false)
+            .unwrap();
+        assert!(
+            b_out.contains("beta_service"),
+            "expected repo_b search to complete while repo_a is locked, got:\n{b_out}"
+        );
+
+        // Failure case while repo_a is held: invalid/nonexistent root fails cleanly without blocking or poisoning
+        let missing = dir.path().join("does_not_exist_repo");
+        assert!(
+            cache
+                .search_cached(Some(&missing), "anything", None, None, 5, 1500, false)
+                .is_err(),
+            "expected nonexistent repo root to return Err"
+        );
+
+        // Release repo_a and verify holder finishes cleanly
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Both repos remain cached and usable
+        assert_eq!(cache.repos.lock().unwrap().len(), 2);
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+            std::env::remove_var("SKELLYCODE_OFFLINE");
+        }
+    }
+
+    #[test]
+    fn session_cache_concurrent_cold_open_same_repo_deduplicates_cleanly() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo_race");
+        let cache_root = dir.path().join("cache");
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn raced_symbol() {}\n").unwrap();
+
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache_root);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data_root);
+            std::env::set_var("SKELLYCODE_OFFLINE", "1");
+        }
+
+        let cache = Arc::new(RepoSessionCache::default());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            let r = repo.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                c.search_cached(Some(&r), "raced_symbol", None, None, 5, 1500, false)
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            let out = h.join().unwrap();
+            assert!(out.contains("raced_symbol"), "got:\n{out}");
+        }
+        assert_eq!(cache.repos.lock().unwrap().len(), 1);
 
         unsafe {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
