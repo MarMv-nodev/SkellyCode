@@ -350,6 +350,7 @@ struct CachedRepo {
     cached_config: ProjectConfig,
     cached_file_count: usize,
     transient_graph: Option<TransientGraph>,
+    in_degrees: Option<HashMap<String, u32>>,
     cached_overview: Option<((usize, bool), OverviewReport)>,
 }
 
@@ -417,6 +418,7 @@ impl RepoSessionCache {
                         cached_config,
                         cached_file_count,
                         transient_graph: None,
+                        in_degrees: None,
                         cached_overview: None,
                     },
                 );
@@ -446,6 +448,7 @@ impl RepoSessionCache {
                 repo.last_fs_scan = Instant::now();
                 if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
                     repo.transient_graph = None;
+                    repo.in_degrees = None;
                     repo.cached_overview = None;
                     repo.cached_file_count =
                         repo.store.file_count().unwrap_or(repo.cached_file_count);
@@ -471,6 +474,7 @@ impl RepoSessionCache {
         let new_ann = annotations_fingerprint(&repo.paths);
         if new_dv != repo.last_data_ver || new_ann != repo.last_ann_sig {
             repo.transient_graph = None;
+            repo.in_degrees = None;
             repo.cached_overview = None;
             repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
             repo.cached_config = load_effective_config(&repo.paths);
@@ -501,6 +505,7 @@ impl RepoSessionCache {
         )?;
         // Explicit invalidation: SQLite PRAGMA data_version does not increment on same-connection writes.
         repo.transient_graph = None;
+        repo.in_degrees = None;
         repo.cached_overview = None;
         repo.last_data_ver = repo.store.data_version().unwrap_or(repo.last_data_ver);
         repo.last_ann_sig = annotations_fingerprint(&repo.paths);
@@ -595,8 +600,12 @@ impl RepoSessionCache {
     ) -> Result<String> {
         let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
         let repo = Self::lock_and_ensure(&mut map, root)?;
-        traverse_on(
+        if repo.in_degrees.is_none() {
+            repo.in_degrees = Some(repo.store.load_all_in_degrees()?);
+        }
+        traverse_on_with_in_degrees(
             &repo.store,
+            repo.in_degrees.as_ref(),
             entity,
             direction,
             edge_kinds,
@@ -723,15 +732,41 @@ pub fn traverse_on(
     token_budget: usize,
     json: bool,
 ) -> Result<String> {
+    traverse_on_with_in_degrees(
+        store,
+        None,
+        entity,
+        direction,
+        edge_kinds,
+        max_hops,
+        limit,
+        token_budget,
+        json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_on_with_in_degrees(
+    store: &SkellyStore,
+    in_degrees: Option<&HashMap<String, u32>>,
+    entity: &str,
+    direction: &str,
+    edge_kinds: Option<&[String]>,
+    max_hops: u32,
+    limit: usize,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
     let parsed: Option<Vec<EdgeKind>> =
         edge_kinds.map(|ks| ks.iter().filter_map(|k| EdgeKind::parse(k)).collect());
     let slice = parsed.as_deref().filter(|s| !s.is_empty());
-    let Some(report) = store.traverse(
+    let Some(report) = store.traverse_with_in_degrees(
         entity,
         TraverseDirection::parse(direction),
         slice,
         max_hops,
         limit,
+        in_degrees,
     )?
     else {
         return Ok(format!(
@@ -1256,6 +1291,61 @@ mod tests {
         fs::remove_file(repo.join("src/sub/extra.rs")).unwrap();
         let r4 = wait_until("(0 hits)", "gamma_new");
         assert!(r4.contains("(0 hits)"));
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
+        }
+    }
+
+    #[test]
+    fn session_cache_traverse_caches_and_invalidates_in_degrees_on_edit() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, cache, data) = (
+            tmp.path().join("proj_indeg"),
+            tmp.path().join("cache"),
+            tmp.path().join("data"),
+        );
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn target_fn() {}\n").unwrap();
+        unsafe {
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data);
+        }
+
+        let sess = RepoSessionCache::default();
+        let run = || {
+            sess.traverse_cached(Some(&repo), "target_fn", "both", None, 2, 10, 1500, false)
+                .unwrap()
+        };
+        let total = || -> Option<u32> {
+            let map = sess.repos.lock().unwrap();
+            let r = map.values().next().expect("repo cached");
+            r.in_degrees.as_ref().map(|m| m.values().sum())
+        };
+        assert!(sess.repos.lock().unwrap().is_empty());
+        let _ = run();
+        let before = total().expect("traverse_cached must populate in_degrees");
+
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn target_fn() {}\npub fn new_caller() { target_fn(); }\n",
+        )
+        .unwrap();
+        let start = Instant::now();
+        loop {
+            let out = run();
+            let after = total().expect("in_degrees repopulated after traverse");
+            if out.contains("new_caller") && after > before {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_millis(1500),
+                "in_degrees not invalidated after edit (before={before}, after={after}):\n{out}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
 
         unsafe {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
