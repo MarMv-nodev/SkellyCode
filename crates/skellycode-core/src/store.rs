@@ -1297,6 +1297,20 @@ impl SkellyStore {
             .map(|h| (h.id, h.name, h.path)))
     }
 
+    /// Per-node incoming edge counts in one covering-index scan (`idx_edges_dst_kind`).
+    /// Nodes with zero incoming edges are omitted (interpret as `0`).
+    pub fn load_all_in_degrees(&self) -> Result<HashMap<String, u32>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT dst_id, COUNT(*) FROM edges GROUP BY dst_id")?;
+        let mut rows = st.query([])?;
+        let mut out = HashMap::new();
+        while let Some(r) = rows.next()? {
+            out.insert(r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32);
+        }
+        Ok(out)
+    }
+
     pub fn traverse(
         &self,
         entity_query: &str,
@@ -1304,6 +1318,18 @@ impl SkellyStore {
         edge_kinds: Option<&[EdgeKind]>,
         max_hops: u32,
         limit: usize,
+    ) -> Result<Option<TraverseReport>> {
+        self.traverse_with_in_degrees(entity_query, direction, edge_kinds, max_hops, limit, None)
+    }
+
+    pub fn traverse_with_in_degrees(
+        &self,
+        entity_query: &str,
+        direction: TraverseDirection,
+        edge_kinds: Option<&[EdgeKind]>,
+        max_hops: u32,
+        limit: usize,
+        precomputed_in_degrees: Option<&HashMap<String, u32>>,
     ) -> Result<Option<TraverseReport>> {
         let Some((root_id, root_name, root_path)) = self.resolve_entity_id(entity_query)? else {
             return Ok(None);
@@ -1324,16 +1350,20 @@ impl SkellyStore {
             Vec::new(),
             false,
         );
-        let mut in_deg_cache: HashMap<String, u32> = HashMap::new();
 
         let per_node_cap = (limit.max(1) * 8).max(256) as i64;
         let out_sql = "SELECT e.dst_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.dst_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.dst_id WHERE e.src_id=?1 LIMIT ?2";
         let in_sql = "SELECT e.src_id, e.kind, e.confidence, COALESCE(n.kind,'external'), COALESCE(n.name,e.src_id), COALESCE(n.path,''), COALESCE(n.start_line,0), COALESCE(n.signature,'') FROM edges e LEFT JOIN nodes n ON n.id=e.src_id WHERE e.dst_id=?1 LIMIT ?2";
         let mut out_st = self.conn.prepare_cached(out_sql)?;
         let mut in_st = self.conn.prepare_cached(in_sql)?;
-        let mut deg_st = self
-            .conn
-            .prepare_cached("SELECT COUNT(*) FROM edges WHERE dst_id=?1")?;
+        let mut deg_st = if precomputed_in_degrees.is_none() {
+            Some(
+                self.conn
+                    .prepare_cached("SELECT COUNT(*) FROM edges WHERE dst_id=?1")?,
+            )
+        } else {
+            None
+        };
 
         for depth in 1..=max_hops.clamp(1, 4) {
             let mut next_frontier = Vec::new();
@@ -1363,59 +1393,57 @@ impl SkellyStore {
                     } else {
                         &mut in_st
                     };
-                    let rows = st.query_map(params![cur, per_node_cap], |r| {
-                        Ok(TraverseItem {
+                    let mut rows = st.query(params![cur, per_node_cap])?;
+                    while let Some(r) = rows.next()? {
+                        let edge_kind_ref = r.get_ref(1)?.as_str()?;
+                        if allowed.as_ref().is_some_and(|s| !s.contains(edge_kind_ref)) {
+                            continue;
+                        }
+                        let confidence_ref = r.get_ref(2)?.as_str()?;
+                        if matches!(
+                            Confidence::from_str_lossy(confidence_ref),
+                            Confidence::HeuristicName | Confidence::DynamicUncertain
+                        ) {
+                            has_uncertain = true;
+                        }
+                        let node_id_ref = r.get_ref(0)?.as_str()?;
+                        if visited.contains(node_id_ref) {
+                            continue;
+                        }
+                        let node_id = node_id_ref.to_owned();
+                        visited.insert(node_id.clone());
+                        let in_degree = match precomputed_in_degrees {
+                            Some(map) => map.get(&node_id).copied().unwrap_or(0),
+                            None => {
+                                let deg_st = deg_st
+                                    .as_mut()
+                                    .expect("deg_st prepared when no precomputed in-degrees");
+                                deg_st.query_row(params![&node_id], |r| r.get::<_, i64>(0))? as u32
+                            }
+                        };
+                        let item = TraverseItem {
                             depth,
                             direction: dir_lbl.into(),
-                            edge_kind: r.get(1)?,
-                            confidence: r.get(2)?,
-                            node_id: r.get(0)?,
+                            edge_kind: edge_kind_ref.to_owned(),
+                            confidence: confidence_ref.to_owned(),
+                            node_id,
                             node_kind: r.get(3)?,
                             name: r.get(4)?,
                             path: r.get(5)?,
                             start_line: r.get::<_, i64>(6)? as u32,
                             signature: r.get(7)?,
-                            in_degree: 0,
-                        })
-                    })?;
-                    for row in rows {
-                        let mut item = row?;
-                        if allowed
-                            .as_ref()
-                            .is_some_and(|s| !s.contains(item.edge_kind.as_str()))
-                        {
-                            continue;
-                        }
-                        if matches!(
-                            Confidence::from_str_lossy(&item.confidence),
-                            Confidence::HeuristicName | Confidence::DynamicUncertain
-                        ) {
-                            has_uncertain = true;
-                        }
-                        if visited.insert(item.node_id.clone()) {
-                            item.in_degree = match in_deg_cache.get(&item.node_id) {
-                                Some(&d) => d,
-                                None => {
-                                    let d = deg_st
-                                        .query_row(params![&item.node_id], |r| r.get::<_, i64>(0))
-                                        .unwrap_or(0)
-                                        as u32;
-                                    in_deg_cache.insert(item.node_id.clone(), d);
-                                    d
-                                }
-                            };
-                            // Avoid sibling & mega-hub explosion: skip `contains` fan-out from symbols and
-                            // stop expanding mega-hubs (in_degree > 250) into depth 2+.
-                            let expand = !(root_is_symbol
-                                && !explicit_contains
-                                && item.edge_kind == "contains")
+                            in_degree,
+                        };
+                        // Avoid sibling & mega-hub explosion: skip `contains` fan-out from symbols and
+                        // stop expanding mega-hubs (in_degree > 250) into depth 2+.
+                        let expand =
+                            !(root_is_symbol && !explicit_contains && item.edge_kind == "contains")
                                 && item.node_kind != "external"
                                 && item.in_degree <= 250;
-                            if expand {
-                                next_frontier.push(item.node_id.clone());
-                            }
-                            collected.push(item);
+                        if expand {
+                            next_frontier.push(item.node_id.clone());
                         }
+                        collected.push(item);
                     }
                 }
             }
@@ -3635,6 +3663,239 @@ mod tests {
             ov.directories
         );
         assert_eq!(ov.directories[0].file_count, 30);
+    }
+
+    fn indeg_graph(
+        store: &mut SkellyStore,
+        id: &ProjectIdentity,
+        nodes: Vec<NodeRecord>,
+        edges: Vec<EdgeRecord>,
+    ) {
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for n in &nodes {
+            if n.path.is_empty() || !seen.insert(n.path.clone()) {
+                continue;
+            }
+            files.push(mk_file(&n.path, "rust", "h"));
+        }
+        store
+            .apply_incremental_update(id, &[], &files, &nodes, &edges)
+            .unwrap();
+    }
+
+    fn indeg_file(name: &str) -> NodeRecord {
+        let p = format!("src/{name}.rs");
+        NodeRecord::simple(
+            format!("file:{p}"),
+            NodeKind::File,
+            format!("{name}.rs"),
+            &p,
+            "rust",
+            "h",
+            0.5,
+            "src",
+        )
+    }
+
+    fn indeg_edge(src: &str, dst: &str, conf: Confidence) -> EdgeRecord {
+        EdgeRecord::new(
+            format!("file:src/{src}.rs"),
+            dst.to_string(),
+            EdgeKind::Imports,
+            conf,
+            "",
+        )
+    }
+
+    #[test]
+    fn load_all_in_degrees_matches_per_node_counts_and_omits_zero_degree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("indeg.db")).unwrap();
+        assert!(store.load_all_in_degrees().unwrap().is_empty());
+
+        let nodes = vec![
+            indeg_file("zero"),
+            indeg_file("one"),
+            indeg_file("three"),
+            indeg_file("a"),
+            indeg_file("b"),
+            indeg_file("c"),
+        ];
+        let edges = vec![
+            indeg_edge("a", "file:src/three.rs", Confidence::ResolvedAst),
+            indeg_edge("b", "file:src/three.rs", Confidence::ResolvedAst),
+            indeg_edge("c", "file:src/three.rs", Confidence::ResolvedAst),
+            indeg_edge("zero", "file:src/one.rs", Confidence::ResolvedAst),
+            indeg_edge("one", "ext:crate:serde", Confidence::ResolvedAst),
+        ];
+        indeg_graph(&mut store, &id, nodes, edges);
+
+        let m = store.load_all_in_degrees().unwrap();
+        for (node, expected) in [
+            ("file:src/three.rs", 3u32),
+            ("file:src/one.rs", 1),
+            ("ext:crate:serde", 1),
+        ] {
+            let direct: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM edges WHERE dst_id=?1",
+                    params![node],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(direct as u32, expected, "{node}");
+            assert_eq!(m.get(node).copied(), Some(expected), "{node}");
+        }
+        for zero in ["file:src/zero.rs", "file:src/a.rs", "file:src/b.rs"] {
+            assert!(!m.contains_key(zero), "{zero} must be omitted");
+        }
+        assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn traverse_with_in_degrees_matches_uncached_and_enforces_mega_hub_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = resolve_project_identity(tmp.path()).unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("hubs.db")).unwrap();
+
+        // root -> h250 (in 250) -> leaf250 ; root -> h251 (in 251) -> leaf251
+        // diamond: root -> d1, d2 -> dj (d2->dj heuristic)
+        let mut nodes = vec![
+            indeg_file("root"),
+            indeg_file("h250"),
+            indeg_file("h251"),
+            indeg_file("leaf250"),
+            indeg_file("leaf251"),
+            indeg_file("d1"),
+            indeg_file("d2"),
+            indeg_file("dj"),
+        ];
+        let mut edges = vec![
+            indeg_edge("root", "file:src/h250.rs", Confidence::ResolvedAst),
+            indeg_edge("root", "file:src/h251.rs", Confidence::ResolvedAst),
+            indeg_edge("h250", "file:src/leaf250.rs", Confidence::ResolvedAst),
+            indeg_edge("h251", "file:src/leaf251.rs", Confidence::ResolvedAst),
+        ];
+        // fillers raise in-degree: h250 has root + 249 fillers; h251 has root + 250
+        for i in 0..250 {
+            nodes.push(indeg_file(&format!("f{i}")));
+            if i < 249 {
+                edges.push(indeg_edge(
+                    &format!("f{i}"),
+                    "file:src/h250.rs",
+                    Confidence::ResolvedAst,
+                ));
+            }
+            edges.push(indeg_edge(
+                &format!("f{i}"),
+                "file:src/h251.rs",
+                Confidence::ResolvedAst,
+            ));
+        }
+        // diamond uses resolved edges first to check certainty, heuristic added separately
+        edges.push(indeg_edge("d1", "file:src/dj.rs", Confidence::ResolvedAst));
+        edges.push(indeg_edge(
+            "d2",
+            "file:src/dj.rs",
+            Confidence::HeuristicName,
+        ));
+        indeg_graph(&mut store, &id, nodes, edges);
+        let degs = store.load_all_in_degrees().unwrap();
+        assert_eq!(degs["file:src/h250.rs"], 250);
+        assert_eq!(degs["file:src/h251.rs"], 251);
+
+        let kinds_all: [Option<&[EdgeKind]>; 2] = [None, Some(&[EdgeKind::Imports])];
+        for (query, dir) in [
+            ("file:src/root.rs", TraverseDirection::Outgoing),
+            ("file:src/root.rs", TraverseDirection::Both),
+            ("file:src/leaf250.rs", TraverseDirection::Incoming),
+            ("file:src/h251.rs", TraverseDirection::Incoming),
+            ("file:src/zero_nothing.rs", TraverseDirection::Incoming),
+        ] {
+            for ek in kinds_all {
+                for hops in [1, 2, 3] {
+                    let a = store.traverse(query, dir, ek, hops, 10_000).unwrap();
+                    let b = store
+                        .traverse_with_in_degrees(query, dir, ek, hops, 10_000, Some(&degs))
+                        .unwrap();
+                    let c = store
+                        .traverse_with_in_degrees(query, dir, ek, hops, 10_000, None)
+                        .unwrap();
+                    let ser = |r: &Option<TraverseReport>| serde_json::to_string(r).unwrap();
+                    assert_eq!(ser(&a), ser(&b), "{query} {dir:?} {hops}");
+                    assert_eq!(ser(&a), ser(&c), "{query} {dir:?} {hops}");
+                }
+            }
+        }
+
+        let rep = store
+            .traverse_with_in_degrees(
+                "file:src/root.rs",
+                TraverseDirection::Outgoing,
+                None,
+                2,
+                10_000,
+                Some(&degs),
+            )
+            .unwrap()
+            .unwrap();
+        let depth_of = |id: &str| rep.items.iter().find(|i| i.node_id == id).map(|i| i.depth);
+        assert_eq!(depth_of("file:src/h250.rs"), Some(1));
+        assert_eq!(depth_of("file:src/h251.rs"), Some(1));
+        assert_eq!(
+            depth_of("file:src/leaf250.rs"),
+            Some(2),
+            "in_degree==250 expands"
+        );
+        assert_eq!(
+            depth_of("file:src/leaf251.rs"),
+            None,
+            "in_degree==251 must not expand"
+        );
+        assert!(!rep.has_uncertain_edges);
+
+        let dia = store
+            .traverse_with_in_degrees(
+                "file:src/d2.rs",
+                TraverseDirection::Outgoing,
+                None,
+                2,
+                10,
+                Some(&degs),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(dia.has_uncertain_edges);
+
+        let none = store
+            .traverse_with_in_degrees(
+                "nonexistent_entity_zzz_999",
+                TraverseDirection::Both,
+                None,
+                2,
+                10,
+                Some(&degs),
+            )
+            .unwrap();
+        assert!(none.is_none());
+
+        // Incoming on a zero-in-degree node: nothing reaches root
+        let inc = store
+            .traverse_with_in_degrees(
+                "file:src/root.rs",
+                TraverseDirection::Incoming,
+                None,
+                3,
+                10,
+                Some(&degs),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(inc.items.is_empty());
+        assert_eq!(degs.get("file:src/root.rs"), None);
     }
 
     #[test]
