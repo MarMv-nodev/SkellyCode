@@ -1,7 +1,9 @@
 use skellycode_core::{Confidence, SymbolCandidate};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct CargoDepRaw {
@@ -274,7 +276,30 @@ fn parent_dir(p: &str) -> &str {
 }
 
 /// O(F) repository-wide workspace, module, and scoped call resolver.
+/// Cheaply cloneable handle backed by a process-wide structural cache.
+#[derive(Clone)]
 pub struct RepoResolutionContext {
+    inner: Arc<RepoResolutionContextInner>,
+}
+
+impl Deref for RepoResolutionContext {
+    type Target = RepoResolutionContextInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl RepoResolutionContext {
+    pub fn build(root: &Path, files: &[(String, String, String)], go_mods: &[String]) -> Self {
+        Self {
+            inner: crate::resolution_cache::get_or_build(root, files, go_mods),
+        }
+    }
+}
+
+pub struct RepoResolutionContextInner {
     pub file_set: HashSet<String>,
     pub file_subsystem: HashMap<String, String>,
     pub file_lang: HashMap<String, String>,
@@ -291,8 +316,12 @@ pub struct RepoResolutionContext {
     stem_index: HashMap<String, Vec<String>>,
 }
 
-impl RepoResolutionContext {
-    pub fn build(root: &Path, files: &[(String, String, String)], go_mods: &[String]) -> Self {
+impl RepoResolutionContextInner {
+    pub(crate) fn build_uncached(
+        root: &Path,
+        files: &[(String, String, String)],
+        go_mods: &[String],
+    ) -> Self {
         let mut file_set = HashSet::with_capacity(files.len());
         let mut file_subsystem = HashMap::with_capacity(files.len());
         let mut file_lang = HashMap::with_capacity(files.len());
