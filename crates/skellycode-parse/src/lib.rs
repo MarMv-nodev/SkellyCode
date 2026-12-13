@@ -1,6 +1,7 @@
 pub mod config_parse;
 pub mod indexer;
 pub mod languages;
+mod resolution_cache;
 pub mod resolver;
 #[cfg(feature = "scip")]
 pub mod scip;
