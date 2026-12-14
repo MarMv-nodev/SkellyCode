@@ -1,4 +1,6 @@
 use crate::fs_sec::atomic_write_private;
+#[cfg(not(unix))]
+use crate::fs_sec::create_dir_all_private;
 #[cfg(unix)]
 use crate::fs_sec::ensure_private_owned_dir;
 use anyhow::{Context, Result};
