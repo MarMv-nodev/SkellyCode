@@ -30,7 +30,6 @@ encrypted-db-system-openssl = ["skellycode-core/encrypted-db-system-openssl"]
 
 [dependencies]
 anyhow.workspace = true
-blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
 skellycode-core = { version = "0.1.0", path = "../skellycode-core" }

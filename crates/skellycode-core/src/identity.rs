@@ -170,6 +170,10 @@ pub fn make_remote_project_id(canonical_remote: &str) -> String {
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .current_dir(dir)
         .args(args)
         .output()
@@ -744,6 +748,10 @@ mod tests {
         let git = |dir: &Path, args: &[&str]| {
             assert!(
                 Command::new("git")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .env_remove("GIT_COMMON_DIR")
                     .current_dir(dir)
                     .args(args)
                     .status()
@@ -768,6 +776,10 @@ mod tests {
         };
         assert!(
             Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
                 .args(["clone", "--depth", "1", &url, shallow.to_str().unwrap()])
                 .status()
                 .unwrap()

@@ -729,6 +729,10 @@ fn discover_files_vcs(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>, Vec<Str
         {
             // Tracked materialized files ONLY (`git ls-files -v` prefixes skip-worktree files outside sparse cone with `S ` / `s `).
             if let Ok(out) = Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
                 .current_dir(root)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .args([
@@ -769,6 +773,10 @@ fn discover_files_vcs(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>, Vec<Str
         }
         // Working-tree modified, added, deleted, and untracked files.
         if let Ok(out) = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
             .current_dir(root)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args([
@@ -2125,6 +2133,10 @@ mod tests {
         fs::create_dir_all(full_repo.join("src/svc_b")).unwrap();
         let git = |dir: &Path, args: &[&str]| {
             let st = Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
                 .current_dir(dir)
                 .args(args)
                 .status()
