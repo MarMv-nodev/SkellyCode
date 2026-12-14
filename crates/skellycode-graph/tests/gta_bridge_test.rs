@@ -69,7 +69,7 @@ fn gta6_multi_subsystem_bridge_and_shared_substrate() {
     let id = resolve_project_identity(&root).unwrap();
     let mut paths = resolve_project_paths(&id).unwrap();
     paths.db_path = tmp.path().join("graph.db");
-    paths.solo_data_dir = tmp.path().join("solo");
+    paths.data_dir = tmp.path().join("solo");
 
     let mut store = SkellyStore::open(&paths.db_path).unwrap();
     let stats = index_repository(&id, &paths, &mut store).unwrap();

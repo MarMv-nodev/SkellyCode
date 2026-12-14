@@ -149,7 +149,6 @@ impl EdgeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
-    ExactScip,
     ResolvedAst,
     HeuristicName,
     DynamicUncertain,
@@ -158,7 +157,6 @@ pub enum Confidence {
 impl Confidence {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::ExactScip => "exact_scip",
             Self::ResolvedAst => "resolved_ast",
             Self::HeuristicName => "heuristic_name",
             Self::DynamicUncertain => "dynamic_uncertain",
@@ -166,7 +164,6 @@ impl Confidence {
     }
     pub fn from_str_lossy(s: &str) -> Self {
         match s {
-            "exact_scip" => Self::ExactScip,
             "resolved_ast" => Self::ResolvedAst,
             "heuristic_name" => Self::HeuristicName,
             _ => Self::DynamicUncertain,
@@ -235,30 +232,6 @@ pub fn subsystem_of(rel_path: &str, is_dir: bool) -> String {
     } else {
         "root".into()
     }
-}
-
-/// Zero-dependency RFC 4648 Base64 encoder shared by Vault HTTP auth and HTML asset embedding.
-pub fn base64_encode(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for c in input.chunks(3) {
-        let v = ((c[0] as u32) << 16)
-            | ((*c.get(1).unwrap_or(&0) as u32) << 8)
-            | (*c.get(2).unwrap_or(&0) as u32);
-        out.push(T[((v >> 18) & 63) as usize] as char);
-        out.push(T[((v >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 {
-            T[((v >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[(v & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,7 +385,6 @@ pub struct OverviewReport {
     pub project_id: String,
     pub root_path: String,
     pub scale_tier: ScaleTier,
-    pub persistence_mode: String,
     pub file_count: usize,
     pub node_count: usize,
     pub edge_count: usize,
@@ -427,13 +399,10 @@ pub struct OverviewReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticAnnotation {
     pub target_id: String,
-    pub source_layer: String,
     pub summary: String,
     pub tags: Vec<String>,
     pub invariants: Vec<String>,
     pub content_hash: String,
-    pub lamport: u64,
-    pub machine_id: String,
     pub updated_at: String,
     pub stale: bool,
 }

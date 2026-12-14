@@ -5,21 +5,18 @@ use notify_debouncer_mini::{
 };
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    EdgeKind, LocalEmbedder, NodeKind, OverviewReport, PersistenceMode, ProjectConfig,
-    ProjectIdentity, ProjectPaths, ScaleTier, SkellyStore, TraverseDirection, VfsMode,
-    annotations_fingerprint, create_dir_all_private, default_local_model_id, detect_active_mode,
-    format_overview_compact, format_search_compact, format_traverse_compact,
-    frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_effective_config,
-    load_merged_annotations, redact_sensitive, resolve_embeddings_policy, resolve_local_model_id,
-    resolve_project_identity, resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted,
-    should_activate_embeddings, switch_persistence_mode, write_annotation,
+    EdgeKind, LocalEmbedder, NodeKind, OverviewReport, ProjectConfig, ProjectIdentity,
+    ProjectPaths, ScaleTier, SkellyStore, TraverseDirection, VfsMode, annotations_fingerprint,
+    create_dir_all_private, default_local_model_id, format_overview_compact, format_search_compact,
+    format_traverse_compact, frame_untrusted_output, harden_file_mode_private, is_code_workspace,
+    load_annotations, load_effective_config, redact_sensitive, resolve_embeddings_policy,
+    resolve_local_model_id, resolve_project_identity, resolve_project_paths, rrf_fuse_hits,
+    sanitize_inline_untrusted, should_activate_embeddings, write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
     run_transient_analytics,
 };
-#[cfg(feature = "scip")]
-use skellycode_parse::ingest_scip_file;
 use skellycode_parse::{IndexStats, index_repository};
 use std::{
     collections::HashMap,
@@ -569,12 +566,7 @@ impl RepoSessionCache {
         self.with_cached_repo(root, |repo| {
             let key = (max_dirs, outlines);
             if repo.cached_overview.as_ref().is_none_or(|(k, _)| *k != key) {
-                let rep = repo.store.overview(
-                    &repo.identity,
-                    detect_active_mode(&repo.paths).as_str(),
-                    max_dirs,
-                    outlines,
-                )?;
+                let rep = repo.store.overview(&repo.identity, max_dirs, outlines)?;
                 repo.cached_overview = Some((key, rep));
             }
             let rep = &repo.cached_overview.as_ref().unwrap().1;
@@ -665,14 +657,13 @@ impl RepoSessionCache {
 
 pub fn overview_on(
     id: &ProjectIdentity,
-    paths: &ProjectPaths,
     store: &SkellyStore,
     max_dirs: usize,
     outlines: bool,
     token_budget: usize,
     json: bool,
 ) -> Result<String> {
-    let report = store.overview(id, detect_active_mode(paths).as_str(), max_dirs, outlines)?;
+    let report = store.overview(id, max_dirs, outlines)?;
     fmt_or_json(&report, json, || {
         format_overview_compact(&report, token_budget)
     })
@@ -854,45 +845,23 @@ pub fn annotate_on(
         .unwrap_or_else(|| target_id.to_string());
     let hash = store.current_content_hash(&resolved)?;
     let (ann, saved) = write_annotation(id, paths, &resolved, summary, tags, invariants, &hash)?;
-    store.sync_annotations(&load_merged_annotations(paths))?;
+    store.sync_annotations(&load_annotations(paths))?;
     store.set_meta("ann_sig", &annotations_fingerprint(paths))?;
     Ok(format!(
-        "ANNOTATED {} [layer={}, lamport={}, hash={}]\nfile: {}\nsummary: {}",
+        "ANNOTATED {} [hash={}]\nfile: {}\nsummary: {}",
         ann.target_id,
-        ann.source_layer,
-        ann.lamport,
         ann.content_hash,
         saved.display(),
         ann.summary
     ))
 }
 
-#[cfg(feature = "scip")]
-pub fn run_ingest_scip(root: Option<&Path>, scip_file: &Path) -> Result<String> {
-    let (id, paths, mut store, _) = open_and_refresh(root)?;
-    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
-    let stats = ingest_scip_file(scip_file, &mut store)?;
-    let _ = run_transient_analytics(&mut store);
-    Ok(format!(
-        "INGESTED SCIP {} -> {} | docs={} | symbols={} | external={} | nodes_added={} | exact_scip_edges={} in {}ms",
-        scip_file.display(),
-        id.project_id,
-        stats.documents,
-        stats.symbols_mapped,
-        stats.external_symbols,
-        stats.nodes_added,
-        stats.edges_upserted,
-        stats.elapsed_ms
-    ))
-}
-
 pub fn run_index(root: Option<&Path>) -> Result<String> {
     let (id, paths, _, s) = open_and_refresh(root)?;
     let mut msg = format!(
-        "INDEXED {} ({}) | mode={} | {} files ({} updated, {} removed, {} cached) in {}ms\ndb: {}",
+        "INDEXED {} ({}) | {} files ({} updated, {} removed, {} cached) in {}ms\ndb: {}",
         id.project_id,
         id.identity_source,
-        detect_active_mode(&paths).as_str(),
         s.total_files,
         s.updated_files,
         s.removed_files,
@@ -913,8 +882,8 @@ pub fn run_overview(
     token_budget: usize,
     json: bool,
 ) -> Result<String> {
-    let (id, paths, store, _) = open_and_refresh(root)?;
-    overview_on(&id, &paths, &store, max_dirs, outlines, token_budget, json)
+    let (id, _, store, _) = open_and_refresh(root)?;
+    overview_on(&id, &store, max_dirs, outlines, token_budget, json)
 }
 
 pub fn run_search(
@@ -937,23 +906,6 @@ pub fn run_search(
         token_budget,
         json,
     )
-}
-
-pub fn run_search_federated(
-    workspace: &Path,
-    query: &str,
-    scope: Option<&str>,
-    kind: Option<&str>,
-    limit: usize,
-    token_budget: usize,
-    json: bool,
-) -> Result<String> {
-    let ws = skellycode_core::FederatedWorkspace::open(workspace)?;
-    let nk = kind.and_then(NodeKind::parse);
-    let hits = ws.federated_search(query, scope, nk, limit)?;
-    fmt_or_json(&hits, json, || {
-        format_search_compact(query, &hits, token_budget)
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -980,36 +932,6 @@ pub fn run_traverse(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_traverse_federated(
-    workspace: &Path,
-    entity: &str,
-    direction: &str,
-    edge_kinds: Option<&[String]>,
-    max_hops: u32,
-    limit: usize,
-    token_budget: usize,
-    json: bool,
-) -> Result<String> {
-    let ws = skellycode_core::FederatedWorkspace::open(workspace)?;
-    let dir = TraverseDirection::parse(direction);
-    let eks: Option<Vec<EdgeKind>> = edge_kinds
-        .map(|ks| {
-            ks.iter()
-                .filter_map(|s| EdgeKind::parse(s))
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty());
-    let Some(report) = ws.federated_traverse(entity, dir, eks.as_deref(), max_hops, limit)? else {
-        return Ok(format!(
-            "TRAVERSE: entity '{entity}' not found in federated workspace.\n"
-        ));
-    };
-    fmt_or_json(&report, json, || {
-        format_traverse_compact(&report, token_budget)
-    })
-}
-
 pub fn run_bridge(
     root: Option<&Path>,
     from_queries: &[String],
@@ -1031,28 +953,6 @@ pub fn run_bridge(
     )
 }
 
-pub fn run_bridge_federated(
-    workspace: &Path,
-    from_queries: &[String],
-    to_queries: &[String],
-    max_hops: usize,
-    max_paths: usize,
-    token_budget: usize,
-    json: bool,
-) -> Result<String> {
-    let ws = skellycode_core::FederatedWorkspace::open(workspace)?;
-    let report = skellycode_graph::find_bridge_federated(
-        &ws,
-        from_queries,
-        to_queries,
-        max_hops,
-        max_paths,
-    )?;
-    fmt_or_json(&report, json, || {
-        format_bridge_compact(&report, token_budget)
-    })
-}
-
 pub fn run_annotate(
     root: Option<&Path>,
     target_id: &str,
@@ -1064,11 +964,6 @@ pub fn run_annotate(
     annotate_on(
         &id, &paths, &mut store, target_id, summary, tags, invariants,
     )
-}
-
-pub fn run_mode(root: Option<&Path>, target_mode: PersistenceMode) -> Result<String> {
-    let id = resolve_project_identity(&resolve_root(root)?)?;
-    switch_persistence_mode(&id, &resolve_project_paths(&id)?, target_mode)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1183,7 +1078,7 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
         if let Ok(mut store) = SkellyStore::open(&paths.db_path)
             && refresh_opened_locked(&identity, &paths, &mut store).is_ok()
             && is_session_start
-            && let Ok(ov) = store.overview(&identity, detect_active_mode(&paths).as_str(), 0, false)
+            && let Ok(ov) = store.overview(&identity, 0, false)
         {
             if ov.file_count == 0 && ov.annotated_count == 0 {
                 continue;
@@ -1262,9 +1157,9 @@ mod tests {
         let (_, paths, _, _) = open_and_refresh(Some(&repo)).unwrap();
         assert!(!paths.worktree_cache_dir.join("view.html").exists());
 
-        fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        fs::create_dir_all(&paths.data_dir).unwrap();
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\n[visual]\nauto_update = true\n",
         )
         .unwrap();
@@ -1750,16 +1645,16 @@ mod tests {
         }
 
         let (_, paths, mut store, _) = open_and_refresh(Some(&repo)).unwrap();
-        fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        fs::create_dir_all(&paths.data_dir).unwrap();
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"on\"\n",
         )
         .unwrap();
 
         // 1. With embeddings = "auto" and no cached model, runs pure BM25 with zero nag.
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"auto\"\n",
         )
         .unwrap();
@@ -1786,7 +1681,7 @@ mod tests {
         // 1b. With embeddings = "on" and no explicit embeddings_model, resolves built-in SkellyEmbed,
         // never downloads, and emits the default prefetch hint.
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"on\"\n",
         )
         .unwrap();
@@ -1812,7 +1707,7 @@ mod tests {
 
         // 2. config.toml embeddings_model activates zero-egress lookup and emits hint.
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"on\"\nembeddings_model = \"org/config-embed\"\n",
         )
         .unwrap();
@@ -1862,7 +1757,7 @@ mod tests {
 
         // 4. SKELLYCODE_EMBEDDINGS overrides config.toml embeddings policy.
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"auto\"\nembeddings_model = \"org/config-embed\"\n",
         )
         .unwrap();
@@ -1886,7 +1781,7 @@ mod tests {
         );
 
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"on\"\nembeddings_model = \"org/config-embed\"\n",
         )
         .unwrap();
@@ -1994,11 +1889,11 @@ mod tests {
         }
 
         let (_, paths, mut store, _) = open_and_refresh(Some(&repo)).unwrap();
-        fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        fs::create_dir_all(&paths.data_dir).unwrap();
 
         // With embeddings = "off", semantic-only query "grass" does NOT match foliage.rs
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"off\"\n",
         )
         .unwrap();
@@ -2011,7 +1906,7 @@ mod tests {
 
         // With embeddings = "auto" and cached model, Tier 0 activates hybrid RRF automatically
         fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"auto\"\n",
         )
         .unwrap();
@@ -2092,9 +1987,9 @@ mod tests {
         // External config.toml edit must invalidate cached_config immediately on next search_cached
         let identity = resolve_project_identity(&repo).unwrap();
         let paths = resolve_project_paths(&identity).unwrap();
-        std::fs::create_dir_all(&paths.solo_data_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
         std::fs::write(
-            paths.solo_data_dir.join("config.toml"),
+            paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"on\"\nembeddings_model = \"nonexistent-test-model\"\n",
         )
         .unwrap();
