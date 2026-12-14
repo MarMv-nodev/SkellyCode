@@ -94,10 +94,9 @@ pub fn format_overview_compact(r: &OverviewReport, token_budget: usize) -> Strin
         langs.push_str(&format!(",+{rem_langs} other ({rem_files}f)"));
     }
     let mut header = format!(
-        "SKELLYCODE {} [{}] mode={}\nstats: {}f,{}n,{}e | langs: {langs}\n",
+        "SKELLYCODE {} [{}]\nstats: {}f,{}n,{}e | langs: {langs}\n",
         sanitize_inline_untrusted(&r.project_id),
         r.scale_tier.as_str(),
-        r.persistence_mode,
         r.file_count,
         r.node_count,
         r.edge_count
@@ -484,7 +483,6 @@ mod tests {
             project_id: "demo--1234".into(),
             root_path: "/tmp/demo".into(),
             scale_tier: ScaleTier::Micro,
-            persistence_mode: "solo".into(),
             file_count: 13,
             node_count: 20,
             edge_count: 30,

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use skellycode_core::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, ProjectIdentity,
     ProjectPaths, SkellyStore, SymbolCandidate, VfsMode, annotations_fingerprint,
-    cache_root_commit, is_test_entity, load_merged_annotations, subsystem_of,
+    cache_root_commit, is_test_entity, load_annotations, subsystem_of,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -877,7 +877,7 @@ pub fn index_repository(
     if candidates.is_empty() && removed_paths.is_empty() && version_ok {
         let ann_sig = annotations_fingerprint(paths);
         if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
-            store.sync_annotations(&load_merged_annotations(paths))?;
+            store.sync_annotations(&load_annotations(paths))?;
             store.set_meta("ann_sig", &ann_sig)?;
         }
         let total_files = existing.len();
@@ -1271,7 +1271,7 @@ pub fn index_repository(
         cache_root_commit(identity);
 
         let ann_sig = annotations_fingerprint(paths);
-        let anns = load_merged_annotations(paths);
+        let anns = load_annotations(paths);
         if !anns.is_empty() || store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
             store.sync_annotations(&anns)?;
             store.set_meta("ann_sig", &ann_sig)?;
@@ -1304,7 +1304,7 @@ pub fn index_repository(
     if changed_all.is_empty() && removed_paths.is_empty() && version_ok {
         let ann_sig = annotations_fingerprint(paths);
         if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
-            store.sync_annotations(&load_merged_annotations(paths))?;
+            store.sync_annotations(&load_annotations(paths))?;
             store.set_meta("ann_sig", &ann_sig)?;
         }
         let total_files = existing.len();
@@ -1549,7 +1549,7 @@ pub fn index_repository(
     cache_root_commit(identity);
 
     let ann_sig = annotations_fingerprint(paths);
-    let anns = load_merged_annotations(paths);
+    let anns = load_annotations(paths);
     if !anns.is_empty() || store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
         store.sync_annotations(&anns)?;
         store.set_meta("ann_sig", &ann_sig)?;
@@ -1584,7 +1584,7 @@ mod tests {
         let id = resolve_project_identity(&root).unwrap();
         let mut paths = resolve_project_paths(&id).unwrap();
         paths.db_path = tmp.join(format!("{name}.db"));
-        paths.solo_data_dir = tmp.join(format!("{name}_solo"));
+        paths.data_dir = tmp.join(format!("{name}_solo"));
         let store = SkellyStore::open(&paths.db_path).unwrap();
         (id, paths, store)
     }

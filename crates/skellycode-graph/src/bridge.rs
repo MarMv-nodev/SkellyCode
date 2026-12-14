@@ -2,8 +2,8 @@ use crate::analytics::TransientGraph;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    CompactEdge, Confidence, DEFAULT_MAX_BRIDGE_NODES, EdgeKind, FederatedWorkspace, NodeKind,
-    SearchHit, SkellyStore, frame_untrusted_output, sanitize_inline_untrusted,
+    CompactEdge, Confidence, EdgeKind, NodeKind, SkellyStore, frame_untrusted_output,
+    sanitize_inline_untrusted,
 };
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -203,31 +203,8 @@ fn run_dijkstra(
     (dist, prev, touched)
 }
 
-trait SeedResolver {
-    fn resolve_entity(&self, q: &str) -> Result<Option<(String, String, String)>>;
-    fn search_hits(&self, q: &str, limit: usize) -> Result<Vec<SearchHit>>;
-}
-
-impl SeedResolver for SkellyStore {
-    fn resolve_entity(&self, q: &str) -> Result<Option<(String, String, String)>> {
-        self.resolve_entity_id(q)
-    }
-    fn search_hits(&self, q: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        self.search(q, None, None, limit)
-    }
-}
-
-impl SeedResolver for FederatedWorkspace {
-    fn resolve_entity(&self, q: &str) -> Result<Option<(String, String, String)>> {
-        self.resolve_entity_id(q)
-    }
-    fn search_hits(&self, q: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        self.federated_search(q, None, None, limit)
-    }
-}
-
-fn resolve_seeds_with<R: SeedResolver>(
-    resolver: &R,
+fn resolve_seeds(
+    store: &SkellyStore,
     tg: &TransientGraph,
     queries: &[String],
     per_q: usize,
@@ -251,10 +228,10 @@ fn resolve_seeds_with<R: SeedResolver>(
         true
     };
     for q in queries.iter().take(20) {
-        if let Some((exact_id, _, _)) = resolver.resolve_entity(q)? {
+        if let Some((exact_id, _, _)) = store.resolve_entity_id(q)? {
             add(&exact_id);
         }
-        let hits = resolver.search_hits(q, per_q + 4)?;
+        let hits = store.search(q, None, None, per_q + 4)?;
         let has_code = hits
             .iter()
             .any(|h| matches!(h.kind.as_str(), "file" | "type" | "callable"));
@@ -306,10 +283,7 @@ fn reconstruct_path(
     for _ in 0..33 {
         let pe = prev[cur as usize];
         if let Some(p) = pe
-            && !matches!(
-                p.edge.confidence,
-                Confidence::ResolvedAst | Confidence::ExactScip
-            )
+            && !matches!(p.edge.confidence, Confidence::ResolvedAst)
         {
             uncertain = true;
         }
@@ -339,17 +313,16 @@ fn reconstruct_path(
     (BridgePath { total_cost, hops }, uncertain)
 }
 
-fn run_bridge_core<R: SeedResolver>(
-    resolver: &R,
+pub fn find_bridge_with_graph(
+    store: &SkellyStore,
     tg: &TransientGraph,
     from_q: &[String],
     to_q: &[String],
     max_hops: usize,
     max_paths: usize,
-    fallback_common_dir: bool,
 ) -> Result<BridgeReport> {
-    let (from_idxs, from_seeds) = resolve_seeds_with(resolver, tg, from_q, 4)?;
-    let (to_idxs, to_seeds) = resolve_seeds_with(resolver, tg, to_q, 4)?;
+    let (from_idxs, from_seeds) = resolve_seeds(store, tg, from_q, 4)?;
+    let (to_idxs, to_seeds) = resolve_seeds(store, tg, to_q, 4)?;
     if from_idxs.is_empty() || to_idxs.is_empty() {
         return Ok(BridgeReport {
             from_queries: from_q.to_vec(),
@@ -444,8 +417,7 @@ fn run_bridge_core<R: SeedResolver>(
         .sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
     substrates.truncate(5);
 
-    if fallback_common_dir
-        && direct_paths.is_empty()
+    if direct_paths.is_empty()
         && substrates.is_empty()
         && let (Some(fs), Some(ts)) = (from_seeds.first(), to_seeds.first())
     {
@@ -482,17 +454,6 @@ fn run_bridge_core<R: SeedResolver>(
     })
 }
 
-pub fn find_bridge_with_graph(
-    store: &SkellyStore,
-    tg: &TransientGraph,
-    from_q: &[String],
-    to_q: &[String],
-    max_hops: usize,
-    max_paths: usize,
-) -> Result<BridgeReport> {
-    run_bridge_core(store, tg, from_q, to_q, max_hops, max_paths, true)
-}
-
 pub fn find_bridge(
     store: &SkellyStore,
     from_q: &[String],
@@ -502,19 +463,6 @@ pub fn find_bridge(
 ) -> Result<BridgeReport> {
     let tg = TransientGraph::load_from_store(store)?;
     find_bridge_with_graph(store, &tg, from_q, to_q, max_hops, max_paths)
-}
-
-/// Multi-repo federated bridge across a `.skellycode/workspace.toml` workspace.
-pub fn find_bridge_federated(
-    ws: &FederatedWorkspace,
-    from_q: &[String],
-    to_q: &[String],
-    max_hops: usize,
-    max_paths: usize,
-) -> Result<BridgeReport> {
-    let (nodes, edges) = ws.export_federated_bridge_snapshot(DEFAULT_MAX_BRIDGE_NODES)?;
-    let tg = TransientGraph::from_parts(nodes, edges);
-    run_bridge_core(ws, &tg, from_q, to_q, max_hops, max_paths, false)
 }
 
 #[inline]

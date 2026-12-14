@@ -1,6 +1,6 @@
+use crate::fs_sec::atomic_write_private;
 #[cfg(unix)]
 use crate::fs_sec::ensure_private_owned_dir;
-use crate::fs_sec::{atomic_write_private, create_dir_all_private};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -48,16 +48,9 @@ pub struct ProjectPaths {
     pub blobs_dir: PathBuf,
     pub worktree_cache_dir: PathBuf,
     pub db_path: PathBuf,
-    pub solo_data_dir: PathBuf,
-    pub vault_project_dir: PathBuf,
-    pub team_data_dir: PathBuf,
+    pub data_dir: PathBuf,
     pub backups_dir: PathBuf,
     pub fs_relocated_warning: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ExplicitProjectToml {
-    project_id: Option<String>,
 }
 
 /// Normalizes a filesystem path into a deterministic `/` internal key, stripping Windows
@@ -77,7 +70,6 @@ pub fn normalize_path_key(path: &Path) -> String {
 pub fn is_code_workspace(path: &Path) -> bool {
     const MARKERS: &[&str] = &[
         ".git",
-        ".skellycode",
         "Cargo.toml",
         "package.json",
         "pyproject.toml",
@@ -422,12 +414,7 @@ fn resolve_project_identity_impl(input_path: &Path, read_only: bool) -> Result<P
         .origin
         .or(git_cfg.upstream)
         .and_then(|u| normalize_remote_url(&u));
-    let explicit_id = fs::read_to_string(worktree_root.join(".skellycode/project.toml"))
-        .ok()
-        .and_then(|s| toml::from_str::<ExplicitProjectToml>(&s).ok())
-        .and_then(|t| t.project_id)
-        .filter(|s| !s.trim().is_empty())
-        .or(git_cfg.project_id);
+    let explicit_id = git_cfg.project_id;
 
     let wt_hash_full = blake3::hash(normalize_path_key(&worktree_root).as_bytes()).to_hex();
     let wt_hash = wt_hash_full[..16].to_string();
@@ -728,30 +715,10 @@ pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths>
         blobs_dir,
         worktree_cache_dir,
         db_path,
-        solo_data_dir: data_root.join("projects").join(&identity.project_id),
-        vault_project_dir: data_root
-            .join("vault")
-            .join("projects")
-            .join(&identity.project_id),
-        team_data_dir: identity.worktree_root.join(".skellycode"),
+        data_dir: data_root.join("projects").join(&identity.project_id),
         backups_dir: data_root.join("backups"),
         fs_relocated_warning,
     })
-}
-
-pub fn get_or_create_machine_id() -> Result<String> {
-    let data_root = base_data_dir()?;
-    create_dir_all_private(&data_root)?;
-    let path = data_root.join("machine-id");
-    if let Ok(s) = fs::read_to_string(&path)
-        && !s.trim().is_empty()
-    {
-        return Ok(s.trim().to_string());
-    }
-    let id = Ulid::generate().to_string().to_ascii_lowercase();
-    let short = id[id.len().saturating_sub(12)..].to_string();
-    atomic_write_private(&path, format!("{short}\n").as_bytes())?;
-    Ok(short)
 }
 
 #[cfg(test)]
