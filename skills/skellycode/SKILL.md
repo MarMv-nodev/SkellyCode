@@ -27,8 +27,7 @@ Use SkellyCode to understand project architecture with minimal context tokens in
    - Never include secrets or credentials; SkellyCode strips `<private>...</private>` blocks and obvious tokens automatically.
    - The structural graph (`graph.db`) refreshes automatically on `SessionStart`, file-edit `PostToolUse` hooks, kernel `inotify` inside the MCP server, and every CLI query.
 
-## Project Modes
+## Local-Only Storage & Diagnostics
 
-- **Solo (default):** Notes live locally under `~/.local/share/skellycode/projects/<project-id>/` with zero files added to the repository.
-- **Team (`skellycode mode team`):** Migrates/writes compact Markdown+YAML domain notes under `.skellycode/domains/` for Git sharing while keeping `graph.db` strictly local in `~/.cache/skellycode/`.
+- **100% Local & Individual:** Structural caches (`graph.db`) live under `~/.cache/skellycode/` and domain notes live under `~/.local/share/skellycode/projects/<project-id>/` with zero files added to repositories.
 - **Health check (`skellycode doctor`):** Strictly read-only diagnostics for SQLite WAL, filesystem safety, and harness wiring.

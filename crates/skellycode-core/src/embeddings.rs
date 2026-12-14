@@ -5,7 +5,7 @@
 //! hosted on GitHub Releases) is installed explicitly via `skellycode models prefetch` (online
 //! with streaming SHA-256 + size verification) or `--from-dir` (offline air-gap import).
 //! Custom pinned models can also be supplied via `SKELLYCODE_MODEL_ID` + `SKELLYCODE_MODEL_MANIFEST`,
-//! or by plugging a custom [`Embedder`] / loopback [`HttpLocalEmbedder`].
+//! or by plugging a custom [`Embedder`].
 
 use crate::fs_sec::{atomic_write_private, create_dir_all_private, harden_file_mode_private};
 use crate::identity::base_cache_dir;
@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const RRF_K: f64 = 60.0;
@@ -964,147 +964,6 @@ impl QuantizedVectorIndex {
         top.into_iter()
             .map(|(i, sim)| (self.entries[i].entity_id.clone(), sim))
             .collect()
-    }
-}
-
-/// Opt-in HTTP embedding provider (Ollama, vLLM, or OpenAI-compatible `/v1/embeddings`).
-/// Enforces zero-egress guardrails: fails closed in offline mode and restricts to loopback unless `allow_remote = true`.
-#[derive(Debug, Clone)]
-pub struct HttpLocalEmbedder {
-    endpoint: String,
-    model_id: String,
-    dims: usize,
-}
-
-impl HttpLocalEmbedder {
-    pub fn new(endpoint: &str, model_id: &str, dims: usize, allow_remote: bool) -> Result<Self> {
-        if is_offline_mode() {
-            bail!(
-                "offline mode enabled (SKELLYCODE_OFFLINE / HF_HUB_OFFLINE): refusing HTTP embedding provider"
-            );
-        }
-        let trimmed = endpoint.trim();
-        if trimmed.contains('@')
-            || trimmed.contains('\\')
-            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            bail!("unsafe HTTP embedder endpoint: invalid characters or userinfo");
-        }
-        let low = trimmed.to_ascii_lowercase();
-        let is_loopback = is_strict_loopback_http_url(trimmed);
-        if !is_loopback {
-            if !allow_remote {
-                bail!(
-                    "HTTP embedder endpoint '{trimmed}' is non-loopback; pass allow_remote=true with https:// to opt in"
-                );
-            }
-            if !low.starts_with("https://") {
-                bail!("remote HTTP embedder endpoint '{trimmed}' must use https://");
-            }
-        }
-        Ok(Self {
-            endpoint: trimmed.to_string(),
-            model_id: model_id.to_string(),
-            dims,
-        })
-    }
-}
-
-impl Embedder for HttpLocalEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-    fn dims(&self) -> usize {
-        self.dims
-    }
-
-    fn embed_one(&self, text: &str) -> Vec<f32> {
-        self.embed_batch(&[text.to_string()])
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| vec![0.0; self.dims])
-    }
-
-    fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
-        if texts.is_empty() || is_offline_mode() {
-            return vec![vec![0.0; self.dims]; texts.len()];
-        }
-        let payload = serde_json::json!({ "model": self.model_id, "input": texts }).to_string();
-        let proto = if self.endpoint.to_ascii_lowercase().starts_with("https://") {
-            "=https"
-        } else {
-            "=http"
-        };
-        let Ok(mut child) = Command::new("curl")
-            .args([
-                "-fsS",
-                "--max-time",
-                "10",
-                "--max-redirs",
-                "0",
-                "--proto",
-                proto,
-                "-H",
-                "Content-Type: application/json",
-                "-X",
-                "POST",
-                "--data-binary",
-                "@-",
-                "--",
-                &self.endpoint,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return vec![vec![0.0; self.dims]; texts.len()];
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes());
-        }
-        let Ok(out) = child.wait_with_output() else {
-            return vec![vec![0.0; self.dims]; texts.len()];
-        };
-        if !out.status.success() {
-            return vec![vec![0.0; self.dims]; texts.len()];
-        }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-            return vec![vec![0.0; self.dims]; texts.len()];
-        };
-        let mut result = Vec::with_capacity(texts.len());
-        if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
-            for item in data {
-                if let Some(arr) = item.get("embedding").and_then(|v| v.as_array()) {
-                    let mut v: Vec<f32> = arr
-                        .iter()
-                        .filter_map(|x| x.as_f64().map(|f| f as f32))
-                        .collect();
-                    if v.len() == self.dims {
-                        l2_normalize(&mut v);
-                        result.push(v);
-                    }
-                }
-            }
-        } else if let Some(embs) = val.get("embeddings").and_then(|v| v.as_array()) {
-            for item in embs {
-                if let Some(arr) = item.as_array() {
-                    let mut v: Vec<f32> = arr
-                        .iter()
-                        .filter_map(|x| x.as_f64().map(|f| f as f32))
-                        .collect();
-                    if v.len() == self.dims {
-                        l2_normalize(&mut v);
-                        result.push(v);
-                    }
-                }
-            }
-        }
-        while result.len() < texts.len() {
-            result.push(vec![0.0; self.dims]);
-        }
-        result.truncate(texts.len());
-        result
     }
 }
 
@@ -2082,45 +1941,6 @@ mod tests {
         let loaded = QuantizedVectorIndex::load_from_file(&p).unwrap();
         let hits = loaded.search(&q, None, false, 2);
         assert_eq!(hits[0].0, "file:src/payments.rs");
-    }
-
-    #[test]
-    fn http_local_embedder_enforces_loopback_and_offline_guardrails() {
-        let _guard = EMB_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            std::env::remove_var("SKELLYCODE_OFFLINE");
-            std::env::remove_var("HF_HUB_OFFLINE");
-        }
-        // Loopback succeeds
-        assert!(
-            HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false)
-                .is_ok()
-        );
-        // Remote HTTP rejected even with allow_remote=true
-        assert!(
-            HttpLocalEmbedder::new("http://example.com/v1/embeddings", "nomic", 8, true).is_err()
-        );
-        // Remote HTTPS rejected unless allow_remote=true
-        assert!(
-            HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, false)
-                .is_err()
-        );
-        assert!(
-            HttpLocalEmbedder::new("https://api.example.com/v1/embeddings", "nomic", 8, true)
-                .is_ok()
-        );
-
-        // Offline mode fails closed even for loopback
-        unsafe {
-            std::env::set_var("SKELLYCODE_OFFLINE", "1");
-        }
-        assert!(
-            HttpLocalEmbedder::new("http://127.0.0.1:11434/v1/embeddings", "nomic", 8, false)
-                .is_err()
-        );
-        unsafe {
-            std::env::remove_var("SKELLYCODE_OFFLINE");
-        }
     }
 
     #[test]

@@ -4,8 +4,8 @@ use crate::setup::{
 };
 use anyhow::Result;
 use skellycode_core::{
-    SkellyStore, VfsMode, base_cache_dir, default_vault_dir, detect_active_mode,
-    detect_unsafe_sqlite_fs, is_code_workspace, resolve_project_paths, vault_status,
+    SkellyStore, VfsMode, base_cache_dir, detect_unsafe_sqlite_fs, is_code_workspace,
+    resolve_project_paths,
 };
 use std::{fs, path::Path};
 
@@ -149,10 +149,6 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
                 ));
             }
             if let Ok(paths) = resolve_project_paths(&id) {
-                out.push(format!(
-                    "[OK]   mode: {}",
-                    detect_active_mode(&paths).as_str()
-                ));
                 if paths.db_path.exists() {
                     out.push(match SkellyStore::open_read_only(&paths.db_path) {
                         Ok(s) => {
@@ -178,20 +174,6 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
                 }
             }
         }
-    }
-
-    if let Ok(vdir) = default_vault_dir()
-        && let Ok(st) = vault_status(&vdir)
-    {
-        out.push(if st.initialized {
-            let safe_remote = st.remote_url.as_deref().map(skellycode_core::strip_url_credentials);
-            format!(
-                "[OK]   vault: {} (remote={}, projects={}, dirty={})",
-                st.vault_dir.display(), safe_remote.as_deref().unwrap_or("none"), st.project_count, st.dirty
-            )
-        } else {
-            "[INFO] vault: not configured (optional multi-PC sync: `skellycode vault init <private-repo>`)".into()
-        });
     }
 
     for h in Harness::all() {
