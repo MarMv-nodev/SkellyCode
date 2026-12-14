@@ -490,7 +490,7 @@ mod tests {
         let id = skellycode_core::resolve_project_identity(&repo).unwrap();
         let mut paths = skellycode_core::resolve_project_paths(&id).unwrap();
         paths.db_path = tmp.path().join("poison.db");
-        paths.solo_data_dir = tmp.path().join("poison_solo");
+        paths.data_dir = tmp.path().join("poison_solo");
         let mut store = skellycode_core::SkellyStore::open(&paths.db_path).unwrap();
         let _ = skellycode_parse::index_repository(&id, &paths, &mut store);
 

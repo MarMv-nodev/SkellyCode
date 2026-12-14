@@ -439,7 +439,7 @@ mod tests {
         let identity = resolve_project_identity(root).unwrap();
         let mut paths = resolve_project_paths(&identity).unwrap();
         paths.db_path = tmp.path().join("cache_e2e.db");
-        paths.solo_data_dir = tmp.path().join("cache_e2e_solo");
+        paths.data_dir = tmp.path().join("cache_e2e_solo");
         let mut store = SkellyStore::open(&paths.db_path).unwrap();
 
         let s1 = index_repository(&identity, &paths, &mut store).unwrap();

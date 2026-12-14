@@ -1,7 +1,5 @@
-use crate::fs_sec::{
-    atomic_write as fs_atomic_write, atomic_write_private, create_dir_all_private,
-};
-use crate::identity::{ProjectIdentity, ProjectPaths, get_or_create_machine_id};
+use crate::fs_sec::{atomic_write as fs_atomic_write, create_dir_all_private};
+use crate::identity::{ProjectIdentity, ProjectPaths};
 use crate::model::SemanticAnnotation;
 use crate::redact::redact_sensitive;
 use crate::sanitize::{sanitize_inline_untrusted, sanitize_untrusted_text};
@@ -12,35 +10,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersistenceMode {
-    Solo,
-    Team,
-}
-
-impl PersistenceMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Solo => "solo",
-            Self::Team => "team",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectConfig {
-    #[serde(default = "default_mode")]
-    pub mode: PersistenceMode,
     #[serde(default = "default_embeddings")]
     pub embeddings: String,
     #[serde(default)]
     pub embeddings_model: Option<String>,
 }
 
-fn default_mode() -> PersistenceMode {
-    PersistenceMode::Solo
-}
 fn default_embeddings() -> String {
     "auto".into()
 }
@@ -48,7 +25,6 @@ fn default_embeddings() -> String {
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
-            mode: PersistenceMode::Solo,
             embeddings: default_embeddings(),
             embeddings_model: None,
         }
@@ -72,8 +48,6 @@ pub(crate) struct DomainFrontmatter {
     #[serde(default)]
     pub invariants: Vec<String>,
     pub content_hash: String,
-    pub lamport: u64,
-    pub machine_id: String,
     pub updated_at: String,
 }
 
@@ -102,47 +76,15 @@ pub(crate) fn render_frontmatter_md(fm: &DomainFrontmatter, body: &str) -> Resul
     ))
 }
 
-pub fn detect_active_mode(paths: &ProjectPaths) -> PersistenceMode {
-    if let Some(cfg) = fs::read_to_string(paths.solo_data_dir.join("config.toml"))
-        .ok()
-        .and_then(|s| toml::from_str::<ProjectConfig>(&s).ok())
-    {
-        if cfg.mode == PersistenceMode::Team {
-            return PersistenceMode::Team;
-        }
-        if cfg.mode == PersistenceMode::Solo && paths.team_data_dir.exists() {
-            return PersistenceMode::Solo;
-        }
-    }
-    if let Some(cfg) = fs::read_to_string(paths.team_data_dir.join("config.toml"))
-        .ok()
-        .and_then(|s| toml::from_str::<ProjectConfig>(&s).ok())
-    {
-        return cfg.mode;
-    }
-    if paths.team_data_dir.exists() {
-        PersistenceMode::Team
-    } else {
-        PersistenceMode::Solo
-    }
-}
-
 pub fn load_effective_config(paths: &ProjectPaths) -> ProjectConfig {
-    let mode = detect_active_mode(paths);
-    let base = match mode {
-        PersistenceMode::Team => &paths.team_data_dir,
-        PersistenceMode::Solo => &paths.solo_data_dir,
-    };
-    let mut cfg = fs::read_to_string(base.join("config.toml"))
+    fs::read_to_string(paths.data_dir.join("config.toml"))
         .ok()
         .and_then(|s| toml::from_str::<ProjectConfig>(&s).ok())
-        .unwrap_or_default();
-    cfg.mode = mode;
-    cfg
+        .unwrap_or_default()
 }
 
 pub fn ensure_manifest(identity: &ProjectIdentity, dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    create_dir_all_private(dir)?;
     let path = dir.join("manifest.toml");
     let mut m = fs::read_to_string(&path)
         .ok()
@@ -167,7 +109,7 @@ pub fn ensure_manifest(identity: &ProjectIdentity, dir: &Path) -> Result<()> {
     }
     m.aliases.sort();
     m.aliases.dedup();
-    atomic_write(&path, toml::to_string_pretty(&m)?.as_bytes())
+    fs_atomic_write(&path, toml::to_string_pretty(&m)?.as_bytes(), true)
 }
 
 pub fn slug_for_target(target_id: &str) -> String {
@@ -188,7 +130,7 @@ pub fn slug_for_target(target_id: &str) -> String {
     )
 }
 
-fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation> {
+fn read_annotations_from_dir(dir: &Path) -> Vec<SemanticAnnotation> {
     let Ok(entries) = fs::read_dir(dir.join("domains")) else {
         return Vec::new();
     };
@@ -202,7 +144,6 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
                 .and_then(|raw| parse_frontmatter_md(&raw))
                 .map(|(fm, summary)| SemanticAnnotation {
                     target_id: sanitize_inline_untrusted(&fm.target_id),
-                    source_layer: layer.into(),
                     summary: sanitize_untrusted_text(&redact_sensitive(&summary)),
                     tags: fm
                         .tags
@@ -217,8 +158,6 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
                         .filter(|i| !i.is_empty())
                         .collect(),
                     content_hash: fm.content_hash,
-                    lamport: fm.lamport,
-                    machine_id: fm.machine_id,
                     updated_at: fm.updated_at,
                     stale: false,
                 })
@@ -226,26 +165,20 @@ fn read_annotations_from_dir(dir: &Path, layer: &str) -> Vec<SemanticAnnotation>
         .collect()
 }
 
-/// Fast metadata-only fingerprint of the 3 annotation directories and mode configs (0 file content reads).
+/// Fast metadata-only fingerprint of the local annotation directory and `config.toml` (0 file content reads).
 pub fn annotations_fingerprint(paths: &ProjectPaths) -> String {
     let mut entries: Vec<(String, u64, u128)> = Vec::new();
-    for (dir, layer) in [
-        (&paths.team_data_dir, "t"),
-        (&paths.vault_project_dir, "v"),
-        (&paths.solo_data_dir, "s"),
-    ] {
-        if let Ok(m) = fs::metadata(dir.join("config.toml")) {
-            let mt = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            entries.push((format!("{layer}:config.toml"), m.len(), mt));
-        }
-        let Ok(rd) = fs::read_dir(dir.join("domains")) else {
-            continue;
-        };
+    let dir = &paths.data_dir;
+    if let Ok(m) = fs::metadata(dir.join("config.toml")) {
+        let mt = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        entries.push(("config.toml".into(), m.len(), mt));
+    }
+    if let Ok(rd) = fs::read_dir(dir.join("domains")) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("md") {
@@ -258,11 +191,7 @@ pub fn annotations_fingerprint(paths: &ProjectPaths) -> String {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                entries.push((
-                    format!("{layer}:{}", e.file_name().to_string_lossy()),
-                    m.len(),
-                    mt,
-                ));
+                entries.push((e.file_name().to_string_lossy().into_owned(), m.len(), mt));
             }
         }
     }
@@ -279,17 +208,11 @@ pub fn annotations_fingerprint(paths: &ProjectPaths) -> String {
     h.finalize().to_hex()[..16].to_string()
 }
 
-/// 3-tier overlay: Team `.skellycode/` -> Personal Vault -> Solo Local.
-pub fn load_merged_annotations(paths: &ProjectPaths) -> Vec<SemanticAnnotation> {
+/// Load local domain annotations from `~/.local/share/skellycode/projects/<id>/domains/`.
+pub fn load_annotations(paths: &ProjectPaths) -> Vec<SemanticAnnotation> {
     let mut merged = BTreeMap::new();
-    for (dir, layer) in [
-        (&paths.team_data_dir, "team"),
-        (&paths.vault_project_dir, "vault"),
-        (&paths.solo_data_dir, "solo"),
-    ] {
-        for ann in read_annotations_from_dir(dir, layer) {
-            merged.insert(ann.target_id.clone(), ann);
-        }
+    for ann in read_annotations_from_dir(&paths.data_dir) {
+        merged.insert(ann.target_id.clone(), ann);
     }
     merged.into_values().collect()
 }
@@ -303,46 +226,14 @@ pub fn write_annotation(
     invariants: &[String],
     content_hash: &str,
 ) -> Result<(SemanticAnnotation, PathBuf)> {
-    let mode = detect_active_mode(paths);
-    let vault_root = paths
-        .vault_project_dir
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or(&paths.vault_project_dir);
-    let (base_dir, layer_label) = match mode {
-        PersistenceMode::Team => (&paths.team_data_dir, "team"),
-        PersistenceMode::Solo if crate::vault::is_vault_initialized(vault_root) => {
-            (&paths.vault_project_dir, "vault")
-        }
-        PersistenceMode::Solo => (&paths.solo_data_dir, "solo"),
-    };
-    let is_private = layer_label != "team";
-    if is_private {
-        create_dir_all_private(base_dir)?;
-    }
+    let base_dir = &paths.data_dir;
+    create_dir_all_private(base_dir)?;
     ensure_manifest(identity, base_dir)?;
     let domains_dir = base_dir.join("domains");
-    if is_private {
-        create_dir_all_private(&domains_dir)?;
-    } else {
-        fs::create_dir_all(&domains_dir)?;
-    }
+    create_dir_all_private(&domains_dir)?;
 
     let slug = slug_for_target(target_id);
     let md_path = domains_dir.join(format!("{slug}.md"));
-    let max_existing_lamport = [
-        &paths.team_data_dir,
-        &paths.vault_project_dir,
-        &paths.solo_data_dir,
-    ]
-    .iter()
-    .filter_map(|d| fs::read_to_string(d.join("domains").join(format!("{slug}.md"))).ok())
-    .filter_map(|r| parse_frontmatter_md(&r))
-    .map(|(f, _)| f.lamport)
-    .max()
-    .unwrap_or(0);
-    let lamport = max_existing_lamport + 1;
-    let machine_id = get_or_create_machine_id()?;
     let updated_at = Utc::now().to_rfc3339();
     let clean_target_id = sanitize_inline_untrusted(target_id);
     let clean_summary = sanitize_untrusted_text(&redact_sensitive(summary));
@@ -359,79 +250,26 @@ pub fn write_annotation(
         tags: clean_tags.clone(),
         invariants: clean_invariants.clone(),
         content_hash: content_hash.into(),
-        lamport,
-        machine_id: machine_id.clone(),
         updated_at: updated_at.clone(),
     };
     fs_atomic_write(
         &md_path,
         render_frontmatter_md(&fm, &clean_summary)?.as_bytes(),
-        is_private,
+        true,
     )?;
 
     Ok((
         SemanticAnnotation {
             target_id: clean_target_id,
-            source_layer: layer_label.into(),
             summary: clean_summary,
             tags: clean_tags,
             invariants: clean_invariants,
             content_hash: content_hash.into(),
-            lamport,
-            machine_id,
             updated_at,
             stale: false,
         },
         md_path,
     ))
-}
-
-pub fn switch_persistence_mode(
-    identity: &ProjectIdentity,
-    paths: &ProjectPaths,
-    target_mode: PersistenceMode,
-) -> Result<String> {
-    let mut cfg = load_effective_config(paths);
-    cfg.mode = target_mode;
-    let cfg_str = toml::to_string_pretty(&cfg)?;
-    match target_mode {
-        PersistenceMode::Team => {
-            fs::create_dir_all(&paths.team_data_dir)?;
-            ensure_manifest(identity, &paths.team_data_dir)?;
-            atomic_write(&paths.team_data_dir.join("config.toml"), cfg_str.as_bytes())?;
-            if paths.solo_data_dir.join("config.toml").exists() {
-                atomic_write(&paths.solo_data_dir.join("config.toml"), cfg_str.as_bytes())?;
-            }
-            let mut copied = 0;
-            let (src_d, dst_d) = (
-                paths.solo_data_dir.join("domains"),
-                paths.team_data_dir.join("domains"),
-            );
-            if src_d.is_dir() {
-                fs::create_dir_all(&dst_d)?;
-                for e in fs::read_dir(&src_d)?.flatten() {
-                    if e.path().extension().and_then(|x| x.to_str()) == Some("md") {
-                        fs::copy(e.path(), dst_d.join(e.file_name()))?;
-                        copied += 1;
-                    }
-                }
-            }
-            Ok(format!(
-                "Switched to TEAM mode at {} (migrated {copied} annotation file(s); graph.db remains local in {}).",
-                paths.team_data_dir.display(),
-                paths.db_path.display()
-            ))
-        }
-        PersistenceMode::Solo => {
-            create_dir_all_private(&paths.solo_data_dir)?;
-            ensure_manifest(identity, &paths.solo_data_dir)?;
-            atomic_write_private(&paths.solo_data_dir.join("config.toml"), cfg_str.as_bytes())?;
-            Ok(format!(
-                "Switched to SOLO mode at {} (new annotations stay local; existing repo files untouched).",
-                paths.solo_data_dir.display()
-            ))
-        }
-    }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -443,7 +281,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_config_embeddings_model_is_optional_and_backwards_compatible() {
+    fn project_config_is_backwards_compatible_with_legacy_mode_keys() {
         assert_eq!(ProjectConfig::default().embeddings_model, None);
 
         let legacy: ProjectConfig =
@@ -455,10 +293,19 @@ mod tests {
             "mode = \"team\"\nembeddings = \"on\"\nembeddings_model = \"org/custom-v1\"\n",
         )
         .unwrap();
-        assert_eq!(with_model.mode, PersistenceMode::Team);
+        assert_eq!(with_model.embeddings, "on");
         assert_eq!(
             with_model.embeddings_model.as_deref(),
             Some("org/custom-v1")
         );
+    }
+
+    #[test]
+    fn frontmatter_parser_ignores_legacy_lamport_and_machine_id() {
+        let raw = "---\ntarget_id: dir:src\ntags:\n  - core\ninvariants:\n  - local-only\ncontent_hash: abc123\nlamport: 7\nmachine_id: m1\nupdated_at: 2026-12-01T00:00:00Z\n---\n\nCore module.\n";
+        let (fm, body) = parse_frontmatter_md(raw).expect("legacy note should parse");
+        assert_eq!(fm.target_id, "dir:src");
+        assert_eq!(fm.content_hash, "abc123");
+        assert_eq!(body, "Core module.");
     }
 }
