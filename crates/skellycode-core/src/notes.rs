@@ -1,4 +1,4 @@
-use crate::fs_sec::{atomic_write as fs_atomic_write, create_dir_all_private};
+use crate::fs_sec::{atomic_write_private, create_dir_all_private};
 use crate::identity::{ProjectIdentity, ProjectPaths};
 use crate::model::SemanticAnnotation;
 use crate::redact::redact_sensitive;
@@ -109,7 +109,7 @@ pub fn ensure_manifest(identity: &ProjectIdentity, dir: &Path) -> Result<()> {
     }
     m.aliases.sort();
     m.aliases.dedup();
-    fs_atomic_write(&path, toml::to_string_pretty(&m)?.as_bytes(), true)
+    atomic_write_private(&path, toml::to_string_pretty(&m)?.as_bytes())
 }
 
 pub fn slug_for_target(target_id: &str) -> String {
@@ -252,10 +252,9 @@ pub fn write_annotation(
         content_hash: content_hash.into(),
         updated_at: updated_at.clone(),
     };
-    fs_atomic_write(
+    atomic_write_private(
         &md_path,
         render_frontmatter_md(&fm, &clean_summary)?.as_bytes(),
-        true,
     )?;
 
     Ok((
@@ -270,10 +269,6 @@ pub fn write_annotation(
         },
         md_path,
     ))
-}
-
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    fs_atomic_write(path, bytes, false)
 }
 
 #[cfg(test)]

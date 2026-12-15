@@ -67,16 +67,11 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
-[workspace.metadata.dist]
-cargo-dist-version = "0.28.0"
-ci = "github"
-installers = ["shell", "powershell", "homebrew"]
-targets = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "x86_64-pc-windows-msvc",
-    "aarch64-pc-windows-msvc",
-]
-pr-run-mode = "plan"
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

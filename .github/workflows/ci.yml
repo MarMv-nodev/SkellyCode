@@ -52,14 +52,13 @@ jobs:
       - name: Verify npm CLI launcher syntax
         run: node --check npm/cli/bin/skellycode.js
 
-      - name: Run optional temp verification script
-        shell: bash
-        run: |
-          if [ -f scripts/temp-verify.sh ]; then
-            bash scripts/temp-verify.sh
-          else
-            echo "scripts/temp-verify.sh not present; skipping."
-          fi
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run runtime verification smoke (CLI + MCP)
+        run: python .agents/skills/verify-app/scripts/verify.py --all
 
   benchmarks-offline:
     name: Benchmarks Harness (Offline Unit & Smoke)

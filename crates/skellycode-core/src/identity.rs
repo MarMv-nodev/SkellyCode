@@ -1,8 +1,4 @@
-use crate::fs_sec::atomic_write_private;
-#[cfg(not(unix))]
-use crate::fs_sec::create_dir_all_private;
-#[cfg(unix)]
-use crate::fs_sec::ensure_private_owned_dir;
+use crate::fs_sec::{atomic_write_private, ensure_private_owned_dir};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -170,16 +166,23 @@ pub fn make_remote_project_id(canonical_remote: &str) -> String {
     )
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .env_remove("GIT_DIR")
+/// Builds a `git` subprocess isolated from inherited Git hook env vars (`GIT_DIR`,
+/// `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`) and non-interactive prompts.
+pub fn git_command(dir: Option<&Path>) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .ok()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    cmd
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = git_command(Some(dir)).args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8(out.stdout).ok())
@@ -504,7 +507,7 @@ fn resolve_project_identity_impl(input_path: &Path, read_only: bool) -> Result<P
     })
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_wsl2_windows_mount_path(
     path: &Path,
     proc_version: Option<&str>,
@@ -529,12 +532,12 @@ pub(crate) fn is_wsl2_windows_mount_path(
     drive.is_ascii_alphabetic() && matches!(chars.next(), None | Some('/'))
 }
 
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 pub(crate) fn is_windows_unc_network_path(raw: &str) -> bool {
     raw.starts_with(r"\\?\UNC\") || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn classify_macos_fs(
     f_flags: u32,
     mnt_local_flag: u32,
@@ -691,7 +694,7 @@ pub fn resolve_safe_temp_cache_root() -> Result<PathBuf> {
     #[cfg(not(unix))]
     {
         let cand = std::env::temp_dir().join("skellycode-private");
-        create_dir_all_private(&cand)?;
+        ensure_private_owned_dir(&cand)?;
         Ok(cand)
     }
 }
@@ -749,12 +752,7 @@ mod tests {
         fs::create_dir_all(&origin).unwrap();
         let git = |dir: &Path, args: &[&str]| {
             assert!(
-                Command::new("git")
-                    .env_remove("GIT_DIR")
-                    .env_remove("GIT_WORK_TREE")
-                    .env_remove("GIT_INDEX_FILE")
-                    .env_remove("GIT_COMMON_DIR")
-                    .current_dir(dir)
+                git_command(Some(dir))
                     .args(args)
                     .status()
                     .unwrap()
@@ -777,11 +775,7 @@ mod tests {
             format!("file:///{origin_norm}")
         };
         assert!(
-            Command::new("git")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_COMMON_DIR")
+            git_command(None)
                 .args(["clone", "--depth", "1", &url, shallow.to_str().unwrap()])
                 .status()
                 .unwrap()

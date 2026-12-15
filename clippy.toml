@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "Use `dunce::canonicalize` instead so Windows paths never gain `\\\\?\\` extended-length prefixes." },
+    { path = "std::path::Path::canonicalize", reason = "Use `dunce::canonicalize` instead so Windows paths never gain `\\\\?\\` extended-length prefixes." },
+]
