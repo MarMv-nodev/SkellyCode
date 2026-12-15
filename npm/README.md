@@ -13,4 +13,4 @@ npx -y @skellycode/cli mcp
 - **MCP Registry ownership:** `npm/cli/package.json` declares `"mcpName": "io.github.marmv-nodev/skellycode"` matching the root `server.json` manifest for `registry.modelcontextprotocol.io`.
 
 ## Release Packaging
-During release CI, copy each `cargo-dist` target binary into its matching `npm/platforms/<slug>/bin/skellycode[.exe]`, publish the 6 platform packages first, and then publish `npm/cli`.
+During release CI (`.github/workflows/release.yml`), copy each release target binary into its matching `npm/platforms/<slug>/bin/skellycode[.exe]`, publish the 6 platform packages first, and then publish `npm/cli`.
