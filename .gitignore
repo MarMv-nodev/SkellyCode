@@ -9,8 +9,7 @@ npm-debug.log*
 __pycache__/
 *.py[cod]
 
-# Local runtime state / generated views / caches
-/.skellycode-local/
+# Local runtime state / caches
 *.db
 *.db-wal
 *.db-shm
@@ -34,7 +33,5 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Internal agent living docs (local only)
-/docs/CONTEXTO.md
-/docs/PLAN.md
-/docs/DOGFOODING.md
+# Internal agent scratchpad (local only)
+/docs/_local/

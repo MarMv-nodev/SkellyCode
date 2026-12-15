@@ -1506,7 +1506,7 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::atomic_write;
+    use crate::fs_sec::atomic_write;
 
     fn mk_hit(id: &str, name: &str, score: f64) -> SearchHit {
         SearchHit {
@@ -1543,6 +1543,7 @@ mod tests {
         atomic_write(
             &tmp.path().join("tokenizer.json"),
             tok.to_string().as_bytes(),
+            false,
         )
         .unwrap();
         let rows: [[f32; 4]; 5] = [
@@ -1561,7 +1562,7 @@ mod tests {
         let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(hdr.as_bytes());
         bytes.extend_from_slice(&tensor);
-        atomic_write(&tmp.path().join("model.safetensors"), &bytes).unwrap();
+        atomic_write(&tmp.path().join("model.safetensors"), &bytes, false).unwrap();
 
         let emb = LocalEmbedder::load_from_dir("test-model", tmp.path()).unwrap();
         assert_eq!(emb.dims(), 4);
@@ -1869,6 +1870,7 @@ mod tests {
         atomic_write(
             &tmp.path().join("tokenizer.json"),
             tok.to_string().as_bytes(),
+            false,
         )
         .unwrap();
         let rows: [[f32; 4]; 4] = [
@@ -1886,7 +1888,7 @@ mod tests {
         let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(hdr.as_bytes());
         bytes.extend_from_slice(&tensor);
-        atomic_write(&tmp.path().join("model.safetensors"), &bytes).unwrap();
+        atomic_write(&tmp.path().join("model.safetensors"), &bytes, false).unwrap();
 
         let emb = LocalEmbedder::load_from_dir("test-f16", tmp.path()).unwrap();
         let dyn_emb: &dyn Embedder = &emb;
@@ -2057,6 +2059,7 @@ mod tests {
         atomic_write(
             &tmp_a.path().join("tokenizer.json"),
             tok_a.to_string().as_bytes(),
+            false,
         )
         .unwrap();
         let rows_a: [[f32; 4]; 6] = [
@@ -2079,7 +2082,7 @@ mod tests {
         let mut bytes_a = (hdr_a.len() as u64).to_le_bytes().to_vec();
         bytes_a.extend_from_slice(hdr_a.as_bytes());
         bytes_a.extend_from_slice(&tensor_a);
-        atomic_write(&tmp_a.path().join("model.safetensors"), &bytes_a).unwrap();
+        atomic_write(&tmp_a.path().join("model.safetensors"), &bytes_a, false).unwrap();
 
         let emb_a = LocalEmbedder::load_from_dir("test-es-native", tmp_a.path()).unwrap();
         let v_upper = emb_a.embed_one("VALIDACIÓN DISEÑO Ñ");
@@ -2121,6 +2124,7 @@ mod tests {
         atomic_write(
             &tmp_b.path().join("tokenizer.json"),
             tok_b.to_string().as_bytes(),
+            false,
         )
         .unwrap();
         let rows_b: [[f32; 4]; 6] = [
@@ -2143,7 +2147,7 @@ mod tests {
         let mut bytes_b = (hdr_b.len() as u64).to_le_bytes().to_vec();
         bytes_b.extend_from_slice(hdr_b.as_bytes());
         bytes_b.extend_from_slice(&tensor_b);
-        atomic_write(&tmp_b.path().join("model.safetensors"), &bytes_b).unwrap();
+        atomic_write(&tmp_b.path().join("model.safetensors"), &bytes_b, false).unwrap();
 
         let emb_b = LocalEmbedder::load_from_dir("test-es-folded", tmp_b.path()).unwrap();
         let v_acc = emb_b.embed_one("VALIDACIÓN diseño contraseña");

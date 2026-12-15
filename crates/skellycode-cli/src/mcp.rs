@@ -156,11 +156,6 @@ fn resolve_mcp_root(
 }
 
 impl SkellyCodeMcp {
-    #[allow(dead_code)]
-    pub fn new(default_root: Option<PathBuf>) -> Self {
-        Self::with_policy(default_root, Vec::new())
-    }
-
     pub fn with_policy(default_root: Option<PathBuf>, allowed_roots: Vec<PathBuf>) -> Self {
         Self::with_policy_and_cache(
             default_root,
@@ -476,7 +471,9 @@ mod tests {
             ]
         );
         let serialized_before = serde_json::to_string(&tools_before).unwrap();
-        let info_before = serde_json::to_string(&SkellyCodeMcp::new(None).get_info()).unwrap();
+        let info_before =
+            serde_json::to_string(&SkellyCodeMcp::with_policy(None, Vec::new()).get_info())
+                .unwrap();
 
         // Index a repo containing prompt-injection strings in docstrings/annotations
         let tmp = tempfile::tempdir().unwrap();
@@ -500,7 +497,8 @@ mod tests {
             serialized_before
         );
         assert_eq!(
-            serde_json::to_string(&SkellyCodeMcp::new(Some(repo)).get_info()).unwrap(),
+            serde_json::to_string(&SkellyCodeMcp::with_policy(Some(repo), Vec::new()).get_info())
+                .unwrap(),
             info_before
         );
     }
