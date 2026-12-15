@@ -26,7 +26,7 @@ pub use fs_sec::{
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
-    detect_unsafe_sqlite_fs, detect_vfs_mode, is_code_workspace, normalize_path_key,
+    detect_unsafe_sqlite_fs, detect_vfs_mode, git_command, is_code_workspace, normalize_path_key,
     resolve_project_identity, resolve_project_identity_read_only, resolve_project_paths,
     resolve_safe_temp_cache_root, strip_url_credentials,
 };

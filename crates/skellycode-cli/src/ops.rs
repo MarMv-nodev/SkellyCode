@@ -1139,7 +1139,7 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn visual_auto_update_is_off_by_default_and_works_when_enabled() {
+    fn legacy_visual_config_is_ignored_and_never_generates_view_html() {
         let _guard = ENV_LOCK.lock().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let (repo, cache, data) = (

@@ -3,7 +3,7 @@ use chrono::Utc;
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    atomic_write_private, base_data_dir, create_dir_all_private, notes::atomic_write,
+    atomic_write_preserving_mode, atomic_write_private, base_data_dir, create_dir_all_private,
 };
 use std::{
     fs,
@@ -792,7 +792,7 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                 if let Ok(raw) = fs::read_to_string(&t) {
                     let cleaned = remove_marked_markdown(&raw);
                     if cleaned != raw && !cleaned.trim().is_empty() && !dry_run {
-                        let _ = atomic_write(&t, cleaned.as_bytes());
+                        let _ = atomic_write_preserving_mode(&t, cleaned.as_bytes());
                     }
                 }
             }
@@ -824,7 +824,7 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                             if cleaned.trim().is_empty() {
                                 let _ = fs::remove_file(&rt);
                             } else {
-                                atomic_write(&rt, cleaned.as_bytes())?;
+                                atomic_write_preserving_mode(&rt, cleaned.as_bytes())?;
                             }
                         }
                     }
@@ -851,7 +851,7 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                 if let Some(updated) = updated {
                     actions.push(format!("remove {label} from {}", t.display()));
                     if !dry_run {
-                        atomic_write(&t, updated.as_bytes())?;
+                        atomic_write_preserving_mode(&t, updated.as_bytes())?;
                     }
                 }
             }
@@ -868,7 +868,7 @@ pub fn run_uninstall(paths: &HarnessPaths, dry_run: bool) -> Result<String> {
                             if cleaned.trim().is_empty() {
                                 let _ = fs::remove_file(&rt);
                             } else {
-                                atomic_write(&rt, cleaned.as_bytes())?;
+                                atomic_write_preserving_mode(&rt, cleaned.as_bytes())?;
                             }
                         }
                     }
@@ -1156,11 +1156,70 @@ mod tests {
             assert!(plat.get("scripts").is_none());
         }
 
-        // 3. cargo-dist & cargo-binstall include `aarch64-pc-windows-msvc`
-        let root_toml = fs::read_to_string(ws_root.join("Cargo.toml")).unwrap();
-        assert!(root_toml.contains("aarch64-pc-windows-msvc"));
+        // 3. Release workflow & cargo-binstall both include `aarch64-pc-windows-msvc`
+        let release_yml =
+            fs::read_to_string(ws_root.join(".github/workflows/release.yml")).unwrap();
+        assert!(release_yml.contains("aarch64-pc-windows-msvc"));
         let cli_toml =
             fs::read_to_string(ws_root.join("crates/skellycode-cli/Cargo.toml")).unwrap();
         assert!(cli_toml.contains("[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]"));
+    }
+
+    #[test]
+    fn workspace_enforces_git_command_helper_everywhere() {
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let needle = ["Command::new(", "\"git\")"].concat();
+        let mut violations = Vec::new();
+        for crate_name in [
+            "skellycode-core",
+            "skellycode-parse",
+            "skellycode-graph",
+            "skellycode-cli",
+        ] {
+            let crate_dir = ws_root.join("crates").join(crate_name);
+            let mut rs_files = Vec::new();
+            collect_rs_files(&crate_dir.join("src"), &mut rs_files);
+            collect_rs_files(&crate_dir.join("tests"), &mut rs_files);
+            for path in rs_files {
+                let content = fs::read_to_string(&path).unwrap();
+                let is_identity = crate_name == "skellycode-core"
+                    && path.file_name().and_then(|f| f.to_str()) == Some("identity.rs");
+                let mut raw_hits = 0usize;
+                for (idx, line) in content.lines().enumerate() {
+                    if line.contains(&needle) {
+                        raw_hits += 1;
+                        if !is_identity || raw_hits > 1 {
+                            violations.push(format!(
+                                "{}:{}: raw {needle} forbidden; use skellycode_core::git_command(...) so Git hook env vars (GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_COMMON_DIR) are isolated.",
+                                path.strip_prefix(ws_root).unwrap_or(&path).display(),
+                                idx + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Found raw git subprocess calls:\n{}",
+            violations.join("\n")
+        );
     }
 }

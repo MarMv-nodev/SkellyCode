@@ -15,7 +15,6 @@ use skellycode_core::{
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -728,13 +727,7 @@ fn discover_files_vcs(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>, Vec<Str
     if root.join(".git").exists() {
         {
             // Tracked materialized files ONLY (`git ls-files -v` prefixes skip-worktree files outside sparse cone with `S ` / `s `).
-            if let Ok(out) = Command::new("git")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_COMMON_DIR")
-                .current_dir(root)
-                .env("GIT_TERMINAL_PROMPT", "0")
+            if let Ok(out) = skellycode_core::git_command(Some(root))
                 .args([
                     "-c",
                     "core.fsmonitor=false",
@@ -772,13 +765,7 @@ fn discover_files_vcs(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>, Vec<Str
             }
         }
         // Working-tree modified, added, deleted, and untracked files.
-        if let Ok(out) = Command::new("git")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_COMMON_DIR")
-            .current_dir(root)
-            .env("GIT_TERMINAL_PROMPT", "0")
+        if let Ok(out) = skellycode_core::git_command(Some(root))
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -2132,12 +2119,7 @@ mod tests {
         fs::create_dir_all(full_repo.join("src/svc_a")).unwrap();
         fs::create_dir_all(full_repo.join("src/svc_b")).unwrap();
         let git = |dir: &Path, args: &[&str]| {
-            let st = Command::new("git")
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env_remove("GIT_COMMON_DIR")
-                .current_dir(dir)
+            let st = skellycode_core::git_command(Some(dir))
                 .args(args)
                 .status()
                 .unwrap();
