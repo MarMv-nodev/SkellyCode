@@ -6,7 +6,7 @@ use skellycode_core::{
     sanitize_inline_untrusted,
 };
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeedSummary {
@@ -102,22 +102,183 @@ fn edge_base_cost(kind: EdgeKind, forward: bool) -> f64 {
     base + if forward { 0.0 } else { 0.25 }
 }
 
+/// Graphs at or below this node count use flat dense arrays directly (<= 32 KiB for `dist`),
+/// avoiding hashing overhead on small and medium repositories.
+const DENSE_NODE_THRESHOLD: usize = 4_096;
+
+/// Adaptive distance table for bounded Dijkstra:
+/// - Small graphs (`n <= DENSE_NODE_THRESHOLD`): dense `Vec<f64>` (L1-resident, zero hashing).
+/// - Large graphs (`n > DENSE_NODE_THRESHOLD`): starts sparse (`HashMap<u32, f64>`) to avoid
+///   multi-megabyte full-graph allocations per query, promoting to dense if the frontier grows large.
+enum DistTable {
+    Dense(Vec<f64>),
+    Sparse {
+        map: HashMap<u32, f64>,
+        node_count: usize,
+        promote_at: usize,
+    },
+}
+
+impl DistTable {
+    fn new(node_count: usize) -> Self {
+        if node_count <= DENSE_NODE_THRESHOLD {
+            Self::Dense(vec![f64::INFINITY; node_count])
+        } else {
+            let promote_at = (node_count / 8).clamp(DENSE_NODE_THRESHOLD, 32_768);
+            Self::Sparse {
+                map: HashMap::with_capacity(128),
+                node_count,
+                promote_at,
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: u32) -> f64 {
+        match self {
+            Self::Dense(v) => v.get(idx as usize).copied().unwrap_or(f64::INFINITY),
+            Self::Sparse { map, .. } => map.get(&idx).copied().unwrap_or(f64::INFINITY),
+        }
+    }
+
+    /// Relax distance for `idx`. Returns `(updated, was_unvisited)`.
+    #[inline]
+    fn relax(&mut self, idx: u32, new_cost: f64) -> (bool, bool) {
+        match self {
+            Self::Dense(v) => {
+                let Some(slot) = v.get_mut(idx as usize) else {
+                    return (false, false);
+                };
+                if new_cost < *slot {
+                    let was_inf = slot.is_infinite();
+                    *slot = new_cost;
+                    (true, was_inf)
+                } else {
+                    (false, false)
+                }
+            }
+            Self::Sparse {
+                map,
+                node_count,
+                promote_at,
+            } => {
+                if (idx as usize) >= *node_count {
+                    return (false, false);
+                }
+                match map.get_mut(&idx) {
+                    Some(slot) => {
+                        if new_cost < *slot {
+                            *slot = new_cost;
+                            (true, false)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                    None => {
+                        if !new_cost.is_finite() {
+                            return (false, false);
+                        }
+                        map.insert(idx, new_cost);
+                        if map.len() >= *promote_at {
+                            let mut dense = vec![f64::INFINITY; *node_count];
+                            for (&k, &val) in map.iter() {
+                                dense[k as usize] = val;
+                            }
+                            *self = Self::Dense(dense);
+                        }
+                        (true, true)
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense(_))
+    }
+}
+
+/// Adaptive predecessor table paired with `DistTable`.
+enum PrevTable {
+    Empty,
+    Dense(Vec<Option<PrevEdge>>),
+    Sparse {
+        map: HashMap<u32, PrevEdge>,
+        node_count: usize,
+        promote_at: usize,
+    },
+}
+
+impl PrevTable {
+    fn new(node_count: usize, track_prev: bool) -> Self {
+        if !track_prev {
+            return Self::Empty;
+        }
+        if node_count <= DENSE_NODE_THRESHOLD {
+            Self::Dense(vec![None; node_count])
+        } else {
+            let promote_at = (node_count / 8).clamp(DENSE_NODE_THRESHOLD, 32_768);
+            Self::Sparse {
+                map: HashMap::with_capacity(128),
+                node_count,
+                promote_at,
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: u32) -> Option<PrevEdge> {
+        match self {
+            Self::Empty => None,
+            Self::Dense(v) => v.get(idx as usize).copied().flatten(),
+            Self::Sparse { map, .. } => map.get(&idx).copied(),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: u32, edge: PrevEdge) {
+        match self {
+            Self::Empty => {}
+            Self::Dense(v) => {
+                if let Some(slot) = v.get_mut(idx as usize) {
+                    *slot = Some(edge);
+                }
+            }
+            Self::Sparse {
+                map,
+                node_count,
+                promote_at,
+            } => {
+                if (idx as usize) >= *node_count {
+                    return;
+                }
+                map.insert(idx, edge);
+                if map.len() >= *promote_at {
+                    let mut dense = vec![None; *node_count];
+                    for (&k, &val) in map.iter() {
+                        dense[k as usize] = Some(val);
+                    }
+                    *self = Self::Dense(dense);
+                }
+            }
+        }
+    }
+}
+
 /// Compact CSR hub-damped Dijkstra over `TransientGraph`.
-/// When `track_prev` is false, skips allocating the `prev` and `touched` arrays.
+/// Uses adaptive sparse-to-dense tables on large graphs and skips pushing terminal-hop
+/// frontier nodes (`hops + 1 == max_hops`) that would only be discarded on pop.
 fn run_dijkstra(
     tg: &TransientGraph,
     seeds: &[u32],
     max_hops: usize,
     prefer_forward: bool,
     track_prev: bool,
-) -> (Vec<f64>, Vec<Option<PrevEdge>>, Vec<u32>) {
+) -> (DistTable, PrevTable, Vec<u32>) {
     let n = tg.node_count();
-    let mut dist = vec![f64::INFINITY; n];
-    let mut prev = if track_prev {
-        vec![None; n]
-    } else {
-        Vec::new()
-    };
+    let mut dist = DistTable::new(n);
+    let mut prev = PrevTable::new(n, track_prev);
     let mut touched = if track_prev {
         Vec::with_capacity(64)
     } else {
@@ -126,25 +287,29 @@ fn run_dijkstra(
     let mut heap = BinaryHeap::with_capacity(64);
 
     for &s in seeds {
-        let si = s as usize;
-        if si < n && dist[si].is_infinite() {
-            dist[si] = 0.0;
-            if track_prev {
+        let (updated, was_inf) = dist.relax(s, 0.0);
+        if updated {
+            if track_prev && was_inf {
                 touched.push(s);
             }
-            heap.push(QueueState {
-                cost: 0.0,
-                hops: 0,
-                node: s,
-            });
+            if max_hops > 0 {
+                heap.push(QueueState {
+                    cost: 0.0,
+                    hops: 0,
+                    node: s,
+                });
+            }
         }
     }
 
     while let Some(QueueState { cost, hops, node }) = heap.pop() {
         let ui = node as usize;
-        if cost > dist[ui] || hops >= max_hops {
+        if cost > dist.get(node) || hops >= max_hops {
             continue;
         }
+        let next_hops = hops + 1;
+        let can_expand = next_hops < max_hops;
+
         // Outgoing CSR edges
         let o_start = tg.out_offsets[ui];
         let o_end = tg.out_offsets[ui + 1];
@@ -153,23 +318,28 @@ fn run_dijkstra(
             let ni = next as usize;
             let edge = tg.out_edges[pos];
             let nc = cost + edge_base_cost(edge.kind, prefer_forward) + tg.deg_penalties[ni];
-            if nc < dist[ni] {
-                if track_prev && dist[ni].is_infinite() {
-                    touched.push(next);
-                }
-                dist[ni] = nc;
+            let (updated, was_inf) = dist.relax(next, nc);
+            if updated {
                 if track_prev {
-                    prev[ni] = Some(PrevEdge {
-                        prev: node,
-                        edge,
-                        forward: true,
+                    if was_inf {
+                        touched.push(next);
+                    }
+                    prev.set(
+                        next,
+                        PrevEdge {
+                            prev: node,
+                            edge,
+                            forward: true,
+                        },
+                    );
+                }
+                if can_expand {
+                    heap.push(QueueState {
+                        cost: nc,
+                        hops: next_hops,
+                        node: next,
                     });
                 }
-                heap.push(QueueState {
-                    cost: nc,
-                    hops: hops + 1,
-                    node: next,
-                });
             }
         }
         // Incoming CSR edges
@@ -180,23 +350,28 @@ fn run_dijkstra(
             let ni = next as usize;
             let edge = tg.in_edges[pos];
             let nc = cost + edge_base_cost(edge.kind, !prefer_forward) + tg.deg_penalties[ni];
-            if nc < dist[ni] {
-                if track_prev && dist[ni].is_infinite() {
-                    touched.push(next);
-                }
-                dist[ni] = nc;
+            let (updated, was_inf) = dist.relax(next, nc);
+            if updated {
                 if track_prev {
-                    prev[ni] = Some(PrevEdge {
-                        prev: node,
-                        edge,
-                        forward: false,
+                    if was_inf {
+                        touched.push(next);
+                    }
+                    prev.set(
+                        next,
+                        PrevEdge {
+                            prev: node,
+                            edge,
+                            forward: false,
+                        },
+                    );
+                }
+                if can_expand {
+                    heap.push(QueueState {
+                        cost: nc,
+                        hops: next_hops,
+                        node: next,
                     });
                 }
-                heap.push(QueueState {
-                    cost: nc,
-                    hops: hops + 1,
-                    node: next,
-                });
             }
         }
     }
@@ -275,13 +450,13 @@ fn resolve_seeds(
 
 fn reconstruct_path(
     tg: &TransientGraph,
-    prev: &[Option<PrevEdge>],
+    prev: &PrevTable,
     target: u32,
     total_cost: f64,
 ) -> (BridgePath, bool) {
     let (mut chain, mut cur, mut uncertain) = (Vec::new(), target, false);
     for _ in 0..33 {
-        let pe = prev[cur as usize];
+        let pe = prev.get(cur);
         if let Some(p) = pe
             && !matches!(p.edge.confidence, Confidence::ResolvedAst)
         {
@@ -311,6 +486,62 @@ fn reconstruct_path(
         })
         .collect();
     (BridgePath { total_cost, hops }, uncertain)
+}
+
+fn select_top_substrates(
+    tg: &TransientGraph,
+    dist_from: &DistTable,
+    dist_to: &DistTable,
+    touched_from: Vec<u32>,
+    fset: &HashSet<u32>,
+    tset: &HashSet<u32>,
+) -> Vec<SharedSubstrate> {
+    const MAX_SUBSTRATES: usize = 5;
+    let mut candidates: Vec<(u32, f64, f64)> = touched_from
+        .into_iter()
+        .filter_map(|node| {
+            if fset.contains(&node) || tset.contains(&node) || tg.in_degrees[node as usize] >= 50 {
+                return None;
+            }
+            let dt = dist_to.get(node);
+            if !dt.is_finite() {
+                return None;
+            }
+            Some((node, dist_from.get(node), dt))
+        })
+        .collect();
+    let cmp_substrate = |a: &(u32, f64, f64), b: &(u32, f64, f64)| {
+        (a.1 + a.2)
+            .total_cmp(&(b.1 + b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    if candidates.len() > MAX_SUBSTRATES {
+        candidates.select_nth_unstable_by(MAX_SUBSTRATES - 1, cmp_substrate);
+        candidates.truncate(MAX_SUBSTRATES);
+    }
+    candidates.sort_unstable_by(cmp_substrate);
+    candidates
+        .into_iter()
+        .map(|(node, df, dt)| {
+            let n = &tg.nodes[node as usize];
+            let reason = match n.kind {
+                NodeKind::DataChannel => "shared event/shader/config channel",
+                NodeKind::File => "shared module/file",
+                NodeKind::Type => "shared type/component",
+                NodeKind::Callable => "shared tick/dispatcher function",
+                _ => "shared graph node",
+            };
+            SharedSubstrate {
+                node_id: n.id.clone(),
+                name: n.name.clone(),
+                kind: n.kind.as_str().into(),
+                path: n.path.clone(),
+                dist_from: df,
+                dist_to: dt,
+                reason: reason.into(),
+            }
+        })
+        .collect()
 }
 
 pub fn find_bridge_with_graph(
@@ -365,7 +596,7 @@ pub fn find_bridge_with_graph(
     let mut reached: Vec<(u32, f64)> = active_to
         .iter()
         .filter_map(|&t| {
-            let c = dist_from[t as usize];
+            let c = dist_from.get(t);
             c.is_finite().then_some((t, c))
         })
         .collect();
@@ -384,38 +615,8 @@ pub fn find_bridge_with_graph(
         active_from.iter().copied().collect(),
         active_to.iter().copied().collect(),
     );
-    let mut substrates: Vec<SharedSubstrate> = touched_from
-        .into_iter()
-        .filter(|n| {
-            !fset.contains(n)
-                && !tset.contains(n)
-                && tg.in_degrees[*n as usize] < 50
-                && dist_to[*n as usize].is_finite()
-        })
-        .map(|node| {
-            let ni = node as usize;
-            let (df, dt, n) = (dist_from[ni], dist_to[ni], &tg.nodes[ni]);
-            let reason = match n.kind {
-                NodeKind::DataChannel => "shared event/shader/config channel",
-                NodeKind::File => "shared module/file",
-                NodeKind::Type => "shared type/component",
-                NodeKind::Callable => "shared tick/dispatcher function",
-                _ => "shared graph node",
-            };
-            SharedSubstrate {
-                node_id: n.id.clone(),
-                name: n.name.clone(),
-                kind: n.kind.as_str().into(),
-                path: n.path.clone(),
-                dist_from: df,
-                dist_to: dt,
-                reason: reason.into(),
-            }
-        })
-        .collect();
-    substrates
-        .sort_unstable_by(|a, b| (a.dist_from + a.dist_to).total_cmp(&(b.dist_from + b.dist_to)));
-    substrates.truncate(5);
+    let mut substrates =
+        select_top_substrates(tg, &dist_from, &dist_to, touched_from, &fset, &tset);
 
     if direct_paths.is_empty()
         && substrates.is_empty()
@@ -681,5 +882,207 @@ mod tests {
             empty_out.contains("paths: none within hop budget"),
             "got:\n{empty_out}"
         );
+    }
+
+    fn build_test_graph(n: usize, edges: &[(u32, u32, EdgeKind)]) -> TransientGraph {
+        let mut nodes = Vec::with_capacity(n);
+        let mut id_to_idx = HashMap::with_capacity(n);
+        for i in 0..n {
+            let id = format!("sym:src/n{i}.rs#n{i}");
+            id_to_idx.insert(id.clone(), i as u32);
+            nodes.push(skellycode_core::BridgeNodeLite {
+                id,
+                kind: NodeKind::Callable,
+                name: format!("n{i}"),
+                path: format!("src/n{i}.rs"),
+                start_line: 1,
+                is_test: false,
+            });
+        }
+        let mut out_deg = vec![0usize; n];
+        let mut in_deg_all = vec![0usize; n];
+        let mut in_degrees = vec![0u32; n];
+        for &(u, v, kind) in edges {
+            out_deg[u as usize] += 1;
+            in_deg_all[v as usize] += 1;
+            if kind != EdgeKind::Contains {
+                in_degrees[v as usize] += 1;
+            }
+        }
+        let mut out_offsets = Vec::with_capacity(n + 1);
+        out_offsets.push(0);
+        for &d in &out_deg {
+            out_offsets.push(out_offsets.last().unwrap() + d);
+        }
+        let mut in_offsets = Vec::with_capacity(n + 1);
+        in_offsets.push(0);
+        for &d in &in_deg_all {
+            in_offsets.push(in_offsets.last().unwrap() + d);
+        }
+        let m = edges.len();
+        let default_edge = CompactEdge {
+            kind: EdgeKind::Calls,
+            confidence: Confidence::ResolvedAst,
+        };
+        let mut out_targets = vec![0u32; m];
+        let mut out_edges = vec![default_edge; m];
+        let mut in_sources = vec![0u32; m];
+        let mut in_edges = vec![default_edge; m];
+        let mut out_cur = out_offsets[..n].to_vec();
+        let mut in_cur = in_offsets[..n].to_vec();
+        for &(u, v, kind) in edges {
+            let ce = CompactEdge {
+                kind,
+                confidence: Confidence::ResolvedAst,
+            };
+            let op = out_cur[u as usize];
+            out_targets[op] = v;
+            out_edges[op] = ce;
+            out_cur[u as usize] = op + 1;
+
+            let ip = in_cur[v as usize];
+            in_sources[ip] = u;
+            in_edges[ip] = ce;
+            in_cur[v as usize] = ip + 1;
+        }
+        let deg_penalties = in_degrees
+            .iter()
+            .map(|&d| 0.65 * (1.0 + d as f64).ln())
+            .collect();
+        TransientGraph {
+            nodes,
+            id_to_idx,
+            in_degrees,
+            deg_penalties,
+            out_offsets,
+            out_targets,
+            out_edges,
+            in_offsets,
+            in_sources,
+            in_edges,
+        }
+    }
+
+    #[test]
+    fn sparse_dijkstra_stays_sparse_on_local_query_and_promotes_cleanly_on_wide_frontier() {
+        // Large graph (> DENSE_NODE_THRESHOLD) with a small local chain AND a wide star (> 4,100 nodes).
+        let n = 10_000usize;
+        let mut edges = vec![
+            (0, 1, EdgeKind::Calls),
+            (1, 2, EdgeKind::Calls),
+            (2, 3, EdgeKind::Calls),
+        ];
+        // Wide star rooted at node 100 reaching 4,200 nodes in 1 hop to trigger Sparse -> Dense promotion.
+        for target in 101u32..4_301u32 {
+            edges.push((100, target, EdgeKind::Calls));
+        }
+        let tg = build_test_graph(n, &edges);
+
+        // Local query stays in Sparse mode and reconstructs the exact 3-hop chain.
+        let (dist_local, prev_local, touched_local) = run_dijkstra(&tg, &[0], 4, true, true);
+        assert!(
+            !dist_local.is_dense(),
+            "small neighborhood on 10k-node graph should stay sparse"
+        );
+        assert_eq!(touched_local.len(), 4);
+        assert!(dist_local.get(3).is_finite());
+        assert!(!dist_local.get(100).is_finite());
+        let (path, uncertain) = reconstruct_path(&tg, &prev_local, 3, dist_local.get(3));
+        assert!(!uncertain);
+        let hop_names: Vec<&str> = path.hops.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(hop_names, vec!["n0", "n1", "n2", "n3"]);
+
+        // Wide frontier promotes seamlessly from Sparse to Dense without losing distances or predecessors.
+        let (dist_wide, prev_wide, touched_wide) = run_dijkstra(&tg, &[100], 2, true, true);
+        assert!(
+            dist_wide.is_dense(),
+            "wide frontier exceeding promotion threshold should promote to dense"
+        );
+        assert_eq!(touched_wide.len(), 4_201);
+        assert!(dist_wide.get(4_300).is_finite());
+        let (star_path, _) = reconstruct_path(&tg, &prev_wide, 4_300, dist_wide.get(4_300));
+        let star_names: Vec<&str> = star_path.hops.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(star_names, vec!["n100", "n4300"]);
+    }
+
+    #[test]
+    fn dijkstra_respects_terminal_hop_boundary_and_handles_empty_or_invalid_inputs() {
+        let edges = vec![
+            (0, 1, EdgeKind::Calls),
+            (1, 2, EdgeKind::Calls),
+            (2, 3, EdgeKind::Calls),
+        ];
+        let tg = build_test_graph(4, &edges);
+
+        // max_hops = 1: node 1 is relaxed at terminal hop (never pushed to heap), node 2 stays unreachable.
+        let (d1, p1, t1) = run_dijkstra(&tg, &[0], 1, true, true);
+        assert!(d1.get(1).is_finite());
+        assert!(!d1.get(2).is_finite());
+        assert_eq!(t1.len(), 2);
+        let (path1, _) = reconstruct_path(&tg, &p1, 1, d1.get(1));
+        assert_eq!(path1.hops.len(), 2);
+
+        // max_hops = 0: only seed itself is at distance 0; no neighbors are relaxed.
+        let (d0, _, t0) = run_dijkstra(&tg, &[0], 0, true, true);
+        assert_eq!(d0.get(0), 0.0);
+        assert!(!d0.get(1).is_finite());
+        assert_eq!(t0, vec![0]);
+
+        // Empty graph, empty seeds, and out-of-bounds seed fail closed cleanly without panicking.
+        let empty_tg = build_test_graph(0, &[]);
+        let (de, pe, te) = run_dijkstra(&empty_tg, &[0, 99], 3, true, true);
+        assert!(!de.get(0).is_finite());
+        assert!(pe.get(0).is_none());
+        assert!(te.is_empty());
+
+        let (d_oob, _, t_oob) = run_dijkstra(&tg, &[999], 3, true, true);
+        assert!(!d_oob.get(999).is_finite());
+        assert!(t_oob.is_empty());
+
+        // Non-finite costs (NaN / +inf) are rejected in both dense and sparse tables.
+        let mut sparse_tbl = DistTable::new(DENSE_NODE_THRESHOLD + 10);
+        assert_eq!(sparse_tbl.relax(0, f64::NAN), (false, false));
+        assert_eq!(sparse_tbl.relax(0, f64::INFINITY), (false, false));
+        assert!(!sparse_tbl.get(0).is_finite());
+    }
+
+    #[test]
+    fn top_substrates_are_capped_at_five_and_ordered_by_combined_distance() {
+        // Node 0 (from) and Node 1 (to) share 10 intermediate nodes (2..=11) with increasing in-degrees
+        // so each has a strictly increasing hub penalty, plus node 12 which is a hub (in_degree >= 50)
+        // and must be excluded from shared substrates.
+        let mut edges = Vec::new();
+        for mid in 2u32..12u32 {
+            edges.push((0, mid, EdgeKind::Calls));
+            edges.push((1, mid, EdgeKind::Calls));
+            // Add (mid - 2) extra incoming edges from dummy nodes (20..) to differentiate penalties.
+            let extra = mid - 2;
+            for k in 0..extra {
+                edges.push((20 + k, mid, EdgeKind::Imports));
+            }
+        }
+        // Node 12: hub with 55 incoming edges
+        edges.push((0, 12, EdgeKind::Calls));
+        edges.push((1, 12, EdgeKind::Calls));
+        for k in 0..55u32 {
+            edges.push((20 + k, 12, EdgeKind::Imports));
+        }
+        let tg = build_test_graph(80, &edges);
+        let (dist_from, _, touched_from) = run_dijkstra(&tg, &[0], 2, true, true);
+        let (dist_to, _, _) = run_dijkstra(&tg, &[1], 2, false, false);
+
+        let fset: HashSet<u32> = [0].into_iter().collect();
+        let tset: HashSet<u32> = [1].into_iter().collect();
+        let substrates =
+            select_top_substrates(&tg, &dist_from, &dist_to, touched_from, &fset, &tset);
+        let top_names: Vec<&str> = substrates.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(top_names, vec!["n2", "n3", "n4", "n5", "n6"]);
+        assert!(
+            !substrates.iter().any(|s| s.name == "n12"),
+            "high-degree hub node n12 must be excluded"
+        );
+        for w in substrates.windows(2) {
+            assert!(w[0].dist_from + w[0].dist_to <= w[1].dist_from + w[1].dist_to);
+        }
     }
 }
