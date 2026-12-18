@@ -11,6 +11,7 @@ use crate::fs_sec::{atomic_write_private, create_dir_all_private, harden_file_mo
 use crate::identity::base_cache_dir;
 use crate::model::{ScaleTier, SearchHit};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -18,10 +19,11 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub const RRF_K: f64 = 60.0;
 const MAX_SAFETENSORS_HEADER_BYTES: usize = 10 * 1024 * 1024;
+const PARALLEL_EMBED_THRESHOLD: usize = 32;
 
 /// Official built-in SkellyEmbed model release hosted on GitHub Releases (Apache-2.0).
 /// Update this single block when promoting a newer verified release (e.g. v1.2).
@@ -579,9 +581,7 @@ pub fn decode_f32_blob(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Pure-Rust IEEE-754 half-precision (`f16`) to `f32` converter (normal, subnormal, zero, Inf/NaN).
-#[inline]
-pub fn f16_to_f32(bits: u16) -> f32 {
+fn f16_to_f32_scalar(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
     let exp = ((bits >> 10) & 0x1f) as u32;
     let frac = (bits & 0x03ff) as u32;
@@ -604,6 +604,22 @@ pub fn f16_to_f32(bits: u16) -> f32 {
         sign | ((exp + (127 - 15)) << 23) | (frac << 13)
     };
     f32::from_bits(out_bits)
+}
+
+static F16_TO_F32_LUT: LazyLock<Box<[f32; 65536]>> = LazyLock::new(|| {
+    let mut lut = Vec::with_capacity(65536);
+    for bits in 0..=u16::MAX {
+        lut.push(f16_to_f32_scalar(bits));
+    }
+    lut.into_boxed_slice()
+        .try_into()
+        .expect("F16 LUT has exactly 65536 entries")
+});
+
+/// Pure-Rust IEEE-754 half-precision (`f16`) to `f32` converter (normal, subnormal, zero, Inf/NaN).
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    F16_TO_F32_LUT[bits as usize]
 }
 
 pub fn decode_f16_blob(bytes: &[u8]) -> Vec<f32> {
@@ -1422,24 +1438,36 @@ impl LocalEmbedder {
 
     pub fn embed_one(&self, text: &str) -> Vec<f32> {
         let mut acc = vec![0.0f32; self.dims];
+        let ids = self.tokenize_ids(text);
+        if ids.is_empty() {
+            return acc;
+        }
         let mut count = 0usize;
-        for id in self.tokenize_ids(text) {
-            if id < self.vocab_size {
-                let row_start = id * self.dims;
-                let row_end = row_start + self.dims;
-                match &self.weights {
-                    WeightStorage::F32(w) => {
+        match &self.weights {
+            WeightStorage::F32(w) => {
+                for id in ids {
+                    if id < self.vocab_size {
+                        let row_start = id * self.dims;
+                        let row_end = row_start + self.dims;
                         for (a, &val) in acc.iter_mut().zip(&w[row_start..row_end]) {
                             *a += val;
                         }
-                    }
-                    WeightStorage::F16(w) => {
-                        for (a, &bits) in acc.iter_mut().zip(&w[row_start..row_end]) {
-                            *a += f16_to_f32(bits);
-                        }
+                        count += 1;
                     }
                 }
-                count += 1;
+            }
+            WeightStorage::F16(w) => {
+                let lut = &*F16_TO_F32_LUT;
+                for id in ids {
+                    if id < self.vocab_size {
+                        let row_start = id * self.dims;
+                        let row_end = row_start + self.dims;
+                        for (a, &bits) in acc.iter_mut().zip(&w[row_start..row_end]) {
+                            *a += lut[bits as usize];
+                        }
+                        count += 1;
+                    }
+                }
             }
         }
         if count > 0 {
@@ -1453,7 +1481,11 @@ impl LocalEmbedder {
     }
 
     pub fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
-        texts.iter().map(|t| self.embed_one(t)).collect()
+        if texts.len() < PARALLEL_EMBED_THRESHOLD {
+            texts.iter().map(|t| self.embed_one(t)).collect()
+        } else {
+            texts.par_iter().map(|t| self.embed_one(t)).collect()
+        }
     }
 }
 
@@ -2531,6 +2563,151 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
                 "len={len}: got={got}, expected={expected}, diff={}",
                 (got - expected).abs()
             );
+        }
+    }
+
+    #[test]
+    fn f16_to_f32_lut_matches_scalar_exhaustively() {
+        for bits in 0..=u16::MAX {
+            let got = f16_to_f32(bits).to_bits();
+            let expected = f16_to_f32_scalar(bits).to_bits();
+            assert_eq!(
+                got, expected,
+                "f16 LUT mismatch for bits=0x{bits:04x}: got=0x{got:08x}, expected=0x{expected:08x}"
+            );
+        }
+
+        // Spot-check special IEEE-754 half-precision encodings
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert!(f16_to_f32(0x0001).is_normal() && f16_to_f32(0x0001) > 0.0);
+        assert!(f16_to_f32(0x03ff).is_normal() && f16_to_f32(0x03ff) > 0.0);
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+        assert!(f16_to_f32(0x7fff).is_nan());
+        assert!(f16_to_f32(0xffff).is_nan());
+    }
+
+    #[test]
+    fn embed_batch_matches_embed_one_bit_for_bit_for_f16_and_f32() {
+        fn build_embedder(dir: &Path, dtype: &str, with_unk: bool) -> LocalEmbedder {
+            let vocab = if with_unk {
+                serde_json::json!({
+                    "[UNK]": 0,
+                    "grass": 1,
+                    "foliage": 2,
+                    "vehicle": 3,
+                    "##bend": 4,
+                    "validación": 5
+                })
+            } else {
+                serde_json::json!({
+                    "grass": 1,
+                    "foliage": 2,
+                    "vehicle": 3,
+                    "##bend": 4,
+                    "validación": 5
+                })
+            };
+            let tok = serde_json::json!({
+                "model": {
+                    "type": "WordPiece",
+                    "continuing_subword_prefix": "##",
+                    "vocab": vocab
+                }
+            });
+            atomic_write(
+                &dir.join("tokenizer.json"),
+                tok.to_string().as_bytes(),
+                false,
+            )
+            .unwrap();
+            let rows: [[f32; 4]; 6] = [
+                [0.0, 0.0, 0.0, 1.0],
+                [0.95, 0.3, -0.05, 0.1],
+                [0.92, 0.38, 0.1, -0.02],
+                [-0.1, 0.05, 0.98, 0.15],
+                [0.85, 0.5, -0.1, 0.0],
+                [0.2, 0.7, 0.3, -0.4],
+            ];
+            let tensor: Vec<u8> = if dtype == "F16" {
+                rows.into_iter()
+                    .flatten()
+                    .flat_map(|x| f32_to_f16_bits(x).to_le_bytes())
+                    .collect()
+            } else {
+                rows.into_iter()
+                    .flatten()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            };
+            let hdr = serde_json::json!({
+                "embeddings": {
+                    "dtype": dtype,
+                    "shape": [6, 4],
+                    "data_offsets": [0, tensor.len()]
+                }
+            })
+            .to_string();
+            let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(hdr.as_bytes());
+            bytes.extend_from_slice(&tensor);
+            atomic_write(&dir.join("model.safetensors"), &bytes, false).unwrap();
+            LocalEmbedder::load_from_dir(&format!("batch-test-{dtype}"), dir).unwrap()
+        }
+
+        let corpus = [
+            "grass",
+            "",
+            "zzzzqqqq unknownword",
+            "foliagebend vehicle",
+            "   ---   !!!   ",
+            "VALIDACIÓN grass",
+            "vehicle zzzzqqqq",
+            "foliage grass validación",
+        ];
+        let full_batch: Vec<String> = (0..80)
+            .map(|i| corpus[i % corpus.len()].to_string())
+            .collect();
+
+        for dtype in ["F16", "F32"] {
+            for with_unk in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let emb = build_embedder(tmp.path(), dtype, with_unk);
+                let dyn_emb: &dyn Embedder = &emb;
+
+                for &len in &[
+                    0usize,
+                    1,
+                    PARALLEL_EMBED_THRESHOLD - 1,
+                    PARALLEL_EMBED_THRESHOLD,
+                    64,
+                    full_batch.len(),
+                ] {
+                    let slice = &full_batch[..len];
+                    let expected: Vec<Vec<u32>> = slice
+                        .iter()
+                        .map(|t| emb.embed_one(t).into_iter().map(f32::to_bits).collect())
+                        .collect();
+                    let got: Vec<Vec<u32>> = emb
+                        .embed_batch(slice)
+                        .into_iter()
+                        .map(|v| v.into_iter().map(f32::to_bits).collect())
+                        .collect();
+                    let got_dyn: Vec<Vec<u32>> = dyn_emb
+                        .embed_batch(slice)
+                        .into_iter()
+                        .map(|v| v.into_iter().map(f32::to_bits).collect())
+                        .collect();
+
+                    assert_eq!(got, expected, "dtype={dtype} with_unk={with_unk} len={len}");
+                    assert_eq!(
+                        got_dyn, expected,
+                        "dyn Embedder mismatch: dtype={dtype} with_unk={with_unk} len={len}"
+                    );
+                }
+            }
         }
     }
 }
