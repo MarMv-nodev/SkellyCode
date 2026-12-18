@@ -1316,6 +1316,7 @@ dependencies = [
  "directories",
  "dunce",
  "libc",
+ "rayon",
  "regex",
  "rusqlite",
  "serde",
