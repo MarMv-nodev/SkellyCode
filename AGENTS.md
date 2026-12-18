@@ -35,3 +35,17 @@ python3 -m unittest discover -s benchmarks/tests -q
 
 - **Live CLI + MCP runtime verification:** see [`.agents/skills/verify-app/SKILL.md`](.agents/skills/verify-app/SKILL.md) (`python3 .agents/skills/verify-app/scripts/verify.py --all`).
 - **Platform/feature prerequisites:** macOS (`FSEvents`, Darwin `statfs`) and Windows (`ReadDirectoryChangesW`, `GetDriveTypeW`) `#[cfg]` paths run on GitHub Actions runners; full `--features encrypted-db` C compilation requires `perl-FindBin` or `openssl-devel`.
+
+## Post-Merge Local Sync
+
+After each merge to `main` (in the main checkout, after `git pull --ff-only origin main`), rebuild and atomically install `~/.local/bin/skellycode`, then run `doctor`:
+
+```bash
+cargo build --release --locked -p skellycode-cli --bin skellycode && \
+  mkdir -p ~/.local/bin && \
+  tmp="$(mktemp ~/.local/bin/.skellycode.XXXXXX)" && \
+  (install -m 0755 target/release/skellycode "$tmp" && mv -f "$tmp" ~/.local/bin/skellycode || { rm -f "$tmp"; exit 1; }) && \
+  ~/.local/bin/skellycode doctor
+```
+
+Atomic `mv -f` avoids `ETXTBSY` for active MCP stdio servers (they pick up the new binary on restart). Keep only `~/.local/bin/skellycode` (avoid stale `~/.cargo/bin/skellycode`).
