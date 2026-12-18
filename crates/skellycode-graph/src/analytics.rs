@@ -199,48 +199,116 @@ fn compute_pagerank_csr(
     scores
 }
 
+/// Flat-CSR Batagelj–Zaveršnik O(V + E) k-core decomposition (zero per-node Vec allocations).
 fn compute_k_core_compact(n: usize, edges: &[(u32, u32)]) -> Vec<u32> {
     if n == 0 {
         return Vec::new();
     }
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut raw_deg = vec![0usize; n];
+    let mut total_half_edges = 0usize;
     for &(u, v) in edges {
         let (ui, vi) = (u as usize, v as usize);
         if ui < n && vi < n && u != v {
-            adj[ui].push(v);
-            adj[vi].push(u);
+            raw_deg[ui] += 1;
+            raw_deg[vi] += 1;
+            total_half_edges += 2;
         }
     }
-    for nb in &mut adj {
-        nb.sort_unstable();
-        nb.dedup();
+    let mut offsets = Vec::with_capacity(n + 1);
+    offsets.push(0usize);
+    for &d in &raw_deg {
+        offsets.push(offsets.last().unwrap() + d);
     }
-    let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
-    let max_deg = deg.iter().copied().max().unwrap_or(0);
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); max_deg + 1];
-    for (u, &d) in deg.iter().enumerate() {
-        buckets[d].push(u);
-    }
+    drop(raw_deg);
 
-    let (mut core, mut removed, mut cur_k) = (vec![0u32; n], vec![false; n], 0usize);
-    for d in 0..=max_deg {
-        while let Some(u) = buckets[d].pop() {
-            if removed[u] || deg[u] != d {
-                continue;
-            }
-            removed[u] = true;
-            cur_k = cur_k.max(d);
-            core[u] = cur_k as u32;
-            for &v_u32 in &adj[u] {
-                let v = v_u32 as usize;
-                if !removed[v] && deg[v] > d {
-                    deg[v] -= 1;
-                    buckets[deg[v]].push(v);
+    let mut neighbors = vec![0u32; total_half_edges];
+    let mut cursor = offsets[..n].to_vec();
+    for &(u, v) in edges {
+        let (ui, vi) = (u as usize, v as usize);
+        if ui < n && vi < n && u != v {
+            let pu = cursor[ui];
+            neighbors[pu] = v;
+            cursor[ui] = pu + 1;
+
+            let pv = cursor[vi];
+            neighbors[pv] = u;
+            cursor[vi] = pv + 1;
+        }
+    }
+    drop(cursor);
+
+    // Deduplicate each vertex's undirected adjacency slice in-place without reallocating.
+    let mut deg = vec![0u32; n];
+    let mut max_deg = 0usize;
+    for u in 0..n {
+        let start = offsets[u];
+        let end = offsets[u + 1];
+        if start < end {
+            let slice = &mut neighbors[start..end];
+            slice.sort_unstable();
+            let mut write = 1usize;
+            for read in 1..slice.len() {
+                if slice[read] != slice[write - 1] {
+                    slice[write] = slice[read];
+                    write += 1;
                 }
             }
+            deg[u] = write as u32;
+            max_deg = max_deg.max(write);
         }
     }
-    core
+    let init_deg = deg.clone();
+
+    // Flat bin-sort ordering of vertices by degree.
+    let mut bin = vec![0usize; max_deg + 1];
+    for &d in &deg {
+        bin[d as usize] += 1;
+    }
+    let mut start = 0usize;
+    for b in &mut bin {
+        let count = *b;
+        *b = start;
+        start += count;
+    }
+    let mut pos = vec![0usize; n];
+    let mut vert = vec![0u32; n];
+    for v in 0..n {
+        let d = deg[v] as usize;
+        let p = bin[d];
+        pos[v] = p;
+        vert[p] = v as u32;
+        bin[d] = p + 1;
+    }
+    for d in (1..=max_deg).rev() {
+        bin[d] = bin[d - 1];
+    }
+    bin[0] = 0;
+
+    // Peel vertices in non-decreasing degree order; final `deg[v]` is the exact core number.
+    for i in 0..n {
+        let v = vert[i] as usize;
+        let dv = deg[v];
+        let n_start = offsets[v];
+        let n_end = n_start + init_deg[v] as usize;
+        for &u_u32 in &neighbors[n_start..n_end] {
+            let u = u_u32 as usize;
+            if deg[u] > dv {
+                let du = deg[u] as usize;
+                let pu = pos[u];
+                let pw = bin[du];
+                let w = vert[pw] as usize;
+                if u != w {
+                    pos[u] = pw;
+                    pos[w] = pu;
+                    vert[pu] = w as u32;
+                    vert[pw] = u as u32;
+                }
+                bin[du] += 1;
+                deg[u] -= 1;
+            }
+        }
+    }
+    deg
 }
 
 pub fn run_transient_analytics(store: &mut SkellyStore) -> Result<AnalyticsSummary> {
@@ -500,5 +568,123 @@ mod tests {
             runner.rank_score,
             run_cmd.rank_score
         );
+    }
+
+    fn reference_k_core(n: usize, edges: &[(u32, u32)]) -> Vec<u32> {
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &(u, v) in edges {
+            let (ui, vi) = (u as usize, v as usize);
+            if ui < n && vi < n && u != v {
+                adj[ui].push(v);
+                adj[vi].push(u);
+            }
+        }
+        for nb in &mut adj {
+            nb.sort_unstable();
+            nb.dedup();
+        }
+        let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
+        let max_deg = deg.iter().copied().max().unwrap_or(0);
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); max_deg + 1];
+        for (u, &d) in deg.iter().enumerate() {
+            buckets[d].push(u);
+        }
+        let (mut core, mut removed, mut cur_k) = (vec![0u32; n], vec![false; n], 0usize);
+        for d in 0..=max_deg {
+            while let Some(u) = buckets[d].pop() {
+                if removed[u] || deg[u] != d {
+                    continue;
+                }
+                removed[u] = true;
+                cur_k = cur_k.max(d);
+                core[u] = cur_k as u32;
+                for &v_u32 in &adj[u] {
+                    let v = v_u32 as usize;
+                    if !removed[v] && deg[v] > d {
+                        deg[v] -= 1;
+                        buckets[deg[v]].push(v);
+                    }
+                }
+            }
+        }
+        core
+    }
+
+    #[test]
+    fn k_core_csr_matches_reference_across_cliques_bridges_and_disconnected_components() {
+        // Component 1: K4 clique (nodes 0..4, core 3) bridged via (3, 4) to K3 (nodes 4..7, core 2)
+        // with a pendant tail 6 -> 7 -> 8 (core 1).
+        // Component 2: isolated node 9 (core 0).
+        // Component 3: 4-cycle 10-11-12-13 (core 2).
+        let edges = vec![
+            // K4
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (2, 3),
+            // Bridge to K3
+            (3, 4),
+            // K3
+            (4, 5),
+            (5, 6),
+            (6, 4),
+            // Pendant tail
+            (6, 7),
+            (7, 8),
+            // Disconnected 4-cycle
+            (10, 11),
+            (11, 12),
+            (12, 13),
+            (13, 10),
+        ];
+        let got = compute_k_core_compact(14, &edges);
+        let expected = vec![3, 3, 3, 3, 2, 2, 2, 1, 1, 0, 2, 2, 2, 2];
+        assert_eq!(got, expected);
+        assert_eq!(got, reference_k_core(14, &edges));
+
+        // Deterministic medium pseudo-random graph (250 nodes, ~1,200 edges) must match reference exactly.
+        let n = 250usize;
+        let mut med_edges = Vec::new();
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        for _ in 0..1_200 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let u = ((seed >> 16) as usize % n) as u32;
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = ((seed >> 16) as usize % n) as u32;
+            med_edges.push((u, v));
+        }
+        assert_eq!(
+            compute_k_core_compact(n, &med_edges),
+            reference_k_core(n, &med_edges)
+        );
+    }
+
+    #[test]
+    fn k_core_csr_deduplicates_parallel_edges_and_ignores_self_loops_and_oob() {
+        // Repeated directed/reverse edges between 0 and 1 must count as a single undirected edge (core 1),
+        // self-loops (0, 0) and out-of-bounds endpoints (1, 99) must be ignored cleanly.
+        let edges = vec![
+            (0, 1),
+            (0, 1),
+            (1, 0),
+            (1, 0),
+            (0, 0),
+            (1, 1),
+            (1, 99),
+            (99, 0),
+            (500, 600),
+        ];
+        let got = compute_k_core_compact(3, &edges);
+        assert_eq!(got, vec![1, 1, 0]);
+        assert_eq!(got, reference_k_core(3, &edges));
+    }
+
+    #[test]
+    fn k_core_csr_handles_empty_graph_and_edgeless_nodes() {
+        assert!(compute_k_core_compact(0, &[]).is_empty());
+        assert!(compute_k_core_compact(0, &[(0, 1)]).is_empty());
+        assert_eq!(compute_k_core_compact(5, &[]), vec![0, 0, 0, 0, 0]);
     }
 }
