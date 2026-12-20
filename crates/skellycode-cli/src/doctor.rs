@@ -4,8 +4,7 @@ use crate::setup::{
 };
 use anyhow::Result;
 use skellycode_core::{
-    SkellyStore, VfsMode, base_cache_dir, detect_unsafe_sqlite_fs, is_code_workspace,
-    resolve_project_paths,
+    SkellyStore, VfsMode, base_cache_dir, is_code_workspace, resolve_project_paths,
 };
 use std::{fs, path::Path};
 
@@ -118,10 +117,7 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
     }
 
     match base_cache_dir() {
-        Ok(c) => out.push(match detect_unsafe_sqlite_fs(&c) {
-            Some(fs_kind) => format!("[WARN] cache fs: {} is on {fs_kind} (auto-relocates SQLite WAL to private local temp cache)", c.display()),
-            None => format!("[OK]   cache fs: {} (local-safe)", c.display()),
-        }),
+        Ok(c) => out.push(format!("[OK]   cache dir: {}", c.display())),
         Err(e) => out.push(format!("[FAIL] cache dir: {e}")),
     }
 

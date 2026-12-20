@@ -6,9 +6,9 @@ mod setup;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use skellycode_core::{
-    LocalEmbedder, ModelDownloadOptions, base_data_dir, builtin_pinned_models,
-    configured_local_model_id, default_local_model_id, dir_size_bytes, is_offline_mode,
-    models_cache_dir, resolve_local_model_id,
+    LocalEmbedder, base_data_dir, builtin_pinned_models, configured_local_model_id,
+    default_local_model_id, dir_size_bytes, is_offline_mode, models_cache_dir,
+    resolve_local_model_id,
 };
 use std::{io::Read, path::PathBuf};
 
@@ -27,21 +27,8 @@ struct Cli {
 enum ModelsAction {
     /// Show cached local embedding models and zero-egress policy.
     Status,
-    /// Explicitly download/verify a pinned local CPU embedding model into ~/.cache/skellycode/models/.
-    Prefetch {
-        /// Model ID to prefetch (defaults to built-in SkellyEmbed, or SKELLYCODE_MODEL_ID / SKELLYCODE_MODEL_MANIFEST).
-        #[arg(long)]
-        model: Option<String>,
-        /// Optional pre-downloaded local directory (offline air-gap import with SHA-256 verification).
-        #[arg(long)]
-        from_dir: Option<PathBuf>,
-        /// Optional private mirror base URL (overrides GitHub Releases / Hugging Face; or SKELLYCODE_MODEL_BASE_URL).
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Optional custom CA certificate bundle path (or SKELLYCODE_CA_BUNDLE / SSL_CERT_FILE).
-        #[arg(long)]
-        ca_bundle: Option<PathBuf>,
-    },
+    /// Explicitly download/verify the pinned built-in local CPU embedding model into ~/.cache/skellycode/models/.
+    Prefetch,
 }
 
 #[derive(Debug, Subcommand)]
@@ -296,30 +283,25 @@ fn main() -> Result<()> {
                     dir_size_bytes(&dir) as f64 / (1024.0 * 1024.0)
                 );
                 if !cached {
-                    println!(
-                        "install: skellycode models prefetch   (or offline: skellycode models prefetch --from-dir <dir>)"
-                    );
+                    if configured.is_none() || configured == default_local_model_id() {
+                        println!("install: skellycode models prefetch");
+                    } else if let Some(ref m) = configured {
+                        println!(
+                            "install: place tokenizer.json + model.safetensors for custom model '{m}' in local model cache"
+                        );
+                    }
                 }
             }
-            ModelsAction::Prefetch {
-                model,
-                from_dir,
-                base_url,
-                ca_bundle,
-            } => {
-                let target_model = model
-                    .or_else(configured_local_model_id)
+            ModelsAction::Prefetch => {
+                let target_model = configured_local_model_id()
                     .or_else(default_local_model_id)
-                    .ok_or_else(|| anyhow::anyhow!("no model specified and no built-in pinned model available; pass --model <id> or set SKELLYCODE_MODEL_ID"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no built-in pinned model available to prefetch")
+                    })?;
                 println!(
                     "Prefetching and verifying pinned local CPU model '{target_model}' (SHA-256 streaming)..."
                 );
-                let opts = ModelDownloadOptions {
-                    base_url,
-                    ca_bundle,
-                    from_dir,
-                };
-                let emb = LocalEmbedder::prefetch(&target_model, &opts)?;
+                let emb = LocalEmbedder::prefetch(&target_model)?;
                 let dir = models_cache_dir()?;
                 println!(
                     "MODEL READY: {} (cache: {}, {:.1} MB)",

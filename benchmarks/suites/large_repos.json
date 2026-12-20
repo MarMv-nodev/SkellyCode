@@ -1,6 +1,6 @@
 {
   "suite_id": "large_repos",
-  "description": "Large-scale repositories (>10k files) measuring token savings and latency under Tier 2 indexing.",
+  "description": "Large-scale repositories (>10k files) measuring token savings and latency under Tier 3 indexing.",
   "tasks": [
     {
       "task_id": "large-vscode-01",

@@ -20,7 +20,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "10";
+pub const PARSER_VERSION: &str = "11";
 
 fn normalize_idl_token(raw: &str) -> String {
     raw.chars()

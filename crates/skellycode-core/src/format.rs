@@ -482,7 +482,7 @@ mod tests {
         let rep = OverviewReport {
             project_id: "demo--1234".into(),
             root_path: "/tmp/demo".into(),
-            scale_tier: ScaleTier::Micro,
+            scale_tier: ScaleTier::Tier1,
             file_count: 13,
             node_count: 20,
             edge_count: 30,

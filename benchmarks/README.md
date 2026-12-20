@@ -49,4 +49,4 @@ python3 benchmarks/ab_harness.py \
 
 - `benchmarks/suites/swebench_multilingual.json`: multi-language bug localization/fix tasks (Rust, TS, Python, Go, Java).
 - `benchmarks/suites/featurebench.json`: cross-subsystem & IDL bridge tasks.
-- `benchmarks/suites/large_repos.json`: massive repositories (`>10k` to `180k` files, Tier 2 scale).
+- `benchmarks/suites/large_repos.json`: massive repositories (`>10k` to `180k` files, Tier 3 scale).

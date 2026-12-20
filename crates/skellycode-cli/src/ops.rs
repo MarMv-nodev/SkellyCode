@@ -6,12 +6,13 @@ use notify_debouncer_mini::{
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
     EdgeKind, LocalEmbedder, NodeKind, OverviewReport, ProjectConfig, ProjectIdentity,
-    ProjectPaths, ScaleTier, SkellyStore, TraverseDirection, VfsMode, annotations_fingerprint,
-    create_dir_all_private, default_local_model_id, format_overview_compact, format_search_compact,
-    format_traverse_compact, frame_untrusted_output, harden_file_mode_private, is_code_workspace,
-    load_annotations, load_effective_config, redact_sensitive, resolve_embeddings_policy,
-    resolve_local_model_id, resolve_project_identity, resolve_project_paths, rrf_fuse_hits,
-    sanitize_inline_untrusted, should_activate_embeddings, write_annotation,
+    ProjectPaths, ScaleTier, SkellyStore, TIER1_MAX_FILES, TraverseDirection, VfsMode,
+    annotations_fingerprint, create_dir_all_private, default_local_model_id,
+    format_overview_compact, format_search_compact, format_traverse_compact,
+    frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_annotations,
+    load_effective_config, redact_sensitive, resolve_embeddings_policy, resolve_local_model_id,
+    resolve_project_identity, resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted,
+    should_activate_embeddings, write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
@@ -116,7 +117,10 @@ fn refresh_opened_locked(
     if stats.updated_files > 0 || stats.removed_files > 0 {
         let analytics_ready = store.get_meta("analytics_version")?.is_some();
         let changed_n = stats.updated_files + stats.removed_files;
-        if !analytics_ready || stats.total_files <= 5_000 || changed_n >= 25 {
+        if !analytics_ready
+            || !ScaleTier::from_file_count(stats.total_files).batches_incremental_analytics()
+            || changed_n >= 25
+        {
             run_transient_analytics(store)
                 .context("failed to refresh transient graph analytics")?;
         } else {
@@ -344,7 +348,6 @@ struct CachedRepo {
     last_data_ver: i64,
     last_ann_sig: String,
     cached_config: ProjectConfig,
-    cached_file_count: usize,
     transient_graph: Option<TransientGraph>,
     in_degrees: Option<HashMap<String, u32>>,
     cached_overview: Option<((usize, bool), OverviewReport)>,
@@ -404,7 +407,6 @@ impl RepoSessionCache {
         let last_data_ver = store.data_version().unwrap_or(0);
         let last_ann_sig = annotations_fingerprint(&paths);
         let cached_config = load_effective_config(&paths);
-        let cached_file_count = store.file_count().unwrap_or(0);
         let now = Instant::now();
         let opened = Arc::new(Mutex::new(CachedRepo {
             identity,
@@ -416,7 +418,6 @@ impl RepoSessionCache {
             last_data_ver,
             last_ann_sig,
             cached_config,
-            cached_file_count,
             transient_graph: None,
             in_degrees: None,
             cached_overview: None,
@@ -481,7 +482,6 @@ impl RepoSessionCache {
                 repo.transient_graph = None;
                 repo.in_degrees = None;
                 repo.cached_overview = None;
-                repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
             }
             repo.last_data_ver = repo.store.data_version().unwrap_or(0);
             repo.last_ann_sig = annotations_fingerprint(&repo.paths);
@@ -517,7 +517,6 @@ impl RepoSessionCache {
                 repo.transient_graph = None;
                 repo.in_degrees = None;
                 repo.cached_overview = None;
-                repo.cached_file_count = repo.store.file_count().unwrap_or(repo.cached_file_count);
                 repo.cached_config = load_effective_config(&repo.paths);
                 repo.last_data_ver = new_dv;
                 repo.last_ann_sig = new_ann;
@@ -613,7 +612,6 @@ impl RepoSessionCache {
             search_on_with_context(
                 &mut repo.store,
                 &repo.cached_config,
-                repo.cached_file_count,
                 query,
                 scope,
                 kind,
@@ -681,25 +679,13 @@ pub fn search_on(
     json: bool,
 ) -> Result<String> {
     let cfg = load_effective_config(paths);
-    let file_count = store.file_count()?;
-    search_on_with_context(
-        store,
-        &cfg,
-        file_count,
-        query,
-        scope,
-        kind,
-        limit,
-        token_budget,
-        json,
-    )
+    search_on_with_context(store, &cfg, query, scope, kind, limit, token_budget, json)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn search_on_with_context(
     store: &mut SkellyStore,
     cfg: &ProjectConfig,
-    file_count: usize,
     query: &str,
     scope: Option<&str>,
     kind: Option<&str>,
@@ -709,11 +695,10 @@ fn search_on_with_context(
 ) -> Result<String> {
     let kind_parsed = kind.and_then(NodeKind::parse);
     let bm25 = store.search(query, scope, kind_parsed, limit)?;
-    let tier = ScaleTier::from_file_count(file_count);
     let allow_file_vectors = kind_parsed.is_none() || kind_parsed == Some(NodeKind::File);
     let mut missing_model_notice: Option<String> = None;
     let embeddings_policy = resolve_embeddings_policy(&cfg.embeddings);
-    let policy_disabled = !should_activate_embeddings(tier, &embeddings_policy, true);
+    let policy_disabled = !should_activate_embeddings(&embeddings_policy, true);
     let hits = if allow_file_vectors
         && !policy_disabled
         && let Some(model_id) = resolve_local_model_id(cfg.embeddings_model.as_deref())
@@ -733,7 +718,7 @@ fn search_on_with_context(
                 )
             }
             None => {
-                if should_activate_embeddings(tier, &embeddings_policy, false) {
+                if should_activate_embeddings(&embeddings_policy, false) {
                     missing_model_notice = Some(model_id);
                 }
                 bm25
@@ -745,14 +730,15 @@ fn search_on_with_context(
     fmt_or_json(&hits, json, || {
         let mut out = format_search_compact(query, &hits, token_budget);
         if let Some(ref model_id) = missing_model_notice {
-            let cmd = if default_local_model_id().as_deref() == Some(model_id.as_str()) {
-                "skellycode models prefetch".to_string()
+            if default_local_model_id().as_deref() == Some(model_id.as_str()) {
+                out.push_str(&format!(
+                    "info: semantic model '{model_id}' not cached (BM25 only; run `skellycode models prefetch` for offline hybrid RRF)\n"
+                ));
             } else {
-                format!("skellycode models prefetch --model {model_id}")
-            };
-            out.push_str(&format!(
-                "info: configured semantic model '{model_id}' not cached (BM25 only; run `{cmd}` for offline hybrid RRF)\n"
-            ));
+                out.push_str(&format!(
+                    "info: custom semantic model '{model_id}' not found in local cache (BM25 only; place tokenizer.json + model.safetensors in local model cache)\n"
+                ));
+            }
         }
         out
     })
@@ -858,7 +844,7 @@ pub fn annotate_on(
 
 pub fn run_index(root: Option<&Path>) -> Result<String> {
     let (id, paths, _, s) = open_and_refresh(root)?;
-    let mut msg = format!(
+    Ok(format!(
         "INDEXED {} ({}) | {} files ({} updated, {} removed, {} cached) in {}ms\ndb: {}",
         id.project_id,
         id.identity_source,
@@ -868,11 +854,7 @@ pub fn run_index(root: Option<&Path>) -> Result<String> {
         s.skipped_unchanged,
         s.elapsed_ms,
         paths.db_path.display()
-    );
-    if let Some(ref w) = paths.fs_relocated_warning {
-        msg.push_str(&format!("\nWARN: {w}"));
-    }
-    Ok(msg)
+    ))
 }
 
 pub fn run_overview(
@@ -977,7 +959,7 @@ struct AntigravityHookInput {
     cwd: Option<String>,
 }
 
-fn exceeds_cold_file_limit(root: &Path, limit: usize) -> bool {
+fn count_files_up_to(root: &Path, cap: usize) -> usize {
     let mut stack = vec![root.to_path_buf()];
     let mut count = 0usize;
     while let Some(dir) = stack.pop() {
@@ -994,13 +976,13 @@ fn exceeds_cold_file_limit(root: &Path, limit: usize) -> bool {
                 stack.push(e.path());
             } else if ft.is_file() {
                 count += 1;
-                if count > limit {
-                    return true;
+                if count > cap {
+                    return count;
                 }
             }
         }
     }
-    false
+    count
 }
 
 /// Lifecycle hook handler (`SessionStart` / `PostToolUse`).
@@ -1057,7 +1039,13 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
                 .and_then(|s| s.get_meta("parser_version").ok().flatten())
                 .is_none();
 
-        if needs_cold && exceeds_cold_file_limit(&identity.worktree_root, 600) {
+        if needs_cold
+            && ScaleTier::from_file_count(count_files_up_to(
+                &identity.worktree_root,
+                TIER1_MAX_FILES,
+            ))
+            .background_cold_index()
+        {
             drop(lock);
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe)
@@ -1069,7 +1057,7 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
             }
             if is_session_start {
                 notices.push(format!(
-                    "workspace={safe_root} status=indexing_background_large_repo (project_root=\"{safe_root}\")"
+                    "workspace={safe_root} status=indexing_background (project_root=\"{safe_root}\")"
                 ));
             }
             continue;
@@ -1727,7 +1715,7 @@ mod tests {
             "expected BM25 hit, got:\n{out_cfg}"
         );
         assert!(
-            out_cfg.contains("skellycode models prefetch --model org/config-embed"),
+            out_cfg.contains("custom semantic model 'org/config-embed' not found"),
             "expected config model hint, got:\n{out_cfg}"
         );
 
@@ -1751,7 +1739,7 @@ mod tests {
             "expected BM25 hit, got:\n{out}"
         );
         assert!(
-            out.contains("skellycode models prefetch --model org/custom-embed"),
+            out.contains("custom semantic model 'org/custom-embed' not found"),
             "expected prefetch hint, got:\n{out}"
         );
 
@@ -1776,7 +1764,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out_env_on.contains("skellycode models prefetch --model org/custom-embed"),
+            out_env_on.contains("custom semantic model 'org/custom-embed' not found"),
             "expected SKELLYCODE_EMBEDDINGS=on to activate:\n{out_env_on}"
         );
 
@@ -1800,7 +1788,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !out_env_off.contains("skellycode models prefetch"),
+            !out_env_off.contains("info:"),
             "expected SKELLYCODE_EMBEDDINGS=off to suppress:\n{out_env_off}"
         );
 
@@ -1814,11 +1802,11 @@ mod tests {
     }
 
     #[test]
-    fn search_on_auto_activates_cached_model_on_tier0_and_off_disables_it() {
+    fn search_on_auto_activates_cached_model_on_tier1_and_off_disables_it() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let (repo, cache, data) = (
-            tmp.path().join("proj_auto_tier0"),
+            tmp.path().join("proj_auto_tier1"),
             tmp.path().join("cache"),
             tmp.path().join("data"),
         );
@@ -1834,8 +1822,8 @@ mod tests {
         )
         .unwrap();
 
-        // Build a tiny synthetic verified model in cache
-        let model_dir = cache.join("models/org_tier0-synth");
+        // Build a tiny synthetic local model in cache (loaded via unpinned local directory check)
+        let model_dir = cache.join("models/org_tier1-synth");
         fs::create_dir_all(&model_dir).unwrap();
         let tok = serde_json::json!({
             "model": {
@@ -1864,27 +1852,12 @@ mod tests {
         st.extend_from_slice(&tensor);
         fs::write(model_dir.join("tokenizer.json"), tok.to_string()).unwrap();
         fs::write(model_dir.join("model.safetensors"), &st).unwrap();
-        let tok_sha =
-            skellycode_core::sha256_file_streaming(&model_dir.join("tokenizer.json")).unwrap();
-        let st_sha =
-            skellycode_core::sha256_file_streaming(&model_dir.join("model.safetensors")).unwrap();
-        let manifest_path = tmp.path().join("manifest.json");
-        let manifest = serde_json::json!([{
-            "model_id": "org/tier0-synth",
-            "download_base_url": "https://example.invalid/releases/v0",
-            "artifacts": [
-                {"filename": "tokenizer.json", "sha256": tok_sha, "size_bytes": tok.to_string().len()},
-                {"filename": "model.safetensors", "sha256": st_sha, "size_bytes": st.len()}
-            ]
-        }]);
-        fs::write(&manifest_path, manifest.to_string()).unwrap();
 
         unsafe {
             std::env::set_var("SKELLYCODE_CACHE_DIR", &cache);
             std::env::set_var("SKELLYCODE_DATA_DIR", &data);
             std::env::set_var("SKELLYCODE_OFFLINE", "1");
-            std::env::set_var("SKELLYCODE_MODEL_ID", "org/tier0-synth");
-            std::env::set_var("SKELLYCODE_MODEL_MANIFEST", &manifest_path);
+            std::env::set_var("SKELLYCODE_MODEL_ID", "org/tier1-synth");
             std::env::remove_var("SKELLYCODE_EMBEDDINGS");
         }
 
@@ -1904,7 +1877,7 @@ mod tests {
         );
         assert!(!paths.worktree_cache_dir.join("vectors.q8").exists());
 
-        // With embeddings = "auto" and cached model, Tier 0 activates hybrid RRF automatically
+        // With embeddings = "auto" and cached model, Tier 1 activates hybrid RRF automatically
         fs::write(
             paths.data_dir.join("config.toml"),
             "mode = \"solo\"\nembeddings = \"auto\"\n",
@@ -1913,7 +1886,7 @@ mod tests {
         let out_auto = search_on(&paths, &mut store, "grass", None, None, 10, 1500, false).unwrap();
         assert!(
             out_auto.contains("foliage.rs"),
-            "expected cached model to activate in auto mode on Tier 0, got:\n{out_auto}"
+            "expected cached model to activate in auto mode on Tier 1, got:\n{out_auto}"
         );
         assert!(
             paths.worktree_cache_dir.join("vectors.q8").is_file(),
@@ -1922,7 +1895,6 @@ mod tests {
 
         unsafe {
             std::env::remove_var("SKELLYCODE_EMBEDDINGS");
-            std::env::remove_var("SKELLYCODE_MODEL_MANIFEST");
             std::env::remove_var("SKELLYCODE_MODEL_ID");
             std::env::remove_var("SKELLYCODE_OFFLINE");
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
