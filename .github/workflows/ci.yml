@@ -49,9 +49,6 @@ jobs:
       - name: Run Clippy (deny all warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Verify npm CLI launcher syntax
-        run: node --check npm/cli/bin/skellycode.js
-
       - name: Set up Python 3
         uses: actions/setup-python@v5
         with:

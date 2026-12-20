@@ -2,9 +2,6 @@
 /target/
 **/*.rs.bk
 
-# Node / npm
-npm-debug.log*
-
 # Python bytecode (benchmarks harness)
 __pycache__/
 *.py[cod]

@@ -1,4 +1,4 @@
-use crate::fs_sec::{atomic_write_private, ensure_private_owned_dir};
+use crate::fs_sec::atomic_write_private;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -48,7 +48,6 @@ pub struct ProjectPaths {
     pub db_path: PathBuf,
     pub data_dir: PathBuf,
     pub backups_dir: PathBuf,
-    pub fs_relocated_warning: Option<String>,
 }
 
 /// Normalizes a filesystem path into a deterministic `/` internal key, stripping Windows
@@ -507,148 +506,6 @@ fn resolve_project_identity_impl(input_path: &Path, read_only: bool) -> Result<P
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn is_wsl2_windows_mount_path(
-    path: &Path,
-    proc_version: Option<&str>,
-    has_wsl_env: bool,
-) -> bool {
-    let is_wsl = has_wsl_env
-        || proc_version.is_some_and(|v| {
-            let low = v.to_ascii_lowercase();
-            low.contains("microsoft") || low.contains("wsl")
-        });
-    if !is_wsl {
-        return false;
-    }
-    let norm = normalize_path_key(path);
-    let Some(rest) = norm.strip_prefix("/mnt/") else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    let Some(drive) = chars.next() else {
-        return false;
-    };
-    drive.is_ascii_alphabetic() && matches!(chars.next(), None | Some('/'))
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn is_windows_unc_network_path(raw: &str) -> bool {
-    raw.starts_with(r"\\?\UNC\") || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn classify_macos_fs(
-    f_flags: u32,
-    mnt_local_flag: u32,
-    fstype: &str,
-) -> Option<&'static str> {
-    let low = fstype.trim().to_ascii_lowercase();
-    if low == "nfs" || low.starts_with("nfs") {
-        return Some("NFS");
-    }
-    if low == "smbfs" || low == "cifs" {
-        return Some("SMB/CIFS");
-    }
-    if low == "afpfs" || low == "webdav" {
-        return Some("network FS");
-    }
-    if low.contains("fuse") {
-        return Some("FUSE");
-    }
-    if (f_flags & mnt_local_flag) == 0 {
-        return Some("non-local FS");
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    static PROC_VER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let proc_ver = PROC_VER.get_or_init(|| fs::read_to_string("/proc/version").ok());
-    let has_wsl_env =
-        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
-    if is_wsl2_windows_mount_path(path, proc_ver.as_deref(), has_wsl_env) {
-        return Some("WSL2/DrvFS (9P)");
-    }
-    let mut probe = path;
-    while !probe.exists() {
-        probe = probe.parent()?;
-    }
-    if is_wsl2_windows_mount_path(probe, proc_ver.as_deref(), has_wsl_env) {
-        return Some("WSL2/DrvFS (9P)");
-    }
-    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    match stat.f_type as i64 {
-        0x6969 => Some("NFS"),
-        0x517b | 0xff53_4d42 | 0xfe53_4d42 => Some("SMB/CIFS"),
-        0x6573_5546 => Some("FUSE"),
-        0x0102_1997 => Some("9P"),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
-    use std::ffi::{CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
-    let mut probe = path;
-    while !probe.exists() {
-        probe = probe.parent()?;
-    }
-    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    let fstype = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_string_lossy();
-    classify_macos_fs(stat.f_flags, libc::MNT_LOCAL as u32, &fstype)
-}
-
-#[cfg(windows)]
-pub fn detect_unsafe_sqlite_fs(path: &Path) -> Option<&'static str> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    const DRIVE_REMOTE: u32 = 4;
-    let raw = path.to_string_lossy();
-    if is_windows_unc_network_path(&raw) {
-        return Some("SMB/UNC");
-    }
-    let mut probe = path;
-    while !probe.exists() {
-        probe = probe.parent()?;
-    }
-    let canon = dunce::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-    let canon_str = canon.to_string_lossy();
-    if is_windows_unc_network_path(&canon_str) {
-        return Some("SMB/UNC");
-    }
-    let bytes = canon_str.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let root_drive = format!("{}:\\", bytes[0] as char);
-        let wide: Vec<u16> = std::ffi::OsStr::new(&root_drive)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        if unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE {
-            return Some("SMB/Network Drive");
-        }
-    }
-    None
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn detect_unsafe_sqlite_fs(_path: &Path) -> Option<&'static str> {
-    None
-}
-
 fn base_xdg_dir(env_key: &str, is_cache: bool) -> Result<PathBuf> {
     if let Ok(v) = std::env::var(env_key)
         && !v.trim().is_empty()
@@ -672,46 +529,9 @@ pub fn base_data_dir() -> Result<PathBuf> {
     base_xdg_dir("SKELLYCODE_DATA_DIR", false)
 }
 
-/// Resolves a private per-user local cache directory when `$HOME` resides on NFS/SMB/FUSE/9P.
-/// Prefers `$XDG_RUNTIME_DIR/skellycode`, falling back to `/tmp/skellycode-<uid>` with `0700`
-/// and strict owner + non-symlink verification (never a shared `/tmp/skellycode-cache`).
-pub fn resolve_safe_temp_cache_root() -> Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR")
-            && !xdg_rt.is_empty()
-        {
-            let cand = PathBuf::from(xdg_rt).join("skellycode");
-            if ensure_private_owned_dir(&cand).is_ok() {
-                return Ok(cand);
-            }
-        }
-        let uid = unsafe { libc::geteuid() };
-        let cand = std::env::temp_dir().join(format!("skellycode-{uid}"));
-        ensure_private_owned_dir(&cand)?;
-        Ok(cand)
-    }
-    #[cfg(not(unix))]
-    {
-        let cand = std::env::temp_dir().join("skellycode-private");
-        ensure_private_owned_dir(&cand)?;
-        Ok(cand)
-    }
-}
-
 pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths> {
-    let mut cache_root = base_cache_dir()?;
+    let cache_root = base_cache_dir()?;
     let data_root = base_data_dir()?;
-    let mut fs_relocated_warning = None;
-    if let Some(fs_kind) = detect_unsafe_sqlite_fs(&cache_root) {
-        let fb = resolve_safe_temp_cache_root()?;
-        fs_relocated_warning = Some(format!(
-            "Detected {fs_kind} filesystem at {}; relocating SQLite WAL cache to {}",
-            cache_root.display(),
-            fb.display()
-        ));
-        cache_root = fb;
-    }
     let project_cache_dir = cache_root.join("projects").join(&identity.project_id);
     let blobs_dir = project_cache_dir.join("blobs");
     let worktree_cache_dir = project_cache_dir
@@ -726,7 +546,6 @@ pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths>
         db_path,
         data_dir: data_root.join("projects").join(&identity.project_id),
         backups_dir: data_root.join("backups"),
-        fs_relocated_warning,
     })
 }
 
@@ -799,54 +618,6 @@ mod tests {
         assert!(!is_code_workspace(&plain));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn nfs_relocation_uses_private_uid_dir_and_rejects_symlink_hijack() {
-        use std::os::unix::fs::PermissionsExt;
-        static ID_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = ID_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let rt_dir = tmp.path().join("runtime");
-        fs::create_dir_all(&rt_dir).unwrap();
-
-        let prev = std::env::var_os("XDG_RUNTIME_DIR");
-        unsafe {
-            std::env::set_var("XDG_RUNTIME_DIR", &rt_dir);
-        }
-        let chosen = resolve_safe_temp_cache_root().unwrap();
-        assert_eq!(chosen, rt_dir.join("skellycode"));
-        assert_eq!(
-            fs::metadata(&chosen).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-
-        // If XDG_RUNTIME_DIR/skellycode is a symlink, it must NOT use it and falls back to /tmp/skellycode-<uid>
-        fs::remove_dir_all(&chosen).unwrap();
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, &chosen).unwrap();
-        let fallback = resolve_safe_temp_cache_root().unwrap();
-        assert!(
-            fallback
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("skellycode-")
-        );
-        assert_ne!(fallback, chosen);
-        assert_eq!(
-            fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
-                None => std::env::remove_var("XDG_RUNTIME_DIR"),
-            }
-        }
-    }
-
     #[test]
     fn normalize_path_key_strips_unc_and_normalizes_slashes_preserving_posix() {
         assert_eq!(
@@ -864,51 +635,6 @@ mod tests {
         assert_eq!(
             normalize_path_key(Path::new(r"C:\Work\My Repo")),
             "C:/Work/My Repo"
-        );
-    }
-
-    #[test]
-    fn detects_wsl2_mounts_windows_unc_and_macos_non_local_filesystems() {
-        let wsl_ver = Some("Linux version 6.6.36.3-microsoft-standard-WSL2");
-        let native_ver = Some("Linux version 6.12.0-fedora");
-        assert!(is_wsl2_windows_mount_path(
-            Path::new("/mnt/c/Users/dev/repo"),
-            wsl_ver,
-            false
-        ));
-        assert!(is_wsl2_windows_mount_path(Path::new("/mnt/d"), None, true));
-        assert!(!is_wsl2_windows_mount_path(
-            Path::new("/home/dev/repo"),
-            wsl_ver,
-            true
-        ));
-        assert!(!is_wsl2_windows_mount_path(
-            Path::new("/mnt/data/repo"),
-            wsl_ver,
-            true
-        ));
-        assert!(!is_wsl2_windows_mount_path(
-            Path::new("/mnt/c/repo"),
-            native_ver,
-            false
-        ));
-
-        assert!(is_windows_unc_network_path(r"\\server\share\repo"));
-        assert!(is_windows_unc_network_path(r"\\?\UNC\server\share"));
-        assert!(!is_windows_unc_network_path(r"\\?\C:\Users\dev"));
-        assert!(!is_windows_unc_network_path(r"C:\Users\dev"));
-
-        const MNT_LOCAL: u32 = 0x1000;
-        assert_eq!(classify_macos_fs(MNT_LOCAL, MNT_LOCAL, "apfs"), None);
-        assert_eq!(classify_macos_fs(0, MNT_LOCAL, "nfs"), Some("NFS"));
-        assert_eq!(classify_macos_fs(0, MNT_LOCAL, "smbfs"), Some("SMB/CIFS"));
-        assert_eq!(
-            classify_macos_fs(MNT_LOCAL, MNT_LOCAL, "macfuse"),
-            Some("FUSE")
-        );
-        assert_eq!(
-            classify_macos_fs(0, MNT_LOCAL, "customnet"),
-            Some("non-local FS")
         );
     }
 

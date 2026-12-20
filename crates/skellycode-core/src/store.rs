@@ -55,50 +55,6 @@ pub fn default_max_bridge_nodes() -> usize {
         .unwrap_or(DEFAULT_MAX_BRIDGE_NODES)
 }
 
-/// Resolves a 256-bit hex encryption key for opt-in SQLCipher (`encrypted-db`) from
-/// `SKELLYCODE_DB_KEY` or external keychain/KMS command `SKELLYCODE_DB_KEY_CMD`.
-/// Fails closed if no key source is configured.
-pub fn resolve_db_encryption_key() -> Result<String> {
-    let raw = if let Ok(v) = std::env::var("SKELLYCODE_DB_KEY")
-        && !v.trim().is_empty()
-    {
-        v.trim().to_string()
-    } else if let Ok(cmd_str) = std::env::var("SKELLYCODE_DB_KEY_CMD")
-        && !cmd_str.trim().is_empty()
-    {
-        let out = std::process::Command::new("sh")
-            .args(["-c", cmd_str.trim()])
-            .output()
-            .context("failed executing SKELLYCODE_DB_KEY_CMD")?;
-        if !out.status.success() {
-            anyhow::bail!("SKELLYCODE_DB_KEY_CMD exited with status {}", out.status);
-        }
-        let s = String::from_utf8(out.stdout)
-            .context("SKELLYCODE_DB_KEY_CMD output is not valid UTF-8")?;
-        let t = s.trim().to_string();
-        if t.is_empty() {
-            anyhow::bail!("SKELLYCODE_DB_KEY_CMD returned an empty key");
-        }
-        t
-    } else {
-        anyhow::bail!(
-            "encrypted-db feature is enabled but no key source was provided; set SKELLYCODE_DB_KEY or SKELLYCODE_DB_KEY_CMD"
-        );
-    };
-
-    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(raw.to_ascii_lowercase())
-    } else {
-        let derived = blake3::derive_key("skellycode-sqlcipher-v1", raw.as_bytes());
-        let mut hex = String::with_capacity(64);
-        for b in derived {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        Ok(hex)
-    }
-}
-
 #[inline]
 fn dir_of(path: &str) -> String {
     match path.rfind('/') {
@@ -123,16 +79,6 @@ impl SkellyStore {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(db_path, flags)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
-        #[cfg(any(feature = "encrypted-db", feature = "encrypted-db-system-openssl"))]
-        {
-            let hex_key = resolve_db_encryption_key()?;
-            conn.pragma_update(None, "key", format!("x'{hex_key}'"))
-                .context("failed applying SQLCipher PRAGMA key")?;
-            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .context("failed decrypting SQLCipher database (wrong or corrupted key)")?;
-        }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON; PRAGMA cache_size=-32000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;",
@@ -169,16 +115,6 @@ impl SkellyStore {
                 db_path.display()
             )
         })?;
-        #[cfg(any(feature = "encrypted-db", feature = "encrypted-db-system-openssl"))]
-        {
-            let hex_key = resolve_db_encryption_key()?;
-            conn.pragma_update(None, "key", format!("x'{hex_key}'"))
-                .context("failed applying SQLCipher PRAGMA key")?;
-            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .context("failed decrypting SQLCipher database")?;
-        }
         let _ = conn.execute_batch(
             "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; PRAGMA mmap_size=134217728;",
         );
@@ -1512,7 +1448,7 @@ impl SkellyStore {
             .query_map([], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
 
-        let show_outlines = include_outlines || scale_tier == ScaleTier::Micro;
+        let show_outlines = include_outlines || scale_tier.auto_outlines();
         let dir_anns: HashMap<String, (String, bool)> = self
             .conn
             .prepare_cached("SELECT target_id, summary, stale FROM annotations_index")?
@@ -3948,105 +3884,6 @@ mod tests {
                     sidecar.display()
                 );
             }
-        }
-    }
-
-    #[test]
-    fn resolve_db_encryption_key_supports_env_hex_kdf_cmd_and_fails_closed() {
-        static KEY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        unsafe {
-            std::env::remove_var("SKELLYCODE_DB_KEY");
-            std::env::remove_var("SKELLYCODE_DB_KEY_CMD");
-        }
-        assert!(resolve_db_encryption_key().is_err());
-
-        let raw_hex = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef";
-        unsafe {
-            std::env::set_var("SKELLYCODE_DB_KEY", raw_hex);
-        }
-        assert_eq!(
-            resolve_db_encryption_key().unwrap(),
-            raw_hex.to_ascii_lowercase()
-        );
-
-        unsafe {
-            std::env::set_var("SKELLYCODE_DB_KEY", "my-passphrase");
-        }
-        let k1 = resolve_db_encryption_key().unwrap();
-        let k2 = resolve_db_encryption_key().unwrap();
-        assert_eq!(k1.len(), 64);
-        assert_eq!(k1, k2);
-
-        #[cfg(unix)]
-        {
-            unsafe {
-                std::env::remove_var("SKELLYCODE_DB_KEY");
-                std::env::set_var("SKELLYCODE_DB_KEY_CMD", "printf 'keychain-secret-42\\n'");
-            }
-            let k_cmd = resolve_db_encryption_key().unwrap();
-            assert_eq!(k_cmd.len(), 64);
-
-            unsafe {
-                std::env::set_var("SKELLYCODE_DB_KEY_CMD", "exit 1");
-            }
-            assert!(resolve_db_encryption_key().is_err());
-        }
-
-        unsafe {
-            std::env::remove_var("SKELLYCODE_DB_KEY");
-            std::env::remove_var("SKELLYCODE_DB_KEY_CMD");
-        }
-    }
-
-    #[cfg(any(feature = "encrypted-db", feature = "encrypted-db-system-openssl"))]
-    #[test]
-    fn encrypted_db_opens_with_valid_key_and_fails_closed_with_wrong_or_missing_key() {
-        static ENC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = ENC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path().join("enc.db");
-        let id = resolve_project_identity(tmp.path()).unwrap();
-
-        unsafe {
-            std::env::remove_var("SKELLYCODE_DB_KEY");
-            std::env::remove_var("SKELLYCODE_DB_KEY_CMD");
-        }
-        assert!(SkellyStore::open(&db_path).is_err());
-
-        unsafe {
-            std::env::set_var("SKELLYCODE_DB_KEY", "super-secret-passphrase-v1");
-        }
-        {
-            let mut store = SkellyStore::open(&db_path).unwrap();
-            let f = mk_file("src/enc.rs", "rust", "h1");
-            let n = NodeRecord::simple(
-                "file:src/enc.rs",
-                NodeKind::File,
-                "enc.rs",
-                "src/enc.rs",
-                "rust",
-                "h1",
-                0.5,
-                "src",
-            );
-            store
-                .apply_incremental_update(&id, &[], &[f], &[n], &[])
-                .unwrap();
-        }
-        // Reopen with same key succeeds
-        assert_eq!(
-            SkellyStore::open(&db_path).unwrap().file_count().unwrap(),
-            1
-        );
-        // Reopen with wrong key fails closed
-        unsafe {
-            std::env::set_var("SKELLYCODE_DB_KEY", "wrong-passphrase");
-        }
-        assert!(SkellyStore::open(&db_path).is_err());
-        unsafe {
-            std::env::remove_var("SKELLYCODE_DB_KEY");
         }
     }
 
