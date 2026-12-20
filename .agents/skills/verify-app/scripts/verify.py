@@ -171,6 +171,7 @@ def check_overview(binary: Path, repo: Path, env: dict[str, str]) -> str:
     compact = run_cli(
         binary, ["overview", "--root", str(repo), "--outlines"], env
     ).stdout
+    assert "[tier1]" in compact, f"missing [tier1] scale label:\n{compact}"
     assert "<untrusted_repo_data>" in compact, f"missing Spotlighting tag:\n{compact}"
     assert "compute_torque" in compact, f"missing symbol in overview:\n{compact}"
     raw_json = run_cli(

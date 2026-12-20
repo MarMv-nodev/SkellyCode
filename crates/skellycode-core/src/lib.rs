@@ -10,11 +10,11 @@ pub mod store;
 pub mod tokenizer;
 
 pub use embeddings::{
-    Embedder, LocalEmbedder, ModelDownloadOptions, OFFICIAL_SKELLYEMBED_MODEL_ID, PinnedArtifact,
-    PinnedModelSpec, QuantizedVectorEntry, QuantizedVectorIndex, binary_cosine_approx,
-    builtin_pinned_models, configured_local_model_id, cosine_similarity, decode_f16_blob,
-    decode_f32_blob, default_local_model_id, dir_size_bytes, dot_f32_i8, encode_f32_blob,
-    f16_to_f32, is_offline_mode, lookup_pinned_model, models_cache_dir, quantize_f32_to_binary,
+    Embedder, LocalEmbedder, OFFICIAL_SKELLYEMBED_MODEL_ID, PinnedArtifact, PinnedModelSpec,
+    QuantizedVectorEntry, QuantizedVectorIndex, binary_cosine_approx, builtin_pinned_models,
+    configured_local_model_id, cosine_similarity, decode_f16_blob, decode_f32_blob,
+    default_local_model_id, dir_size_bytes, dot_f32_i8, encode_f32_blob, f16_to_f32,
+    is_offline_mode, lookup_pinned_model, models_cache_dir, quantize_f32_to_binary,
     quantize_f32_to_i8, resolve_embeddings_policy, resolve_local_model_id, resolve_model_dir,
     rrf_fuse_hits, sha256_file_streaming, should_activate_embeddings, validate_artifact_filename,
 };
@@ -26,13 +26,13 @@ pub use fs_sec::{
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
-    detect_unsafe_sqlite_fs, detect_vfs_mode, git_command, is_code_workspace, normalize_path_key,
-    resolve_project_identity, resolve_project_identity_read_only, resolve_project_paths,
-    resolve_safe_temp_cache_root, strip_url_credentials,
+    detect_vfs_mode, git_command, is_code_workspace, normalize_path_key, resolve_project_identity,
+    resolve_project_identity_read_only, resolve_project_paths, strip_url_credentials,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
-    SearchHit, SemanticAnnotation, TraverseDirection, TraverseReport, is_test_entity, subsystem_of,
+    SearchHit, SemanticAnnotation, TIER1_MAX_FILES, TIER2_MAX_FILES, TraverseDirection,
+    TraverseReport, is_test_entity, subsystem_of,
 };
 pub use notes::{
     ProjectConfig, annotations_fingerprint, load_annotations, load_effective_config,
@@ -45,5 +45,5 @@ pub use sanitize::{
 };
 pub use store::{
     AnalyticsNodeLite, BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, GraphEdgeLite,
-    GraphNodeLite, SkellyStore, SymbolCandidate, build_semantic_card, resolve_db_encryption_key,
+    GraphNodeLite, SkellyStore, SymbolCandidate, build_semantic_card,
 };

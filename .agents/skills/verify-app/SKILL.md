@@ -21,7 +21,7 @@ Proves the real compiled `skellycode` binary (CLI + `stdio` MCP server) works en
 | Feature | User Entry Point | Driver Check | Expected Evidence |
 | :--- | :--- | :--- | :--- |
 | `index` | `skellycode index --root <repo>` | Cold + warm no-op index on temp Git fixture | `INDEXED`, `graph.db` created in temp cache, zero `.skellycode/` in repo |
-| `overview` | `skellycode overview --root <repo>` (`--json`) | Compact + JSON atlas output | `<untrusted_repo_data>` framing + fixture modules/symbols + valid JSON |
+| `overview` | `skellycode overview --root <repo>` (`--json`) | Compact + JSON atlas output | `[tier1]` scale label + `<untrusted_repo_data>` framing + fixture modules/symbols + valid JSON |
 | `search` | `skellycode search "<query>" --root <repo>` | Code-aware `snake_case`/`camelCase` query | Expected symbol/file hits returned |
 | `traverse` | `skellycode traverse <entity> --root <repo>` | Bidirectional bounded graph traversal | Cross-file caller/callee edges returned |
 | `bridge` | `skellycode bridge --from A --to B --root <repo>` | Cross-subsystem concept bridge | Connected path or shared substrate output |
