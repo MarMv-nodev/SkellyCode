@@ -7,7 +7,7 @@ pub mod resolver;
 pub mod treesitter;
 
 pub use config_parse::AbsRef;
-pub use indexer::{IndexStats, PARSER_VERSION, index_repository};
+pub use indexer::{IndexStats, PARSER_VERSION, index_os_profile, index_repository};
 pub use languages::{
     ClassifyMode, CodeLang, ConfigLang, FileCategory, classify_file, classify_path, shebang_lang,
 };

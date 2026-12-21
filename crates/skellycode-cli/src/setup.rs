@@ -1147,4 +1147,19 @@ mod tests {
             violations.join("\n")
         );
     }
+
+    #[test]
+    fn setup_never_writes_profile_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, backups) = (tmp.path().join("home"), tmp.path().join("backups"));
+        for h in Harness::all() {
+            let hp = resolve_harness_paths_with_home(h, &home);
+            run_setup(&hp, "/usr/local/bin/skellycode", false, &backups).unwrap();
+            let raw = fs::read_to_string(&hp.config_file).unwrap();
+            assert!(
+                !raw.contains("--profile"),
+                "setup for {h:?} must never inject --profile into MCP config"
+            );
+        }
+    }
 }

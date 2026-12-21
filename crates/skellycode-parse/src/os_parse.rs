@@ -5,7 +5,7 @@
 //! Security invariants:
 //! - Zero external crates added; zero XML entity/DOCTYPE/XInclude expansion.
 //! - Secret/value discipline: never store values outside explicit allowlists.
-//! - Every extracted string passes through `sanitize_untrusted_text` + `redact_sensitive` and is capped at 120 chars.
+//! - Every extracted string passes through `sanitize_untrusted_text` + `redact_sensitive` (capped at 240 chars for IDs, 120 chars for signatures).
 
 use crate::config_parse::{AbsRef, ParsedConfig};
 use crate::languages::ConfigLang;
@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 const MAX_SIG_CHARS: usize = 120;
+const MAX_IDENT_CHARS: usize = 240;
 const MAX_KEYFILE_SECTIONS: usize = 64;
 const MAX_KEYFILE_KEYS: usize = 128;
 const MAX_DESKTOP_MIME: usize = 32;
@@ -38,7 +39,7 @@ fn clean_ident(raw: &str) -> String {
     let bounded: String = raw.chars().take(1024).collect();
     sanitize_untrusted_text(&redact_sensitive(&bounded))
         .chars()
-        .take(MAX_SIG_CHARS)
+        .take(MAX_IDENT_CHARS)
         .collect()
 }
 
@@ -672,10 +673,8 @@ fn parse_desktop_entry(
                     );
                 }
             }
-            "DBusActivatable" => {
-                if val.eq_ignore_ascii_case("true") {
-                    dbus_activatable = true;
-                }
+            "DBusActivatable" if val.eq_ignore_ascii_case("true") => {
+                dbus_activatable = true;
             }
             _ => {}
         }

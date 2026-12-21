@@ -5,11 +5,11 @@ Adaptive-scale, polyglot codebase graph & architectural navigation engine in Rus
 ## Architecture & Boundaries
 
 4-crate DAG (`cli` → `graph` + `parse` → `core`; no reverse edges):
-- **`crates/skellycode-core`**: Project identity (`identity.rs`, zero-subprocess steady-state `.git` discovery, `git_command` helper, `VfsMode::GitSparseCheckout`), owner-only `0700`/`0600` & symlink-safe `fs_sec.rs`, SQLite WAL + FTS5 + FTS5 trigram `SkellyStore` (schema v7), `ScaleTier` policy enum (`model.rs`, `tier1`/`tier2`/`tier3`), compact lossless formatters (`format.rs`), 2-stage SIMD secret redaction (`redact.rs`), Unicode anti-IDPI sanitizer + `<untrusted_repo_data>` Spotlighting (`sanitize.rs`), local domain notes (`notes.rs`), and pure-Rust static `F32`/`F16` embeddings (`embeddings.rs`, built-in `SkellyEmbed-v1.1-256d`, `vectors.q8` sidecar, RRF).
-- **`crates/skellycode-parse`**: Iterative Tree-sitter parser (17 languages, parser v11, 1 shared parser/thread + 2 s timeout), build/manifest/IDL/shader parsers (`config_parse.rs`), workspace/ESM/JSONC/multi-`go.mod`/IDL resolver with cached context (`resolver.rs`, `resolution_cache.rs`), `.skellyignore` + symlink containment + pre-read sensitive denylist, Git sparse-checkout discovery, and 2-pass streaming incremental indexer (`indexer.rs`).
-- **`crates/skellycode-graph`**: Flat-CSR graph engine (zero `petgraph`), PageRank/$k$-core analytics (`analytics.rs`), and hub-damped cross-subsystem `bridge` with production-first anchor selection (`bridge.rs`).
-- **`crates/skellycode-cli`**: Lazy-Tokio CLI (`main.rs`), sandboxed `stdio` MCP server (`mcp.rs`, 5 static tools), per-repo `RepoSessionCache` + `notify-debouncer-mini` watcher + `std::fs::File::lock()` `IndexLock` + lifecycle hooks (`ops.rs`), transactional 9-harness `setup`/`restore`/`uninstall` (`setup.rs`), and read-only `doctor` (`doctor.rs`).
-- **Skills, evals & CI**: `skills/skellycode/SKILL.md`, `benchmarks/` (offline Python stdlib A/B harness), `deny.toml`, `.github/workflows/ci.yml`.
+- **`crates/skellycode-core`**: Identity (`identity.rs`, `.git` + `git_command`, `VfsMode::GitSparseCheckout`/`OsProfile`), `0700`/`0600` & symlink-safe `fs_sec.rs`, SQLite WAL + FTS5 + trigram `SkellyStore` (schema v7), `ScaleTier` (`model.rs`), compact formatters (`format.rs`), 2-stage SIMD redaction (`redact.rs`), IDPI sanitizer + `<untrusted_repo_data>` (`sanitize.rs`), notes (`notes.rs`), and pure-Rust embeddings (`embeddings.rs`, `SkellyEmbed-v1.1-256d`, `vectors.q8`, RRF).
+- **`crates/skellycode-parse`**: Iterative Tree-sitter (17 langs, parser v12, 2 s timeout), manifest/IDL/shader/OS parsers (`config_parse.rs`, `os_parse.rs`), resolver (`resolver.rs`, `resolution_cache.rs`), `.skellyignore` + sensitive denylist, sparse-checkout & multi-root OS discovery (`indexer.rs`).
+- **`crates/skellycode-graph`**: Flat-CSR graph (zero `petgraph`), PageRank/$k$-core (`analytics.rs`), hub-damped `bridge` (`bridge.rs`).
+- **`crates/skellycode-cli`**: Lazy-Tokio CLI (`main.rs`), sandboxed `stdio` MCP (5 static tools, `mcp.rs`), `RepoSessionCache` + `notify-debouncer-mini` + `IndexLock` + hooks (`ops.rs`), 9-harness `setup`/`restore`/`uninstall` (`setup.rs`), read-only `doctor` (`doctor.rs`).
+- **Skills, evals & CI**: `skills/skellycode/SKILL.md`, `benchmarks/`, `deny.toml`, `.github/workflows/ci.yml`.
 
 ## Non-Mechanical Invariants
 
@@ -21,6 +21,7 @@ Adaptive-scale, polyglot codebase graph & architectural navigation engine in Rus
 6. **Cross-platform & sparse-checkout safety:** Use `dunce::canonicalize` (enforced by `clippy.toml` `disallowed-methods`), `skellycode_core::git_command` (enforced by `setup.rs` guardrail test so Git hook env vars never leak), `normalize_path_key`, `std::fs::File::lock()`, and `notify-debouncer-mini`. In `GitSparseCheckout` repos, never walk the full tree or attach a recursive watcher.
 7. **Storage compatibility:** Preserve SQLite `user_version = 7` forward-compat fail-closed guard (`uv > 7`), legacy `config.toml` / frontmatter read compatibility, and `PARSER_VERSION` bumps whenever AST/resolution output changes.
 8. **Scale tiers (`tier1`/`tier2`/`tier3`):** Always derive tier labels and behavior from `ScaleTier` constants/policy methods (`auto_outlines`, `background_cold_index`, `batches_incremental_analytics`); never use magic file-count thresholds.
+9. **OS profiles (`VfsMode::OsProfile`):** Opt-in via local `profiles/<name>.toml`; MCP only with explicit `--profile` + `--allowed-root`; never watch `/etc`/`/usr` or rescan every 2 s; hard OS denylist is non-overridable; never follow symlinks, cross `st_dev`, index pseudo/network FS, or invoke `sudo`/system commands.
 
 ## Verification Commands
 

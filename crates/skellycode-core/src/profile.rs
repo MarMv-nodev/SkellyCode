@@ -235,6 +235,16 @@ pub mod linux_fs {
     pub const CEPH_SUPER_MAGIC: u64 = 0x00c3_6400;
     pub const V9FS_MAGIC: u64 = 0x0102_1997;
     pub const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
+    pub const EFIVARFS_MAGIC: u64 = 0xde5e_81e4;
+    pub const HUGETLBFS_MAGIC: u64 = 0x9584_58f6;
+    pub const MQUEUE_MAGIC: u64 = 0x1980_0202;
+    pub const NSFS_MAGIC: u64 = 0x6e73_6673;
+    pub const PIPEFS_MAGIC: u64 = 0x5049_5045;
+    pub const SOCKFS_MAGIC: u64 = 0x534f_434b;
+    pub const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
+    pub const SMACK_MAGIC: u64 = 0x4341_5d53;
+    pub const APPARMOR_MAGIC: u64 = 0x1aa1_9927;
+    pub const NFSD_MAGIC: u64 = 0x6e66_7364;
 
     pub const EXT4_SUPER_MAGIC: u64 = 0xef53;
     pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
@@ -248,10 +258,13 @@ pub mod linux_fs {
             PROC_SUPER_MAGIC | SYSFS_MAGIC | DEVPTS_SUPER_MAGIC | CGROUP_SUPER_MAGIC
             | CGROUP2_SUPER_MAGIC | DEBUGFS_MAGIC | TRACEFS_MAGIC | SECURITYFS_MAGIC
             | PSTOREFS_MAGIC | BPF_FS_MAGIC | CONFIGFS_MAGIC | FUSE_CTL_SUPER_MAGIC
-            | AUTOFS_SUPER_MAGIC => FsClass::Pseudo,
+            | AUTOFS_SUPER_MAGIC | EFIVARFS_MAGIC | HUGETLBFS_MAGIC | MQUEUE_MAGIC | NSFS_MAGIC
+            | PIPEFS_MAGIC | SOCKFS_MAGIC | SELINUX_MAGIC | SMACK_MAGIC | APPARMOR_MAGIC => {
+                FsClass::Pseudo
+            }
             TMPFS_MAGIC | RAMFS_MAGIC => FsClass::Volatile,
-            NFS_SUPER_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
-            | CEPH_SUPER_MAGIC | V9FS_MAGIC => FsClass::Network,
+            NFS_SUPER_MAGIC | NFSD_MAGIC | SMB_SUPER_MAGIC | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC | CEPH_SUPER_MAGIC | V9FS_MAGIC => FsClass::Network,
             FUSE_SUPER_MAGIC => FsClass::Fuse,
             EXT4_SUPER_MAGIC
             | BTRFS_SUPER_MAGIC
@@ -281,12 +294,22 @@ pub mod linux_fs {
             FUSE_CTL_SUPER_MAGIC => "fusectl",
             FUSE_SUPER_MAGIC => "fuse",
             NFS_SUPER_MAGIC => "nfs",
+            NFSD_MAGIC => "nfsd",
             SMB_SUPER_MAGIC => "smb",
             CIFS_SUPER_MAGIC => "cifs",
             SMB2_SUPER_MAGIC => "smb2",
             CEPH_SUPER_MAGIC => "ceph",
             V9FS_MAGIC => "9p",
             AUTOFS_SUPER_MAGIC => "autofs",
+            EFIVARFS_MAGIC => "efivarfs",
+            HUGETLBFS_MAGIC => "hugetlbfs",
+            MQUEUE_MAGIC => "mqueue",
+            NSFS_MAGIC => "nsfs",
+            PIPEFS_MAGIC => "pipefs",
+            SOCKFS_MAGIC => "sockfs",
+            SELINUX_MAGIC => "selinuxfs",
+            SMACK_MAGIC => "smackfs",
+            APPARMOR_MAGIC => "apparmorfs",
             EXT4_SUPER_MAGIC => "ext4",
             BTRFS_SUPER_MAGIC => "btrfs",
             XFS_SUPER_MAGIC => "xfs",
@@ -322,6 +345,95 @@ pub fn entry_dev_matches(entry_dev: u64, root_dev: u64) -> bool {
     entry_dev == root_dev
 }
 
+/// Returns the current user's canonicalized home directory, if available.
+pub fn current_home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| {
+        let h = d.home_dir().to_path_buf();
+        dunce::canonicalize(&h).unwrap_or(h)
+    })
+}
+
+/// Hard non-overridable system path prefixes shared between absolute OS checks and repo mirrors.
+pub const OS_SYSTEM_DENY_PREFIXES: &[&str] = &[
+    "/etc/sudoers.d",
+    "/etc/ssl/private",
+    "/etc/pki/tls/private",
+    "/etc/NetworkManager/system-connections",
+    "/etc/wireguard",
+    "/etc/openvpn",
+    "/etc/ipsec.d",
+    "/etc/credstore",
+    "/etc/credstore.encrypted",
+    "/etc/sssd",
+    "/etc/userdb",
+    "/etc/ppp",
+    "/etc/cups/ssl",
+    "/etc/polkit-1/localauthority",
+    "/etc/lvm/archive",
+    "/etc/lvm/backup",
+    "/etc/lvm/cache",
+    "/etc/lvm/devices",
+    "/etc/audit",
+    "/etc/sos/cleaner",
+    "/etc/.pwd.lock",
+    "/etc/machine-id",
+    "/root",
+];
+
+/// Hard non-overridable home-relative credential and browser path prefixes.
+pub const OS_HOME_DENY_PREFIXES: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".password-store",
+    ".pki",
+    ".mozilla",
+    ".local/share/keyrings",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/rclone",
+    ".config/op",
+    ".config/containers/auth.json",
+    ".config/skellycode",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/vivaldi",
+];
+
+/// Built-in noise directory names skipped during OS profile discovery (user `exclude` negation can opt back in).
+pub fn is_builtin_os_noise_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".venv"
+            | "__pycache__"
+            | ".skellycode"
+            | "vendor"
+            | "thirdparty"
+            | "third_party"
+            | "Cache"
+            | "cache"
+            | "GPUCache"
+            | "Code Cache"
+            | "CachedData"
+            | "IndexedDB"
+            | "Local Storage"
+            | "Session Storage"
+            | "Service Worker"
+            | "blob_storage"
+            | "Crashpad"
+            | "logs"
+            | "workspaceStorage"
+            | "globalStorage"
+    )
+}
+
+/// Built-in generated noise filenames skipped during OS profile discovery.
+pub fn is_builtin_os_noise_file(name: &str) -> bool {
+    matches!(name, "mimeinfo.cache")
+}
+
 fn normalize_posix_trim(path: &Path) -> String {
     let norm = normalize_path_key(path);
     if norm == "/" {
@@ -337,72 +449,29 @@ fn matches_exact_or_dir_prefix(path: &str, prefix: &str) -> bool {
 
 /// Hard non-overridable denylist for sensitive Linux OS and user credential/browser paths.
 pub fn is_os_sensitive_abs(abs_path: &Path, home: &Path) -> bool {
-    const SYSTEM_DENY: &[&str] = &[
-        "/etc/sudoers.d",
-        "/etc/ssl/private",
-        "/etc/pki/tls/private",
-        "/etc/NetworkManager/system-connections",
-        "/etc/wireguard",
-        "/etc/openvpn",
-        "/etc/ipsec.d",
-        "/etc/credstore",
-        "/etc/credstore.encrypted",
-        "/etc/sssd",
-        "/etc/userdb",
-        "/etc/ppp",
-        "/etc/cups/ssl",
-        "/etc/polkit-1/localauthority",
-        "/etc/lvm/archive",
-        "/etc/lvm/backup",
-        "/etc/lvm/cache",
-        "/etc/lvm/devices",
-        "/etc/audit",
-        "/etc/sos/cleaner",
-        "/etc/.pwd.lock",
-        "/etc/machine-id",
-        "/root",
-    ];
-    const HOME_DENY: &[&str] = &[
-        ".ssh",
-        ".gnupg",
-        ".password-store",
-        ".pki",
-        ".mozilla",
-        ".local/share/keyrings",
-        ".config/gh",
-        ".config/gcloud",
-        ".config/rclone",
-        ".config/op",
-        ".config/containers/auth.json",
-        ".config/skellycode",
-        ".config/chromium",
-        ".config/BraveSoftware",
-        ".config/vivaldi",
-    ];
-
-    let norm = normalize_posix_trim(abs_path);
-    if SYSTEM_DENY
+    let norm = normalize_posix_trim(abs_path).to_ascii_lowercase();
+    if OS_SYSTEM_DENY_PREFIXES
         .iter()
-        .any(|p| matches_exact_or_dir_prefix(&norm, p))
+        .any(|p| matches_exact_or_dir_prefix(&norm, &p.to_ascii_lowercase()))
     {
         return true;
     }
 
-    let home_norm = normalize_posix_trim(home);
+    let home_norm = normalize_posix_trim(home).to_ascii_lowercase();
     if !home_norm.is_empty()
         && let Some(rel) = norm
             .strip_prefix(&home_norm)
             .and_then(|r| r.strip_prefix('/'))
     {
-        if HOME_DENY
+        if OS_HOME_DENY_PREFIXES
             .iter()
-            .any(|p| matches_exact_or_dir_prefix(rel, p))
+            .any(|p| matches_exact_or_dir_prefix(rel, &p.to_ascii_lowercase()))
         {
             return true;
         }
         if let Some(cfg_rest) = rel.strip_prefix(".config/") {
             let first = cfg_rest.split('/').next().unwrap_or("");
-            if first.starts_with("Bitwarden") || first.starts_with("google-chrome") {
+            if first.starts_with("bitwarden") || first.starts_with("google-chrome") {
                 return true;
             }
         }
@@ -465,11 +534,12 @@ where
         profile.refresh.ttl_secs = Some(clamped);
     }
 
+    let canon_home = dunce::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     let mut validated_roots = Vec::with_capacity(profile.roots.len() + 1);
     let mut warnings = Vec::new();
 
     for root in &profile.roots {
-        let expanded = expand_tilde_only(&root.path, home)?;
+        let expanded = expand_tilde_only(&root.path, &canon_home)?;
         if let Ok(meta) = fs::symlink_metadata(&expanded)
             && meta.file_type().is_symlink()
         {
@@ -503,10 +573,10 @@ where
                 canon.display()
             );
         }
-        if is_forbidden_root_prefix(&canon, home) {
+        if is_forbidden_root_prefix(&canon, &canon_home) {
             bail!("forbidden profile root prefix: {}", canon.display());
         }
-        if is_os_sensitive_abs(&canon, home) {
+        if is_os_sensitive_abs(&canon, &canon_home) {
             bail!(
                 "refusing sensitive OS path as profile root: {}",
                 canon.display()
@@ -533,7 +603,7 @@ where
 
     let mut anchor_canon: Option<PathBuf> = None;
     if let Some(ref anchor_raw) = profile.anchor {
-        let expanded = expand_tilde_only(anchor_raw, home)?;
+        let expanded = expand_tilde_only(anchor_raw, &canon_home)?;
         if let Ok(meta) = fs::symlink_metadata(&expanded)
             && meta.file_type().is_symlink()
         {
@@ -552,10 +622,10 @@ where
                 canon.display()
             );
         }
-        if is_forbidden_root_prefix(&canon, home) {
+        if is_forbidden_root_prefix(&canon, &canon_home) {
             bail!("forbidden profile anchor prefix: {}", canon.display());
         }
-        if is_os_sensitive_abs(&canon, home) {
+        if is_os_sensitive_abs(&canon, &canon_home) {
             bail!(
                 "refusing sensitive OS path as profile anchor: {}",
                 canon.display()
@@ -656,10 +726,7 @@ pub fn load_profile(name: &str) -> Result<ValidatedProfile> {
         .with_context(|| format!("profile {} is not valid UTF-8", path.display()))?;
     let doc: OsProfile = toml::from_str(&raw)
         .with_context(|| format!("failed parsing profile TOML {}", path.display()))?;
-    let home = directories::BaseDirs::new()
-        .context("failed to determine user home directory")?
-        .home_dir()
-        .to_path_buf();
+    let home = current_home_dir().context("failed to determine user home directory")?;
     validate_profile_doc(
         name,
         doc,
@@ -908,10 +975,20 @@ mod tests {
         assert_eq!(fs_class_from_magic(CONFIGFS_MAGIC), FsClass::Pseudo);
         assert_eq!(fs_class_from_magic(FUSE_CTL_SUPER_MAGIC), FsClass::Pseudo);
         assert_eq!(fs_class_from_magic(AUTOFS_SUPER_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(EFIVARFS_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(HUGETLBFS_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(MQUEUE_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(NSFS_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(PIPEFS_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(SOCKFS_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(SELINUX_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(SMACK_MAGIC), FsClass::Pseudo);
+        assert_eq!(fs_class_from_magic(APPARMOR_MAGIC), FsClass::Pseudo);
 
         assert_eq!(fs_class_from_magic(TMPFS_MAGIC), FsClass::Volatile);
 
         assert_eq!(fs_class_from_magic(NFS_SUPER_MAGIC), FsClass::Network);
+        assert_eq!(fs_class_from_magic(NFSD_MAGIC), FsClass::Network);
         assert_eq!(fs_class_from_magic(SMB_SUPER_MAGIC), FsClass::Network);
         assert_eq!(fs_class_from_magic(CIFS_SUPER_MAGIC), FsClass::Network);
         assert_eq!(fs_class_from_magic(SMB2_SUPER_MAGIC), FsClass::Network);

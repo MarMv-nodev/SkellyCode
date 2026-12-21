@@ -1,9 +1,10 @@
-use skellycode_core::{Confidence, SymbolCandidate};
+use skellycode_core::{Confidence, SymbolCandidate, read_to_string_bounded_no_follow};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CargoDepRaw {
@@ -405,14 +406,19 @@ impl RepoResolutionContextInner {
         let (mut js_aliases, mut js_packages, mut js_package_manifests) =
             (Vec::new(), HashMap::new(), HashMap::new());
 
-        for (rel, _, _) in files {
+        for (rel, lang, _) in files {
+            // Never open symlink metadata stubs as resolution manifests.
+            if lang == "symlink_ref" {
+                continue;
+            }
             let fname = rel.rsplit('/').next().unwrap_or(rel.as_str());
             let dir = parent_dir(rel);
             match fname {
                 "Cargo.toml" => {
-                    if let Some(tbl) = fs::read_to_string(root.join(rel))
-                        .ok()
-                        .and_then(|c| toml::from_str::<toml::Table>(&c).ok())
+                    if let Some(tbl) =
+                        read_to_string_bounded_no_follow(&root.join(rel), MAX_MANIFEST_BYTES)
+                            .ok()
+                            .and_then(|c| toml::from_str::<toml::Table>(&c).ok())
                     {
                         for cand in ["src/lib.rs", "src/main.rs"] {
                             let p = if dir.is_empty() {
@@ -472,9 +478,10 @@ impl RepoResolutionContextInner {
                     }
                 }
                 "package.json" => {
-                    if let Some(val) = fs::read_to_string(root.join(rel))
-                        .ok()
-                        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                    if let Some(val) =
+                        read_to_string_bounded_no_follow(&root.join(rel), MAX_MANIFEST_BYTES)
+                            .ok()
+                            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
                         && let Some(name) = val.get("name").and_then(|v| v.as_str())
                     {
                         js_package_manifests.insert(name.into(), rel.clone());
@@ -497,9 +504,13 @@ impl RepoResolutionContextInner {
                     }
                 }
                 "tsconfig.json" | "jsconfig.json" => {
-                    if let Some(val) = fs::read_to_string(root.join(rel)).ok().and_then(|c| {
-                        serde_json::from_str::<serde_json::Value>(&strip_jsonc(&c)).ok()
-                    }) {
+                    if let Some(val) =
+                        read_to_string_bounded_no_follow(&root.join(rel), MAX_MANIFEST_BYTES)
+                            .ok()
+                            .and_then(|c| {
+                                serde_json::from_str::<serde_json::Value>(&strip_jsonc(&c)).ok()
+                            })
+                    {
                         let base = val
                             .get("compilerOptions")
                             .and_then(|c| c.get("baseUrl"))
@@ -534,7 +545,7 @@ impl RepoResolutionContextInner {
         }
         let mut go_modules: Vec<(String, String)> = Vec::new();
         for rel in go_mods {
-            if let Ok(t) = fs::read_to_string(root.join(rel))
+            if let Ok(t) = read_to_string_bounded_no_follow(&root.join(rel), MAX_MANIFEST_BYTES)
                 && let Some(m) = t.lines().find_map(|l| {
                     l.trim()
                         .strip_prefix("module ")
@@ -546,7 +557,10 @@ impl RepoResolutionContextInner {
             }
         }
         if go_modules.is_empty()
-            && let Ok(t) = fs::read_to_string(root.join("go.mod"))
+            && root != Path::new("/")
+            && file_lang.get("go.mod").map(String::as_str) != Some("symlink_ref")
+            && let Ok(t) =
+                read_to_string_bounded_no_follow(&root.join("go.mod"), MAX_MANIFEST_BYTES)
             && let Some(m) = t.lines().find_map(|l| {
                 l.trim()
                     .strip_prefix("module ")
@@ -1579,5 +1593,23 @@ mod tests {
         assert_eq!(ctx.resolve_abs_ref("/etc/../../usr/bin/mytool"), None);
         assert_eq!(ctx.resolve_abs_ref("/usr/bin/missing"), None);
         assert_eq!(ctx.resolve_abs_ref("/"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_skips_symlink_ref_manifests_and_missing_root_go_mod() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside_pkg.json");
+        std::fs::write(&outside, r#"{"name":"leaked_pkg","main":"index.js"}"#).unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("package.json")).unwrap();
+        let files = vec![(
+            "package.json".to_string(),
+            "symlink_ref".to_string(),
+            "root".to_string(),
+        )];
+        let ctx = RepoResolutionContext::build(&root, &files, &[]);
+        assert!(ctx.resolve_npm_dep("leaked_pkg").is_none());
     }
 }

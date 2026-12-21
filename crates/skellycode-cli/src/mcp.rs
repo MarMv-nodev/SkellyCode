@@ -156,6 +156,7 @@ fn resolve_mcp_root(
 }
 
 impl SkellyCodeMcp {
+    #[cfg(test)]
     pub fn with_policy(default_root: Option<PathBuf>, allowed_roots: Vec<PathBuf>) -> Self {
         Self::with_policy_and_cache(
             default_root,
@@ -372,14 +373,85 @@ impl ServerHandler for SkellyCodeMcp {
     }
 }
 
-pub async fn serve_stdio(default_root: Option<PathBuf>, allowed_roots: Vec<PathBuf>) -> Result<()> {
+pub async fn serve_stdio_with_profiles(
+    default_root: Option<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
+    profile_names: Vec<String>,
+) -> Result<()> {
     let canon_roots = canonicalize_allowed_roots(&allowed_roots)?;
-    SkellyCodeMcp::with_policy(default_root, canon_roots)
+    let profiles = validate_mcp_profiles(&canon_roots, &profile_names)?;
+    for p in &profiles {
+        let anchor = p
+            .anchor
+            .as_ref()
+            .map(|a| a.display().to_string())
+            .unwrap_or_default();
+        let roots_list = p
+            .roots
+            .iter()
+            .map(|r| r.canon_path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "skellycode mcp: OS profile '{}' enabled for anchor '{anchor}' (read-only roots: {roots_list})",
+            p.name
+        );
+    }
+    let cache = Arc::new(RepoSessionCache::with_profiles(profiles));
+    SkellyCodeMcp::with_policy_and_cache(default_root, canon_roots, cache)
         .serve(stdio())
         .await?
         .waiting()
         .await?;
     Ok(())
+}
+
+pub fn validate_mcp_profiles(
+    canon_allowed_roots: &[PathBuf],
+    profile_names: &[String],
+) -> Result<Vec<skellycode_core::ValidatedProfile>> {
+    if profile_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    if canon_allowed_roots.is_empty() {
+        bail!(
+            "--profile in MCP requires at least one explicit --allowed-root containing the profile anchor"
+        );
+    }
+    let mut loaded = Vec::with_capacity(profile_names.len());
+    let mut seen_names = std::collections::HashSet::new();
+    for name in profile_names {
+        if !seen_names.insert(name.clone()) {
+            continue;
+        }
+        let prof = skellycode_core::load_profile(name)?;
+        let Some(ref anchor) = prof.anchor else {
+            bail!("OS profile '{name}' cannot be enabled in MCP without an explicit `anchor` path");
+        };
+        if !canon_allowed_roots.iter().any(|r| anchor.starts_with(r)) {
+            bail!(
+                "OS profile '{name}' anchor '{}' is outside the server's --allowed-root entries",
+                anchor.display()
+            );
+        }
+        loaded.push(prof);
+    }
+    for i in 0..loaded.len() {
+        for j in (i + 1)..loaded.len() {
+            let a = loaded[i].anchor.as_ref().unwrap();
+            let b = loaded[j].anchor.as_ref().unwrap();
+            if a == b || a.starts_with(b) || b.starts_with(a) {
+                bail!(
+                    "overlapping OS profile anchors in MCP: '{}' ({}) and '{}' ({})",
+                    loaded[i].name,
+                    a.display(),
+                    loaded[j].name,
+                    b.display()
+                );
+            }
+        }
+    }
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -566,6 +638,103 @@ mod tests {
                 .expect("properties object");
             for p in expected_props {
                 assert!(props.contains_key(*p), "tool {tool} missing parameter {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_profile_validation_fails_closed_and_allowed_roots_stay_strict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        let canon_allowed = canonicalize_allowed_roots(std::slice::from_ref(&allowed)).unwrap();
+
+        // Empty --allowed-root rejected when --profile is requested
+        assert!(validate_mcp_profiles(&[], &["os".to_string()]).is_err());
+
+        // Missing/invalid profile fails startup (never silently ignored)
+        assert!(
+            validate_mcp_profiles(&canon_allowed, &["does_not_exist_xyz".to_string()]).is_err()
+        );
+
+        // Profile root (/etc) is still rejected by effective_root
+        #[cfg(unix)]
+        {
+            let mcp = SkellyCodeMcp::with_policy(None, canon_allowed);
+            assert!(mcp.effective_root(Some("/etc")).is_err());
+        }
+
+        // Full anchor validation cases on Linux
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("test-mcp-profile-tmp");
+            fs::create_dir_all(&base).unwrap();
+            let tdir = tempfile::tempdir_in(dunce::canonicalize(&base).unwrap()).unwrap();
+            let cfg = tdir.path().join("cfg");
+            let profs = cfg.join("profiles");
+            let allowed_a = tdir.path().join("allowed_a");
+            let anchor_a = allowed_a.join("os_repo");
+            let anchor_b = anchor_a.join("nested");
+            let outside_anchor = tdir.path().join("outside_anchor");
+            for d in [&profs, &anchor_b, &outside_anchor] {
+                fs::create_dir_all(d).unwrap();
+            }
+            let write_prof = |name: &str, body: &str| {
+                let p = profs.join(format!("{name}.toml"));
+                fs::write(&p, body).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            };
+            write_prof(
+                "okp",
+                &format!(
+                    "version = 1\nanchor = \"{}\"\n[[root]]\npath = \"{}\"\n",
+                    anchor_a.display(),
+                    anchor_a.display()
+                ),
+            );
+            write_prof(
+                "noanchor",
+                &format!("version = 1\n[[root]]\npath = \"{}\"\n", anchor_a.display()),
+            );
+            write_prof(
+                "outsidep",
+                &format!(
+                    "version = 1\nanchor = \"{}\"\n[[root]]\npath = \"{}\"\n",
+                    outside_anchor.display(),
+                    outside_anchor.display()
+                ),
+            );
+            write_prof(
+                "nestedp",
+                &format!(
+                    "version = 1\nanchor = \"{}\"\n[[root]]\npath = \"{}\"\n",
+                    anchor_b.display(),
+                    anchor_b.display()
+                ),
+            );
+
+            let _env_guard = crate::ops::tests::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("SKELLYCODE_CONFIG_DIR");
+            unsafe {
+                std::env::set_var("SKELLYCODE_CONFIG_DIR", &cfg);
+            }
+            let roots_a = canonicalize_allowed_roots(std::slice::from_ref(&allowed_a)).unwrap();
+            assert!(validate_mcp_profiles(&roots_a, &["okp".into()]).is_ok());
+            assert!(validate_mcp_profiles(&roots_a, &["noanchor".into()]).is_err());
+            assert!(validate_mcp_profiles(&roots_a, &["outsidep".into()]).is_err());
+            assert!(validate_mcp_profiles(&roots_a, &["okp".into(), "nestedp".into()]).is_err());
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var("SKELLYCODE_CONFIG_DIR", v),
+                    None => std::env::remove_var("SKELLYCODE_CONFIG_DIR"),
+                }
             }
         }
     }
