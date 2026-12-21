@@ -30,6 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SHEBANG_FILE_BYTES: u64 = 256 * 1024;
+#[cfg(unix)]
 const SHEBANG_PREFIX_BYTES: usize = 256;
 const STREAMING_CHUNK_SIZE: usize = 4000;
 pub const PARSER_VERSION: &str = "12";
