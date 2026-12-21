@@ -4,6 +4,7 @@ pub mod fs_sec;
 pub mod identity;
 pub mod model;
 pub mod notes;
+pub mod profile;
 pub mod redact;
 pub mod sanitize;
 pub mod store;
@@ -20,14 +21,16 @@ pub use embeddings::{
 };
 pub use format::{format_overview_compact, format_search_compact, format_traverse_compact};
 pub use fs_sec::{
-    atomic_write, atomic_write_preserving_mode, atomic_write_private, create_dir_all_private,
-    ensure_private_owned_dir, harden_file_mode_private, harden_sqlite_permissions,
-    read_bounded_no_follow, read_to_string_bounded_no_follow,
+    atomic_write, atomic_write_preserving_mode, atomic_write_private, check_private_owned_file,
+    create_dir_all_private, ensure_private_owned_dir, harden_file_mode_private,
+    harden_sqlite_permissions, read_bounded_no_follow, read_prefix_no_follow,
+    read_to_string_bounded_no_follow,
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
-    detect_vfs_mode, git_command, is_code_workspace, normalize_path_key, resolve_project_identity,
-    resolve_project_identity_read_only, resolve_project_paths, strip_url_credentials,
+    detect_vfs_mode, git_command, is_code_workspace, normalize_path_key, profile_identity,
+    resolve_project_identity, resolve_project_identity_read_only, resolve_project_paths,
+    strip_url_credentials,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,
@@ -38,6 +41,15 @@ pub use notes::{
     ProjectConfig, annotations_fingerprint, load_annotations, load_effective_config,
     slug_for_target, write_annotation,
 };
+pub use profile::{
+    DiscoveryStats, FsClass, OsProfile, ProfileLimits, ProfileRoot, RefreshPolicy,
+    RefreshPolicyMode, ValidatedProfile, ValidatedRoot, entry_dev_matches, expand_tilde_only,
+    is_forbidden_root_prefix, is_os_sensitive_abs, list_profiles, load_profile,
+    preset_linux_desktop_toml, profile_path, profiles_dir, save_preset_profile,
+    validate_profile_doc, validate_profile_name,
+};
+#[cfg(target_os = "linux")]
+pub use profile::{fs_class_from_magic, fs_type_name, stat_path_fs};
 pub use redact::{redact_sensitive, redact_sensitive_cow};
 pub use sanitize::{
     UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, frame_untrusted_output, sanitize_inline_untrusted,
