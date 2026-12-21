@@ -9,6 +9,15 @@ use skellycode_core::{
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub use crate::os_parse::parse_symlink_ref;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbsRef {
+    pub path: String,
+    pub label: String,
+    pub kind: EdgeKind,
+}
+
 #[derive(Default)]
 pub struct ParsedConfig {
     pub nodes: Vec<NodeRecord>,
@@ -16,6 +25,7 @@ pub struct ParsedConfig {
     pub cargo_deps: Vec<CargoDepRaw>,
     pub npm_deps: Vec<(String, String)>,
     pub file_refs: Vec<(String, String)>,
+    pub abs_refs: Vec<AbsRef>,
 }
 
 struct LineIndex {
@@ -422,6 +432,12 @@ pub fn parse_config_file(
             }
         }
         ConfigLang::Json => {
+            let norm = rel_path.replace('\\', "/");
+            if norm.contains("gnome-shell/extensions/") && norm.ends_with("/metadata.json") {
+                return crate::os_parse::parse_gnome_ext_metadata(
+                    rel_path, source, file_hash, subsystem,
+                );
+            }
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(source)
                 && let Some(obj) = val.as_object()
             {
@@ -555,6 +571,21 @@ pub fn parse_config_file(
         ConfigLang::Proto => parse_proto(source, &mut out, &push_idl),
         ConfigLang::Thrift => parse_thrift(source, &mut out, &push_idl),
         ConfigLang::GraphQl => parse_graphql(source, &mut out, &push_idl),
+        ConfigLang::SystemdUnit
+        | ConfigLang::DesktopEntry
+        | ConfigLang::DbusService
+        | ConfigLang::KeyFile
+        | ConfigLang::DconfLocks
+        | ConfigLang::DconfProfile
+        | ConfigLang::ShellVars
+        | ConfigLang::Css
+        | ConfigLang::SysXml
+        | ConfigLang::UdevRules
+        | ConfigLang::SymlinkRef => {
+            return crate::os_parse::parse_os_config(
+                lang, rel_path, source, file_hash, subsystem, None,
+            );
+        }
     }
     out
 }
