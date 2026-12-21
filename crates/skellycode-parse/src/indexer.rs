@@ -138,6 +138,26 @@ pub fn is_sensitive_file(rel_path: &str) -> bool {
             | "appsettings.secrets.json"
             | "local.settings.json"
             | "terraform.tfvars"
+            | "shadow"
+            | "shadow-"
+            | "gshadow"
+            | "gshadow-"
+            | "sudoers"
+            | "crypttab"
+            | "opasswd"
+            | "chap-secrets"
+            | "pap-secrets"
+            | "ipsec.secrets"
+            | "wpa_supplicant.conf"
+            | "key3.db"
+            | "key4.db"
+            | "logins.json"
+            | "signons.sqlite"
+            | "cookies.sqlite"
+            | "cookies"
+            | "login data"
+            | "login data for account"
+            | "web data"
     ) {
         return true;
     }
@@ -170,6 +190,7 @@ pub fn is_sensitive_file(rel_path: &str) -> bool {
         ".tfstate",
         ".tfstate.backup",
         ".kubeconfig",
+        ".nmconnection",
     ]
     .iter()
     .any(|ext| fname.ends_with(ext))
@@ -183,6 +204,9 @@ pub fn is_sensitive_file(rel_path: &str) -> bool {
         || fname.starts_with("firebase-adminsdk"))
         && fname.ends_with(".json")
     {
+        return true;
+    }
+    if fname.starts_with("ssh_host_") && fname.ends_with("_key") {
         return true;
     }
     if norm.contains(".aws/credentials")
@@ -2473,5 +2497,75 @@ mod tests {
                 && e.dst_id == "sym:src/widget.rs#Canvas::new"
                 && e.kind == "calls"
         }));
+    }
+
+    #[test]
+    fn is_sensitive_file_blocks_os_credential_basenames() {
+        for blocked in [
+            "etc/shadow",
+            "etc/shadow-",
+            "etc/gshadow",
+            "etc/gshadow-",
+            "etc/sudoers",
+            "etc/crypttab",
+            "etc/security/opasswd",
+            "etc/ppp/chap-secrets",
+            "etc/ppp/pap-secrets",
+            "etc/ipsec.secrets",
+            "etc/wpa_supplicant/wpa_supplicant.conf",
+            "etc/NetworkManager/system-connections/home.nmconnection",
+            "etc/ssh/ssh_host_ed25519_key",
+            "etc/ssh/SSH_HOST_RSA_KEY",
+            "home/alice/.mozilla/firefox/key3.db",
+            "home/alice/.mozilla/firefox/key4.db",
+            "home/alice/.mozilla/firefox/logins.json",
+            "home/alice/.mozilla/firefox/signons.sqlite",
+            "home/alice/.mozilla/firefox/cookies.sqlite",
+            "home/alice/.config/chromium/Default/Cookies",
+            "home/alice/.config/chromium/Default/Login Data",
+            "home/alice/.config/chromium/Default/Login Data For Account",
+            "home/alice/.config/chromium/Default/Web Data",
+        ] {
+            assert!(
+                is_sensitive_file(blocked),
+                "expected sensitive path to be blocked: {blocked}"
+            );
+        }
+
+        // Public host keys and benign similarly-named files must remain allowed
+        assert!(!is_sensitive_file("etc/ssh/ssh_host_ed25519_key.pub"));
+        assert!(!is_sensitive_file("src/shadow.rs"));
+        assert!(!is_sensitive_file("etc/sudo.conf"));
+    }
+
+    #[test]
+    fn no_privilege_escalation_commands() {
+        let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let forbidden = [
+            concat!("Command::new(\"", "sudo", "\")"),
+            concat!("Command::new(\"", "pkexec", "\")"),
+            concat!("Command::new(\"", "systemctl", "\")"),
+        ];
+        fn walk(dir: &Path, forbidden: &[&str]) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n == "target") {
+                        continue;
+                    }
+                    walk(&p, forbidden);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    let text = fs::read_to_string(&p).unwrap();
+                    for pat in forbidden {
+                        assert!(
+                            !text.contains(pat),
+                            "forbidden privilege-escalation command `{pat}` found in {}",
+                            p.display()
+                        );
+                    }
+                }
+            }
+        }
+        walk(&crates_root, &forbidden);
     }
 }
