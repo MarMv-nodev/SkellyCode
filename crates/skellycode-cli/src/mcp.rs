@@ -658,9 +658,11 @@ mod tests {
         );
 
         // Profile root (/etc) is still rejected by effective_root
-        let mcp = SkellyCodeMcp::with_policy(None, canon_allowed);
         #[cfg(unix)]
-        assert!(mcp.effective_root(Some("/etc")).is_err());
+        {
+            let mcp = SkellyCodeMcp::with_policy(None, canon_allowed);
+            assert!(mcp.effective_root(Some("/etc")).is_err());
+        }
 
         // Full anchor validation cases on Linux
         #[cfg(target_os = "linux")]
