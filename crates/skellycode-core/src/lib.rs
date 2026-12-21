@@ -42,10 +42,11 @@ pub use notes::{
     slug_for_target, write_annotation,
 };
 pub use profile::{
-    DiscoveryStats, FsClass, OsProfile, ProfileLimits, ProfileRoot, RefreshPolicy,
-    RefreshPolicyMode, ValidatedProfile, ValidatedRoot, entry_dev_matches, expand_tilde_only,
-    is_forbidden_root_prefix, is_os_sensitive_abs, list_profiles, load_profile,
-    preset_linux_desktop_toml, profile_path, profiles_dir, save_preset_profile,
+    DiscoveryStats, FsClass, OS_HOME_DENY_PREFIXES, OS_SYSTEM_DENY_PREFIXES, OsProfile,
+    ProfileLimits, ProfileRoot, RefreshPolicy, RefreshPolicyMode, ValidatedProfile, ValidatedRoot,
+    current_home_dir, entry_dev_matches, expand_tilde_only, is_builtin_os_noise_dir,
+    is_builtin_os_noise_file, is_forbidden_root_prefix, is_os_sensitive_abs, list_profiles,
+    load_profile, preset_linux_desktop_toml, profile_path, profiles_dir, save_preset_profile,
     validate_profile_doc, validate_profile_name,
 };
 #[cfg(target_os = "linux")]

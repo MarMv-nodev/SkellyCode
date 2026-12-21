@@ -1,24 +1,26 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use notify_debouncer_mini::{
     DebounceEventResult, DebouncedEventBatch, Debouncer, new_debouncer,
     notify::{RecommendedWatcher, RecursiveMode},
 };
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    EdgeKind, LocalEmbedder, NodeKind, OverviewReport, ProjectConfig, ProjectIdentity,
-    ProjectPaths, ScaleTier, SkellyStore, TIER1_MAX_FILES, TraverseDirection, VfsMode,
-    annotations_fingerprint, create_dir_all_private, default_local_model_id,
-    format_overview_compact, format_search_compact, format_traverse_compact,
-    frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_annotations,
-    load_effective_config, redact_sensitive, resolve_embeddings_policy, resolve_local_model_id,
-    resolve_project_identity, resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted,
-    should_activate_embeddings, write_annotation,
+    DiscoveryStats, EdgeKind, LocalEmbedder, NodeKind, OverviewReport, ProjectConfig,
+    ProjectIdentity, ProjectPaths, RefreshPolicyMode, ScaleTier, SkellyStore, TIER1_MAX_FILES,
+    TraverseDirection, ValidatedProfile, VfsMode, annotations_fingerprint, create_dir_all_private,
+    default_local_model_id, format_overview_compact, format_search_compact,
+    format_traverse_compact, frame_untrusted_output, harden_file_mode_private, is_code_workspace,
+    load_annotations, load_effective_config, load_profile, profile_identity, redact_sensitive,
+    resolve_embeddings_policy, resolve_local_model_id, resolve_project_identity,
+    resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings,
+    write_annotation,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
     run_transient_analytics,
 };
-use skellycode_parse::{IndexStats, index_repository};
+use skellycode_parse::{IndexStats, PARSER_VERSION, index_os_profile, index_repository};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -108,12 +110,7 @@ pub fn resolve_root(root: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-fn refresh_opened_locked(
-    identity: &ProjectIdentity,
-    paths: &ProjectPaths,
-    store: &mut SkellyStore,
-) -> Result<IndexStats> {
-    let stats = index_repository(identity, paths, store)?;
+fn maybe_refresh_analytics(store: &mut SkellyStore, stats: &IndexStats) -> Result<()> {
     if stats.updated_files > 0 || stats.removed_files > 0 {
         let analytics_ready = store.get_meta("analytics_version")?.is_some();
         let changed_n = stats.updated_files + stats.removed_files;
@@ -137,7 +134,195 @@ fn refresh_opened_locked(
             }
         }
     }
+    Ok(())
+}
+
+fn refresh_opened_locked(
+    identity: &ProjectIdentity,
+    paths: &ProjectPaths,
+    store: &mut SkellyStore,
+) -> Result<IndexStats> {
+    let stats = index_repository(identity, paths, store)?;
+    maybe_refresh_analytics(store, &stats)?;
     Ok(stats)
+}
+
+fn refresh_mode_label(profile: &ValidatedProfile) -> String {
+    match profile.profile.refresh.mode {
+        RefreshPolicyMode::Manual => "manual".to_string(),
+        RefreshPolicyMode::Ttl => {
+            format!("ttl:{}s", profile.profile.refresh.ttl_secs.unwrap_or(3600))
+        }
+    }
+}
+
+fn write_profile_meta(
+    store: &mut SkellyStore,
+    profile: &ValidatedProfile,
+    stats: &IndexStats,
+) -> Result<()> {
+    let runs = store
+        .get_meta("profile_index_runs")?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+        + 1;
+    let roots_json: Vec<serde_json::Value> = profile
+        .roots
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "path": r.canon_path.to_string_lossy(),
+                "dev": r.dev,
+                "fs_type": r.fs_type,
+                "is_anchor": r.is_anchor,
+                "optional": r.optional,
+            })
+        })
+        .collect();
+    store.set_meta("profile_name", &profile.name)?;
+    store.set_meta("profile_fingerprint", &profile.fingerprint)?;
+    store.set_meta("profile_refresh", &refresh_mode_label(profile))?;
+    store.set_meta("profile_indexed_at", &Utc::now().to_rfc3339())?;
+    store.set_meta("profile_index_runs", &runs.to_string())?;
+    store.set_meta("profile_stats", &serde_json::to_string(&stats.skipped)?)?;
+    store.set_meta("profile_roots", &serde_json::to_string(&roots_json)?)?;
+    Ok(())
+}
+
+fn refresh_profile_locked(
+    profile: &ValidatedProfile,
+    identity: &ProjectIdentity,
+    paths: &ProjectPaths,
+    store: &mut SkellyStore,
+) -> Result<IndexStats> {
+    let stats = index_os_profile(profile, identity, paths, store)?;
+    maybe_refresh_analytics(store, &stats)?;
+    write_profile_meta(store, profile, &stats)?;
+    Ok(stats)
+}
+
+fn profile_db_parser_check(name: &str, store: &SkellyStore) -> Result<()> {
+    let ver = store.get_meta("parser_version")?;
+    if ver.as_deref() != Some(PARSER_VERSION) {
+        let got = ver.as_deref().unwrap_or("none");
+        bail!(
+            "OS profile '{name}' index uses parser v{got} (expected v{PARSER_VERSION}); run: skellycode index --profile {name}"
+        );
+    }
+    Ok(())
+}
+
+fn profile_overview_header_line(store: &SkellyStore, profile: &ValidatedProfile) -> String {
+    let indexed = store
+        .get_meta("profile_indexed_at")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unknown".into());
+    let sk: DiscoveryStats = store
+        .get_meta("profile_stats")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    format!(
+        "profile: {} | refresh={} | roots={} | indexed={} | skipped=sens:{},perm:{}f/{}d,excl:{},xdev:{},sym:{}\n",
+        sanitize_inline_untrusted(&profile.name),
+        refresh_mode_label(profile),
+        profile.roots.len(),
+        sanitize_inline_untrusted(&indexed),
+        sk.sensitive,
+        sk.permission_files,
+        sk.permission_dirs,
+        sk.excluded,
+        sk.xdev,
+        sk.symlinks
+    )
+}
+
+fn inject_profile_header(compact: String, header_line: &str) -> String {
+    if let Some(pos) = compact.find('\n') {
+        let mut out = String::with_capacity(compact.len() + header_line.len());
+        out.push_str(&compact[..=pos]);
+        out.push_str(header_line);
+        out.push_str(&compact[pos + 1..]);
+        out
+    } else {
+        format!("{compact}\n{header_line}")
+    }
+}
+
+fn profile_ttl_expired(store: &SkellyStore, ttl: Duration) -> bool {
+    let Some(raw) = store.get_meta("profile_indexed_at").ok().flatten() else {
+        return true;
+    };
+    let Ok(ts) = DateTime::parse_from_rfc3339(&raw) else {
+        return true;
+    };
+    let Ok(age) = Utc::now()
+        .signed_duration_since(ts.with_timezone(&Utc))
+        .to_std()
+    else {
+        return false;
+    };
+    age >= ttl
+}
+
+fn open_profile_store(
+    profile: &ValidatedProfile,
+    identity: &ProjectIdentity,
+    paths: &ProjectPaths,
+    read_only_manual: bool,
+) -> Result<SkellyStore> {
+    match profile.profile.refresh.mode {
+        RefreshPolicyMode::Manual => {
+            if !paths.db_path.exists() {
+                bail!(
+                    "OS profile '{}' is not indexed yet; run: skellycode index --profile {}",
+                    profile.name,
+                    profile.name
+                );
+            }
+            let store = if read_only_manual {
+                SkellyStore::open_read_only(&paths.db_path)?
+            } else {
+                SkellyStore::open(&paths.db_path)?
+            };
+            profile_db_parser_check(&profile.name, &store)?;
+            Ok(store)
+        }
+        RefreshPolicyMode::Ttl => {
+            let ttl = Duration::from_secs(profile.profile.refresh.ttl_secs.unwrap_or(3600));
+            let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+            let mut store = SkellyStore::open(&paths.db_path)?;
+            let needs_refresh = store.get_meta("parser_version")?.as_deref()
+                != Some(PARSER_VERSION)
+                || store.get_meta("profile_fingerprint")?.as_deref()
+                    != Some(profile.fingerprint.as_str())
+                || profile_ttl_expired(&store, ttl);
+            if needs_refresh {
+                refresh_profile_locked(profile, identity, paths, &mut store)?;
+            }
+            Ok(store)
+        }
+    }
+}
+
+fn open_profile_for_mode(
+    name: &str,
+    read_only_manual: bool,
+) -> Result<(ValidatedProfile, ProjectIdentity, ProjectPaths, SkellyStore)> {
+    let profile = load_profile(name)?;
+    let identity = profile_identity(&profile.name);
+    let paths = resolve_project_paths(&identity)?;
+    let store = open_profile_store(&profile, &identity, &paths, read_only_manual)?;
+    Ok((profile, identity, paths, store))
+}
+
+/// Strictly read-only profile open in `Manual` mode (never reindexes or writes).
+pub fn open_profile_for_read(
+    name: &str,
+) -> Result<(ValidatedProfile, ProjectIdentity, ProjectPaths, SkellyStore)> {
+    open_profile_for_mode(name, true)
 }
 
 pub fn open_and_refresh(
@@ -338,12 +523,22 @@ pub fn check_watcher_health(root: &Path) -> (bool, String) {
 
 const MAX_CACHED_REPOS: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    Watcher,
+    Poll2s,
+    Manual,
+    Ttl(Duration),
+}
+
 struct CachedRepo {
     identity: ProjectIdentity,
     paths: ProjectPaths,
     store: SkellyStore,
     watcher: Option<DirWatcher>,
     watcher_exceeded: bool,
+    refresh: RefreshMode,
+    profile: Option<ValidatedProfile>,
     last_fs_scan: Instant,
     last_data_ver: i64,
     last_ann_sig: String,
@@ -361,17 +556,84 @@ struct RepoSlot {
 /// Persistent warm session cache for long-lived MCP servers:
 /// keeps SQLite WAL, mmap, prepared statements, lazy `TransientGraph`, and `OverviewReport` hot,
 /// using kernel `inotify` (1 µs poll) to invalidate immediately with 0 ms staleness on any edit.
+/// OS profiles opt into `Manual` or `Ttl` refresh and never attach watchers or 2 s polling.
 /// Separates the short-lived map lock from per-repository locks so concurrent MCP calls across
 /// different repositories never block one another.
 #[derive(Default)]
 pub struct RepoSessionCache {
     repos: Mutex<HashMap<PathBuf, RepoSlot>>,
+    profile_anchors: Vec<(PathBuf, ValidatedProfile)>,
 }
 
 impl RepoSessionCache {
+    pub fn with_profiles(profiles: Vec<ValidatedProfile>) -> Self {
+        let mut anchors = Vec::new();
+        for p in profiles {
+            if let Some(a) = p.anchor.clone() {
+                anchors.push((a, p));
+            }
+        }
+        // Longest anchor prefix wins if nested (validated disjoint at MCP startup).
+        anchors.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+        Self {
+            repos: Mutex::new(HashMap::new()),
+            profile_anchors: anchors,
+        }
+    }
+
+    fn match_profile_for_root(&self, canon_input: &Path) -> Option<&ValidatedProfile> {
+        self.profile_anchors
+            .iter()
+            .find(|(anchor, _)| canon_input.starts_with(anchor))
+            .map(|(_, p)| p)
+    }
+
     fn get_or_open_repo(&self, root: Option<&Path>) -> Result<(Arc<Mutex<CachedRepo>>, bool)> {
         let raw_key = resolve_root(root)?;
         let canon_input = dunce::canonicalize(&raw_key).unwrap_or(raw_key);
+
+        if let Some(profile) = self.match_profile_for_root(&canon_input) {
+            let synth_key = PathBuf::from(format!("\0profile:{}", profile.name));
+            {
+                let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = map.get_mut(&synth_key) {
+                    slot.last_used = Instant::now();
+                    return Ok((Arc::clone(&slot.repo), false));
+                }
+            }
+            let identity = profile_identity(&profile.name);
+            debug_assert_eq!(identity.vfs_mode, VfsMode::OsProfile);
+            let paths = resolve_project_paths(&identity)?;
+            let refresh = match profile.profile.refresh.mode {
+                RefreshPolicyMode::Manual => RefreshMode::Manual,
+                RefreshPolicyMode::Ttl => RefreshMode::Ttl(Duration::from_secs(
+                    profile.profile.refresh.ttl_secs.unwrap_or(3600),
+                )),
+            };
+            let store = open_profile_store(profile, &identity, &paths, true)?;
+            let last_data_ver = store.data_version().unwrap_or(0);
+            let last_ann_sig = annotations_fingerprint(&paths);
+            let cached_config = load_effective_config(&paths);
+            let now = Instant::now();
+            let opened = Arc::new(Mutex::new(CachedRepo {
+                identity,
+                paths,
+                store,
+                watcher: None,
+                watcher_exceeded: false,
+                refresh,
+                profile: Some(profile.clone()),
+                last_fs_scan: now,
+                last_data_ver,
+                last_ann_sig,
+                cached_config,
+                transient_graph: None,
+                in_degrees: None,
+                cached_overview: None,
+            }));
+            return Ok((self.insert_slot(synth_key, opened, now), true));
+        }
+
         {
             let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = map.get_mut(&canon_input) {
@@ -403,6 +665,11 @@ impl RepoSessionCache {
             None
         };
         let watcher_exceeded = watcher.is_none();
+        let refresh = if watcher.is_some() {
+            RefreshMode::Watcher
+        } else {
+            RefreshMode::Poll2s
+        };
         refresh_opened_locked(&identity, &paths, &mut store)?;
         let last_data_ver = store.data_version().unwrap_or(0);
         let last_ann_sig = annotations_fingerprint(&paths);
@@ -414,6 +681,8 @@ impl RepoSessionCache {
             store,
             watcher,
             watcher_exceeded,
+            refresh,
+            profile: None,
             last_fs_scan: now,
             last_data_ver,
             last_ann_sig,
@@ -423,9 +692,19 @@ impl RepoSessionCache {
             cached_overview: None,
         }));
 
+        let existing = self.insert_slot(wt_key, opened, now);
+        Ok((existing, true))
+    }
+
+    fn insert_slot(
+        &self,
+        key: PathBuf,
+        opened: Arc<Mutex<CachedRepo>>,
+        now: Instant,
+    ) -> Arc<Mutex<CachedRepo>> {
         let (existing_opt, evicted_opt) = {
             let mut map = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get_mut(&wt_key) {
+            if let Some(existing) = map.get_mut(&key) {
                 existing.last_used = Instant::now();
                 (Some(Arc::clone(&existing.repo)), None)
             } else {
@@ -440,7 +719,7 @@ impl RepoSessionCache {
                     None
                 };
                 map.insert(
-                    wt_key,
+                    key,
                     RepoSlot {
                         repo: Arc::clone(&opened),
                         last_used: now,
@@ -449,43 +728,104 @@ impl RepoSessionCache {
                 (None, evicted)
             }
         };
-        // Drop any evicted or duplicate handles outside the map lock.
         drop(evicted_opt);
         if let Some(existing) = existing_opt {
             drop(opened);
-            return Ok((existing, false));
+            existing
+        } else {
+            opened
         }
-        Ok((opened, true))
+    }
+
+    fn invalidate_caches(repo: &mut CachedRepo) {
+        repo.transient_graph = None;
+        repo.in_degrees = None;
+        repo.cached_overview = None;
+        repo.last_data_ver = repo.store.data_version().unwrap_or(0);
+        repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+        repo.cached_config = load_effective_config(&repo.paths);
     }
 
     fn ensure_fresh(repo: &mut CachedRepo) -> Result<()> {
-        let watch_limit = default_watch_limit();
-        let (fs_dirty, needs_rewatch) = match repo.watcher.as_ref() {
-            Some(w) => w.poll_dirty(),
-            None => (repo.last_fs_scan.elapsed() >= Duration::from_secs(2), false),
-        };
         let cur_dv = repo.store.data_version().unwrap_or(0);
         let cur_ann = annotations_fingerprint(&repo.paths);
         let db_or_ann_changed = cur_dv != repo.last_data_ver || cur_ann != repo.last_ann_sig;
-        if fs_dirty || db_or_ann_changed {
-            if needs_rewatch && !repo.watcher_exceeded {
-                repo.watcher =
-                    DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit).ok();
-                if repo.watcher.is_none() {
-                    repo.watcher_exceeded = true;
+
+        match repo.refresh {
+            RefreshMode::Manual => {
+                // Never scan filesystem or reindex in manual OS-profile mode; only drop in-memory caches when DB/notes change externally.
+                if db_or_ann_changed {
+                    Self::invalidate_caches(repo);
                 }
             }
-            let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
-            let stats = refresh_opened_locked(&repo.identity, &repo.paths, &mut repo.store)?;
-            repo.last_fs_scan = Instant::now();
-            if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
-                repo.transient_graph = None;
-                repo.in_degrees = None;
-                repo.cached_overview = None;
+            RefreshMode::Ttl(ttl) => {
+                if profile_ttl_expired(&repo.store, ttl) {
+                    if let Some(profile_name) = repo.profile.as_ref().map(|p| p.name.clone()) {
+                        let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
+                        // Re-check expiration under the lock and reload the profile from disk so root/mode/denylist edits are re-validated.
+                        let fresh_profile = load_profile(&profile_name)?;
+                        let needs = repo.store.get_meta("parser_version")?.as_deref()
+                            != Some(PARSER_VERSION)
+                            || repo.store.get_meta("profile_fingerprint")?.as_deref()
+                                != Some(fresh_profile.fingerprint.as_str())
+                            || profile_ttl_expired(&repo.store, ttl);
+                        if needs {
+                            let stats = refresh_profile_locked(
+                                &fresh_profile,
+                                &repo.identity,
+                                &repo.paths,
+                                &mut repo.store,
+                            )?;
+                            repo.profile = Some(fresh_profile);
+                            repo.last_fs_scan = Instant::now();
+                            if stats.updated_files > 0
+                                || stats.removed_files > 0
+                                || db_or_ann_changed
+                            {
+                                Self::invalidate_caches(repo);
+                            } else {
+                                repo.last_data_ver = repo.store.data_version().unwrap_or(0);
+                                repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+                            }
+                        } else if db_or_ann_changed {
+                            Self::invalidate_caches(repo);
+                        }
+                    }
+                } else if db_or_ann_changed {
+                    Self::invalidate_caches(repo);
+                }
             }
-            repo.last_data_ver = repo.store.data_version().unwrap_or(0);
-            repo.last_ann_sig = annotations_fingerprint(&repo.paths);
-            repo.cached_config = load_effective_config(&repo.paths);
+            RefreshMode::Watcher | RefreshMode::Poll2s => {
+                let watch_limit = default_watch_limit();
+                let (fs_dirty, needs_rewatch) = match repo.watcher.as_ref() {
+                    Some(w) => w.poll_dirty(),
+                    None => (repo.last_fs_scan.elapsed() >= Duration::from_secs(2), false),
+                };
+                if fs_dirty || db_or_ann_changed {
+                    if needs_rewatch
+                        && !repo.watcher_exceeded
+                        && repo.identity.vfs_mode == VfsMode::Standard
+                    {
+                        repo.watcher =
+                            DirWatcher::watch_tree(&repo.identity.worktree_root, watch_limit).ok();
+                        if repo.watcher.is_none() {
+                            repo.watcher_exceeded = true;
+                            repo.refresh = RefreshMode::Poll2s;
+                        }
+                    }
+                    let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
+                    let stats =
+                        refresh_opened_locked(&repo.identity, &repo.paths, &mut repo.store)?;
+                    repo.last_fs_scan = Instant::now();
+                    if stats.updated_files > 0 || stats.removed_files > 0 || db_or_ann_changed {
+                        Self::invalidate_caches(repo);
+                    } else {
+                        repo.last_data_ver = repo.store.data_version().unwrap_or(0);
+                        repo.last_ann_sig = annotations_fingerprint(&repo.paths);
+                        repo.cached_config = load_effective_config(&repo.paths);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -534,22 +874,33 @@ impl RepoSessionCache {
         invariants: &[String],
     ) -> Result<String> {
         self.with_cached_repo(root, |repo| {
-            let res = annotate_on(
-                &repo.identity,
-                &repo.paths,
-                &mut repo.store,
-                target_id,
-                summary,
-                tags,
-                invariants,
-            )?;
+            let res = if repo.identity.vfs_mode == VfsMode::OsProfile
+                && repo.refresh == RefreshMode::Manual
+            {
+                // Manual OS profile handles stay read-only for queries; open a short-lived writer only for annotate.
+                let mut writable = SkellyStore::open(&repo.paths.db_path)?;
+                annotate_on(
+                    &repo.identity,
+                    &repo.paths,
+                    &mut writable,
+                    target_id,
+                    summary,
+                    tags,
+                    invariants,
+                )?
+            } else {
+                annotate_on(
+                    &repo.identity,
+                    &repo.paths,
+                    &mut repo.store,
+                    target_id,
+                    summary,
+                    tags,
+                    invariants,
+                )?
+            };
             // Explicit invalidation: SQLite PRAGMA data_version does not increment on same-connection writes.
-            repo.transient_graph = None;
-            repo.in_degrees = None;
-            repo.cached_overview = None;
-            repo.last_data_ver = repo.store.data_version().unwrap_or(repo.last_data_ver);
-            repo.last_ann_sig = annotations_fingerprint(&repo.paths);
-            repo.cached_config = load_effective_config(&repo.paths);
+            Self::invalidate_caches(repo);
             Ok(res)
         })
     }
@@ -569,7 +920,17 @@ impl RepoSessionCache {
                 repo.cached_overview = Some((key, rep));
             }
             let rep = &repo.cached_overview.as_ref().unwrap().1;
-            fmt_or_json(rep, json, || format_overview_compact(rep, token_budget))
+            let profile_line = repo
+                .profile
+                .as_ref()
+                .map(|p| profile_overview_header_line(&repo.store, p));
+            fmt_or_json(rep, json, || {
+                let compact = format_overview_compact(rep, token_budget);
+                match profile_line {
+                    Some(ref line) => inject_profile_header(compact, line),
+                    None => compact,
+                }
+            })
         })
     }
 
@@ -609,6 +970,8 @@ impl RepoSessionCache {
         json: bool,
     ) -> Result<String> {
         self.with_cached_repo(root, |repo| {
+            let allow_sync = !(repo.identity.vfs_mode == VfsMode::OsProfile
+                && repo.refresh == RefreshMode::Manual);
             search_on_with_context(
                 &mut repo.store,
                 &repo.cached_config,
@@ -618,6 +981,7 @@ impl RepoSessionCache {
                 limit,
                 token_budget,
                 json,
+                allow_sync,
             )
         })
     }
@@ -679,7 +1043,17 @@ pub fn search_on(
     json: bool,
 ) -> Result<String> {
     let cfg = load_effective_config(paths);
-    search_on_with_context(store, &cfg, query, scope, kind, limit, token_budget, json)
+    search_on_with_context(
+        store,
+        &cfg,
+        query,
+        scope,
+        kind,
+        limit,
+        token_budget,
+        json,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -692,6 +1066,7 @@ fn search_on_with_context(
     limit: usize,
     token_budget: usize,
     json: bool,
+    allow_embedding_sync: bool,
 ) -> Result<String> {
     let kind_parsed = kind.and_then(NodeKind::parse);
     let bm25 = store.search(query, scope, kind_parsed, limit)?;
@@ -700,6 +1075,7 @@ fn search_on_with_context(
     let embeddings_policy = resolve_embeddings_policy(&cfg.embeddings);
     let policy_disabled = !should_activate_embeddings(&embeddings_policy, true);
     let hits = if allow_file_vectors
+        && allow_embedding_sync
         && !policy_disabled
         && let Some(model_id) = resolve_local_model_id(cfg.embeddings_model.as_deref())
     {
@@ -855,6 +1231,139 @@ pub fn run_index(root: Option<&Path>) -> Result<String> {
         s.elapsed_ms,
         paths.db_path.display()
     ))
+}
+
+pub fn run_index_profile(name: &str) -> Result<String> {
+    let profile = load_profile(name)?;
+    let identity = profile_identity(&profile.name);
+    let paths = resolve_project_paths(&identity)?;
+    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+    let mut store = SkellyStore::open(&paths.db_path)?;
+    let s = refresh_profile_locked(&profile, &identity, &paths, &mut store)?;
+    let sk = &s.skipped;
+    let warn_part = if profile.warnings.is_empty() {
+        String::new()
+    } else {
+        format!("\nwarnings: {}", profile.warnings.join("; "))
+    };
+    Ok(format!(
+        "INDEXED {} (os_profile, refresh={}) | {} files ({} updated, {} removed, {} cached) in {}ms\nskipped: sensitive={}, permission={}f/{}d, excluded={}, xdev={}, special={}, too_large={}, unclassified={}, symlinks={}\ndb: {}{warn_part}",
+        identity.project_id,
+        refresh_mode_label(&profile),
+        s.total_files,
+        s.updated_files,
+        s.removed_files,
+        s.skipped_unchanged,
+        s.elapsed_ms,
+        sk.sensitive,
+        sk.permission_files,
+        sk.permission_dirs,
+        sk.excluded,
+        sk.xdev,
+        sk.special,
+        sk.too_large,
+        sk.unclassified,
+        sk.symlinks,
+        paths.db_path.display()
+    ))
+}
+
+pub fn run_overview_profile(
+    name: &str,
+    max_dirs: usize,
+    outlines: bool,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
+    let (profile, id, _, store) = open_profile_for_read(name)?;
+    let report = store.overview(&id, max_dirs, outlines)?;
+    let line = profile_overview_header_line(&store, &profile);
+    fmt_or_json(&report, json, || {
+        inject_profile_header(format_overview_compact(&report, token_budget), &line)
+    })
+}
+
+pub fn run_search_profile(
+    name: &str,
+    query: &str,
+    scope: Option<&str>,
+    kind: Option<&str>,
+    limit: usize,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
+    let (profile, _, paths, mut store) = open_profile_for_read(name)?;
+    let cfg = load_effective_config(&paths);
+    let allow_sync = profile.profile.refresh.mode != RefreshPolicyMode::Manual;
+    search_on_with_context(
+        &mut store,
+        &cfg,
+        query,
+        scope,
+        kind,
+        limit,
+        token_budget,
+        json,
+        allow_sync,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors run_traverse flat CLI flag forwarding.
+pub fn run_traverse_profile(
+    name: &str,
+    entity: &str,
+    direction: &str,
+    edge_kinds: Option<&[String]>,
+    max_hops: u32,
+    limit: usize,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
+    let (_, _, _, store) = open_profile_for_read(name)?;
+    traverse_on(
+        &store,
+        entity,
+        direction,
+        edge_kinds,
+        max_hops,
+        limit,
+        token_budget,
+        json,
+    )
+}
+
+pub fn run_bridge_profile(
+    name: &str,
+    from_queries: &[String],
+    to_queries: &[String],
+    max_hops: usize,
+    max_paths: usize,
+    token_budget: usize,
+    json: bool,
+) -> Result<String> {
+    let (_, _, _, store) = open_profile_for_read(name)?;
+    bridge_on(
+        &store,
+        from_queries,
+        to_queries,
+        max_hops,
+        max_paths,
+        token_budget,
+        json,
+    )
+}
+
+pub fn run_annotate_profile(
+    name: &str,
+    target_id: &str,
+    summary: &str,
+    tags: &[String],
+    invariants: &[String],
+) -> Result<String> {
+    let (_, id, paths, mut store) = open_profile_for_mode(name, false)?;
+    annotate_on(
+        &id, &paths, &mut store, target_id, summary, tags, invariants,
+    )
 }
 
 pub fn run_overview(
@@ -1120,11 +1629,11 @@ pub fn run_hook_from_stdin(stdin_payload: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{fs, sync::Mutex};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn legacy_visual_config_is_ignored_and_never_generates_view_html() {
@@ -2097,6 +2606,123 @@ mod tests {
             std::env::remove_var("SKELLYCODE_CACHE_DIR");
             std::env::remove_var("SKELLYCODE_DATA_DIR");
             std::env::remove_var("SKELLYCODE_OFFLINE");
+        }
+    }
+
+    #[test]
+    fn manual_profile_cache_never_attaches_watcher_or_reindexes_on_db_change_or_elapsed_time() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-ops-profile-tmp");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(dunce::canonicalize(&base).unwrap()).unwrap();
+        let anchor = tmp.path().join("anchor_os");
+        let cfg = tmp.path().join("config");
+        let cache = tmp.path().join("cache");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&anchor).unwrap();
+        fs::write(anchor.join("demo.service"), "[Unit]\nDescription=Hi\n").unwrap();
+
+        unsafe {
+            std::env::set_var("SKELLYCODE_CONFIG_DIR", &cfg);
+            std::env::set_var("SKELLYCODE_CACHE_DIR", &cache);
+            std::env::set_var("SKELLYCODE_DATA_DIR", &data);
+        }
+
+        let dev = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(&anchor).unwrap().dev()
+            }
+            #[cfg(not(unix))]
+            {
+                1u64
+            }
+        };
+        let prof = skellycode_core::validate_profile_doc(
+            "opstest",
+            skellycode_core::OsProfile {
+                version: 1,
+                anchor: Some(anchor.to_string_lossy().into_owned()),
+                preset: None,
+                refresh: skellycode_core::RefreshPolicy::default(),
+                limits: skellycode_core::ProfileLimits::default(),
+                roots: vec![skellycode_core::ProfileRoot {
+                    path: anchor.to_string_lossy().into_owned(),
+                    exclude: Vec::new(),
+                    optional: false,
+                }],
+            },
+            &tmp.path().join("home"),
+            |_| Ok((dev, skellycode_core::FsClass::Local, "ext4".into())),
+            |p| p.is_dir(),
+        )
+        .unwrap();
+
+        let id = profile_identity(&prof.name);
+        let paths = resolve_project_paths(&id).unwrap();
+        let cache_sess = RepoSessionCache::with_profiles(vec![prof.clone()]);
+
+        // Unindexed manual profile returns actionable error (never indexes silently)
+        let err = cache_sess
+            .overview_cached(Some(&anchor), 30, false, 1500, false)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("skellycode index --profile opstest"),
+            "got: {err}"
+        );
+
+        // Explicitly index once
+        {
+            let mut store = SkellyStore::open(&paths.db_path).unwrap();
+            refresh_profile_locked(&prof, &id, &paths, &mut store).unwrap();
+            assert_eq!(
+                store.get_meta("profile_index_runs").unwrap().as_deref(),
+                Some("1")
+            );
+        }
+
+        // Open via MCP anchor routing: no watcher, manual mode
+        let ov = cache_sess
+            .overview_cached(Some(&anchor), 30, false, 1500, false)
+            .unwrap();
+        assert!(
+            ov.contains("profile: opstest | refresh=manual"),
+            "got:\n{ov}"
+        );
+
+        {
+            let map = cache_sess.repos.lock().unwrap();
+            let slot = map.values().next().unwrap();
+            let mut repo = slot.repo.lock().unwrap();
+            assert!(repo.watcher.is_none());
+            assert_eq!(repo.refresh, RefreshMode::Manual);
+            // Simulate > 2s elapsed + external DB write
+            repo.last_fs_scan = Instant::now() - Duration::from_secs(30);
+            let ext = SkellyStore::open(&paths.db_path).unwrap();
+            let mut ext_mut = ext;
+            ext_mut.set_meta("external_touch", "1").unwrap();
+            drop(ext_mut);
+            RepoSessionCache::ensure_fresh(&mut repo).unwrap();
+            assert_eq!(
+                repo.store
+                    .get_meta("profile_index_runs")
+                    .unwrap()
+                    .as_deref(),
+                Some("1"),
+                "manual mode must NEVER reindex on elapsed time or external DB write"
+            );
+        }
+
+        unsafe {
+            std::env::remove_var("SKELLYCODE_CONFIG_DIR");
+            std::env::remove_var("SKELLYCODE_CACHE_DIR");
+            std::env::remove_var("SKELLYCODE_DATA_DIR");
         }
     }
 }

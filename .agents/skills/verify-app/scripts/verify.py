@@ -26,6 +26,7 @@ ALL_FEATURES = (
     "models",
     "hook",
     "mcp",
+    "os-profile",
 )
 EXPECTED_MCP_TOOLS = [
     "skelly_annotate",
@@ -437,6 +438,137 @@ def check_mcp(binary: Path, repo: Path, env: dict[str, str]) -> str:
                 pass
 
 
+def check_os_profile(binary: Path, env: dict[str, str], base_tmp: Path) -> str:
+    if sys.platform != "linux":
+        return "skipped on non-Linux platform"
+    prof_root = base_tmp / "os_fixture"
+    etc_dir = prof_root / "etc"
+    sysd_dir = etc_dir / "systemd" / "system"
+    wants_dir = sysd_dir / "multi-user.target.wants"
+    apps_dir = prof_root / "apps"
+    bin_dir = prof_root / "bin"
+    anchor_dir = prof_root / "anchor"
+    cfg_dir = base_tmp / "config"
+    for d in (wants_dir, apps_dir, bin_dir, anchor_dir, cfg_dir / "profiles"):
+        d.mkdir(parents=True, exist_ok=True)
+    # Give the anchor its own `.git` boundary so upward discovery does not escape
+    # `--allowed-root <anchor_dir>` when verify.py places its tempdir under target/.
+    subprocess.run(
+        ["git", "init", "-q", str(anchor_dir)],
+        check=True,
+        env=clean_git_env(os.environ),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    script = bin_dir / "demo-tool"
+    script.write_text("#!/usr/bin/env python3\ndef main():\n    pass\n", encoding="utf-8")
+    os.chmod(script, 0o755)
+    (sysd_dir / "demo.service").write_text(
+        f"[Unit]\nDescription=Demo\n[Service]\nExecStart={script} --token=LEAK_PROBE_99\n[Install]\nWantedBy=multi-user.target\n",
+        encoding="utf-8",
+    )
+    os.symlink("../demo.service", wants_dir / "demo.service")
+    (etc_dir / "shadow").write_text("root:$6$SHADOW_PROBE_99:1\n", encoding="utf-8")
+    (apps_dir / "demo.desktop").write_text(
+        f"[Desktop Entry]\nName=Demo\nExec={script}\nStartupWMClass=demo-app\n",
+        encoding="utf-8",
+    )
+    prof_file = cfg_dir / "profiles" / "verifyos.toml"
+    prof_file.write_text(
+        f'version = 1\nanchor = "{anchor_dir}"\n\n[refresh]\nmode = "manual"\n\n'
+        f'[[root]]\npath = "{etc_dir}"\n\n[[root]]\npath = "{apps_dir}"\n\n[[root]]\npath = "{bin_dir}"\n',
+        encoding="utf-8",
+    )
+    os.chmod(prof_file, 0o600)
+    os_env = dict(env)
+    os_env["SKELLYCODE_CONFIG_DIR"] = str(cfg_dir)
+
+    chk = run_cli(binary, ["profile", "check", "verifyos"], os_env).stdout
+    assert "PROFILE 'verifyos' OK" in chk, f"unexpected profile check:\n{chk}"
+    idx = run_cli(binary, ["index", "--profile", "verifyos"], os_env).stdout
+    assert "INDEXED profile--verifyos" in idx and "sensitive=1" in idx, f"unexpected profile index:\n{idx}"
+    sr = run_cli(binary, ["search", "demo-app", "--profile", "verifyos"], os_env).stdout
+    assert "demo.desktop" in sr and "LEAK_PROBE_99" not in sr and "SHADOW_PROBE_99" not in sr, sr
+    tr = run_cli(
+        binary,
+        ["traverse", "chan:sys:systemd:system:demo.service", "--direction", "both", "--profile", "verifyos"],
+        os_env,
+    ).stdout
+    assert "multi-user.target.wants/demo.service" in tr, f"missing wants symlink edge:\n{tr}"
+    doc = run_cli(binary, ["doctor", "--profile", "verifyos"], os_env).stdout
+    assert "profile/verifyos refresh: manual" in doc, doc
+
+    # Live MCP --profile + --allowed-root check: anchor routes to profile; /etc stays blocked.
+    proc = subprocess.Popen(
+        [str(binary), "mcp", "--allowed-root", str(anchor_dir), "--profile", "verifyos"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=os_env,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        for msg in (
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "verify-os", "version": "1.0.0"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "skelly_search",
+                    "arguments": {"project_root": str(anchor_dir), "query": "demo-app"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "skelly_search",
+                    "arguments": {"project_root": "/etc", "query": "passwd"},
+                },
+            },
+        ):
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+        responses: dict[int, dict] = {}
+        deadline = time.monotonic() + 10.0
+        while len(responses) < 3 and time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            parsed = json.loads(line)
+            if "id" in parsed:
+                responses[parsed["id"]] = parsed
+        assert "demo.desktop" in json.dumps(responses.get(2, {})), f"anchor route failed: {responses.get(2)}"
+        assert "error" in responses.get(3, {}) or "outside" in json.dumps(responses.get(3, {})), (
+            f"/etc must stay blocked: {responses.get(3)}"
+        )
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    return "profile check+index+search+traverse+doctor+denylist+mcp ok"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SkellyCode runtime verification driver")
     group = parser.add_mutually_exclusive_group()
@@ -451,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     evidence_dir = resolve_private_evidence_dir()
     log_lines: list[str] = [f"binary={binary}"]
 
-    with tempfile.TemporaryDirectory(prefix="skellycode-verify-") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="skellycode-verify-", dir=str(REPO_ROOT / "target") if (REPO_ROOT / "target").is_dir() else None) as tmp_str:
         tmp = Path(tmp_str)
         cache_dir = tmp / "cache"
         data_dir = tmp / "data"
@@ -483,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
             "models": lambda: check_models(binary, env),
             "hook": lambda: check_hook(binary, repo, env),
             "mcp": lambda: check_mcp(binary, repo, env),
+            "os-profile": lambda: check_os_profile(binary, env, tmp),
         }
 
         failures = 0

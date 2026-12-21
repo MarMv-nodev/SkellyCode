@@ -7,8 +7,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use skellycode_core::{
     LocalEmbedder, base_data_dir, builtin_pinned_models, configured_local_model_id,
-    default_local_model_id, dir_size_bytes, is_offline_mode, models_cache_dir,
-    resolve_local_model_id,
+    default_local_model_id, dir_size_bytes, is_offline_mode, list_profiles, load_profile,
+    models_cache_dir, preset_linux_desktop_toml, resolve_local_model_id, save_preset_profile,
 };
 use std::{io::Read, path::PathBuf};
 
@@ -32,16 +32,39 @@ enum ModelsAction {
 }
 
 #[derive(Debug, Subcommand)]
-enum Commands {
-    /// Incrementally index a repository into the local project-isolated SQLite graph.
-    Index {
+enum ProfileAction {
+    /// Create a user-owned OS profile TOML from a preset (0600, never overwrites).
+    Init {
+        name: String,
+        #[arg(long, default_value = "linux-desktop")]
+        preset: String,
         #[arg(long)]
-        root: Option<PathBuf>,
+        anchor: Option<String>,
+        /// Print the template to stdout instead of writing to disk.
+        #[arg(long)]
+        print: bool,
     },
-    /// Show an adaptive-scale compact architectural atlas of the project.
-    Overview {
-        #[arg(long)]
+    /// List configured OS profile names.
+    List,
+    /// Validate an OS profile and display effective roots (strictly read-only).
+    Check { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Incrementally index a repository (or a declared Linux OS profile) into the local SQLite graph.
+    Index {
+        #[arg(long, conflicts_with = "profile")]
         root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
+    },
+    /// Show an adaptive-scale compact architectural atlas of the project or OS profile.
+    Overview {
+        #[arg(long, conflicts_with = "profile")]
+        root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
         #[arg(long, default_value_t = 30)]
         max_dirs: usize,
         #[arg(long)]
@@ -54,8 +77,10 @@ enum Commands {
     /// Search symbols, files, config channels, and semantic domain notes.
     Search {
         query: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "profile")]
         root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
         #[arg(long)]
         scope: Option<String>,
         #[arg(long)]
@@ -70,8 +95,10 @@ enum Commands {
     /// Traverse incoming/outgoing graph edges from an entity with hub damping.
     Traverse {
         entity: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "profile")]
         root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
         #[arg(long, default_value = "both")]
         direction: String,
         #[arg(long = "edge-kind")]
@@ -91,8 +118,10 @@ enum Commands {
         from_queries: Vec<String>,
         #[arg(long = "to", required = true)]
         to_queries: Vec<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "profile")]
         root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
         #[arg(long, default_value_t = 5)]
         max_hops: usize,
         #[arg(long, default_value_t = 5)]
@@ -111,8 +140,15 @@ enum Commands {
         tags: Vec<String>,
         #[arg(long = "invariant")]
         invariants: Vec<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "profile")]
         root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
+    },
+    /// Manage declarative Linux OS configuration profiles (opt-in, read-only indexing).
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
     },
     /// Inspect or pre-download optional local CPU embedding models.
     Models {
@@ -126,6 +162,9 @@ enum Commands {
         /// Allowed workspace root directory (repeatable; also reads SKELLYCODE_ALLOWED_ROOTS).
         #[arg(long = "allowed-root")]
         allowed_roots: Vec<PathBuf>,
+        /// Opt-in OS profile to expose when project_root matches its anchor (repeatable; never read from env).
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
     },
     /// Silent lifecycle hook handler (reads Antigravity hook JSON on stdin).
     Hook,
@@ -152,10 +191,12 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Strictly read-only diagnostics of binary, SQLite WAL, filesystem safety, and harnesses.
+    /// Strictly read-only diagnostics of binary, SQLite WAL, filesystem safety, OS profiles, and harnesses.
     Doctor {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "profile")]
         root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "root")]
+        profile: Option<String>,
     },
 }
 
@@ -168,30 +209,49 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Commands::Index { root } => println!("{}", ops::run_index(root.as_deref())?),
+        Commands::Index { root, profile } => {
+            if let Some(name) = profile {
+                println!("{}", ops::run_index_profile(&name)?);
+            } else {
+                println!("{}", ops::run_index(root.as_deref())?);
+            }
+        }
         Commands::Overview {
             root,
+            profile,
             max_dirs,
             outlines,
             token_budget,
             json,
         } => {
-            print!(
-                "{}",
+            let out = if let Some(name) = profile {
+                ops::run_overview_profile(&name, max_dirs, outlines, token_budget, json)?
+            } else {
                 ops::run_overview(root.as_deref(), max_dirs, outlines, token_budget, json)?
-            );
+            };
+            print!("{out}");
         }
         Commands::Search {
             query,
             root,
+            profile,
             scope,
             kind,
             limit,
             token_budget,
             json,
         } => {
-            print!(
-                "{}",
+            let out = if let Some(name) = profile {
+                ops::run_search_profile(
+                    &name,
+                    &query,
+                    scope.as_deref(),
+                    kind.as_deref(),
+                    limit,
+                    token_budget,
+                    json,
+                )?
+            } else {
                 ops::run_search(
                     root.as_deref(),
                     &query,
@@ -199,13 +259,15 @@ fn main() -> Result<()> {
                     kind.as_deref(),
                     limit,
                     token_budget,
-                    json
+                    json,
                 )?
-            );
+            };
+            print!("{out}");
         }
         Commands::Traverse {
             entity,
             root,
+            profile,
             direction,
             edge_kinds,
             max_hops,
@@ -214,8 +276,18 @@ fn main() -> Result<()> {
             json,
         } => {
             let edges = (!edge_kinds.is_empty()).then_some(edge_kinds.as_slice());
-            print!(
-                "{}",
+            let out = if let Some(name) = profile {
+                ops::run_traverse_profile(
+                    &name,
+                    &entity,
+                    &direction,
+                    edges,
+                    max_hops,
+                    limit,
+                    token_budget,
+                    json,
+                )?
+            } else {
                 ops::run_traverse(
                     root.as_deref(),
                     &entity,
@@ -224,21 +296,32 @@ fn main() -> Result<()> {
                     max_hops,
                     limit,
                     token_budget,
-                    json
+                    json,
                 )?
-            );
+            };
+            print!("{out}");
         }
         Commands::Bridge {
             from_queries,
             to_queries,
             root,
+            profile,
             max_hops,
             max_paths,
             token_budget,
             json,
         } => {
-            print!(
-                "{}",
+            let out = if let Some(name) = profile {
+                ops::run_bridge_profile(
+                    &name,
+                    &from_queries,
+                    &to_queries,
+                    max_hops,
+                    max_paths,
+                    token_budget,
+                    json,
+                )?
+            } else {
                 ops::run_bridge(
                     root.as_deref(),
                     &from_queries,
@@ -246,9 +329,10 @@ fn main() -> Result<()> {
                     max_hops,
                     max_paths,
                     token_budget,
-                    json
+                    json,
                 )?
-            );
+            };
+            print!("{out}");
         }
         Commands::Annotate {
             target_id,
@@ -256,12 +340,79 @@ fn main() -> Result<()> {
             tags,
             invariants,
             root,
+            profile,
         } => {
-            println!(
-                "{}",
+            let out = if let Some(name) = profile {
+                ops::run_annotate_profile(&name, &target_id, &summary, &tags, &invariants)?
+            } else {
                 ops::run_annotate(root.as_deref(), &target_id, &summary, &tags, &invariants)?
-            );
+            };
+            println!("{out}");
         }
+        Commands::Profile { action } => match action {
+            ProfileAction::Init {
+                name,
+                preset,
+                anchor,
+                print,
+            } => {
+                if print {
+                    skellycode_core::validate_profile_name(&name)?;
+                    if preset != "linux-desktop" {
+                        anyhow::bail!(
+                            "unknown OS profile preset '{preset}' (supported: linux-desktop)"
+                        );
+                    }
+                    print!("{}", preset_linux_desktop_toml(anchor.as_deref()));
+                } else {
+                    let path = save_preset_profile(&name, &preset, anchor.as_deref())?;
+                    println!(
+                        "CREATED profile '{name}' (0600, preset={preset}): {}\nnext: skellycode profile check {name} && skellycode index --profile {name}",
+                        path.display()
+                    );
+                }
+            }
+            ProfileAction::List => {
+                let names = list_profiles()?;
+                if names.is_empty() {
+                    println!("No OS profiles found.");
+                } else {
+                    for n in names {
+                        println!("{n}");
+                    }
+                }
+            }
+            ProfileAction::Check { name } => {
+                let p = load_profile(&name)?;
+                let mode = match p.profile.refresh.mode {
+                    skellycode_core::RefreshPolicyMode::Manual => "manual".to_string(),
+                    skellycode_core::RefreshPolicyMode::Ttl => {
+                        format!("ttl:{}s", p.profile.refresh.ttl_secs.unwrap_or(3600))
+                    }
+                };
+                println!(
+                    "PROFILE '{}' OK (v{}, refresh={mode}, fingerprint={})",
+                    p.name,
+                    p.profile.version,
+                    &p.fingerprint[..16]
+                );
+                if let Some(ref a) = p.anchor {
+                    println!("anchor: {}", a.display());
+                }
+                for r in &p.roots {
+                    let tag = if r.is_anchor { " [anchor]" } else { "" };
+                    println!(
+                        "  root: {} (fs={}, dev={}{tag})",
+                        r.canon_path.display(),
+                        r.fs_type,
+                        r.dev
+                    );
+                }
+                for w in &p.warnings {
+                    println!("  warn: {w}");
+                }
+            }
+        },
         Commands::Models { action } => match action {
             ModelsAction::Status => {
                 let dir = models_cache_dir()?;
@@ -314,13 +465,18 @@ fn main() -> Result<()> {
         Commands::Mcp {
             root,
             mut allowed_roots,
+            profiles,
         } => {
             if let Some(env_roots) = std::env::var_os("SKELLYCODE_ALLOWED_ROOTS") {
                 allowed_roots.extend(
                     std::env::split_paths(&env_roots).filter(|p| !p.as_os_str().is_empty()),
                 );
             }
-            run_async(mcp::serve_stdio(root, allowed_roots))?;
+            run_async(mcp::serve_stdio_with_profiles(
+                root,
+                allowed_roots,
+                profiles,
+            ))?;
         }
         Commands::Hook => {
             let mut buf = String::new();
@@ -370,7 +526,12 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Doctor { root } => println!("{}", doctor::run_doctor(root.as_deref())?),
+        Commands::Doctor { root, profile } => {
+            println!(
+                "{}",
+                doctor::run_doctor_with_profile(root.as_deref(), profile.as_deref())?
+            )
+        }
     }
     Ok(())
 }

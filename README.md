@@ -44,7 +44,7 @@ flowchart TD
 | Path | Responsibility |
 | :--- | :--- |
 | [`crates/skellycode-core`](crates/skellycode-core) | Zero-subprocess Git identity + Git sparse-checkout detection (`GitSparseCheckout`), SQLite WAL+FTS5+Trigram store (schema v7), `ScaleTier` policy enum (`tier1`/`tier2`/`tier3`), tokenizer, 2-stage secret redaction, Unicode IDPI sanitizer + Spotlighting, owner-only `0700`/`0600` FS security helpers, local domain annotations (`~/.local/share/skellycode/`), and pure-Rust static embeddings (`F32`/`F16` safetensors, `vectors.q8` `int8`/binary index, RRF). |
-| [`crates/skellycode-parse`](crates/skellycode-parse) | Iterative Tree-sitter polyglot parser (17 languages + build systems + IDL contracts + shaders, parser v11), workspace/ESM/JSONC/multi-`go.mod`/IDL resolver with cached resolution context, Git-driven sparse-checkout discovery, `.skellyignore` + symlink containment + pre-read sensitive denylist, and true 2-pass streaming incremental indexer. |
+| [`crates/skellycode-parse`](crates/skellycode-parse) | Iterative Tree-sitter polyglot parser (17 languages + build systems + IDL contracts + shaders + Linux OS configs, parser v12), workspace/ESM/JSONC/multi-`go.mod`/IDL resolver with cached resolution context, Git-driven sparse-checkout discovery, `.skellyignore` + symlink containment + pre-read sensitive denylist, and true 2-pass streaming incremental indexer. |
 | [`crates/skellycode-graph`](crates/skellycode-graph) | Pure flat-CSR graph engine (zero `petgraph`), PageRank/$k$-core analytics, and hub-damped cross-subsystem `bridge` with production-first anchor resolution. |
 | [`crates/skellycode-cli`](crates/skellycode-cli) | Unified CLI, sandboxed stdio MCP server (5 static tools), per-repo `RepoSessionCache` with cross-platform `notify` debounced watcher, `std::fs::File::lock()` lifecycle hooks, transactional 9-harness `setup`/`--auto`/`restore`/`uninstall`, and read-only `doctor`. |
 | [`benchmarks/`](benchmarks) | Reproducible Control-vs-Treatment A/B evaluation harness (`ab_harness.py`), 3 declarative suites (`swebench_multilingual`, `featurebench`, `large_repos`), and offline unit tests. |
@@ -78,6 +78,31 @@ cargo build --release -p skellycode-cli
 | Bounded graph traversal | `skellycode traverse <entity>` | `skelly_traverse` |
 | Cross-subsystem bridge | `skellycode bridge --from A --to B` | `skelly_bridge` |
 | Hash-anchored domain note | `skellycode annotate <id> --summary "..." --tag t` | `skelly_annotate` |
+
+### Opt-in Linux OS Profile (`VfsMode::OsProfile`)
+
+Navigate declarative Linux system & user configuration (systemd units/drop-ins/symlinks, `.desktop`, D-Bus services/policies, `dconf` keyfiles/locks/profiles, `mimeapps.list`, `sysctl`, `udev`, Polkit actions/rules, GSettings schemas, CSS, GNOME extension metadata, and executable shebang scripts) across an explicit multi-root allowlist **without** watching `/etc` or `/usr`, running `sudo`, or falling back to 2 s rescans:
+
+```bash
+# 1. Create a user-owned profile (0600, never overwrites) and inspect resolved roots
+skellycode profile init os --preset linux-desktop --anchor ~/Dev/OS
+skellycode profile check os
+
+# 2. Explicitly index (refresh defaults to manual; optional ttl_secs in [300, 86400])
+skellycode index --profile os
+
+# 3. Read-only CLI navigation & diagnostics (never reindexes in manual mode)
+skellycode overview --profile os
+skellycode search "wayland-sessions" --profile os
+skellycode traverse "chan:sys:systemd:system:gdm.service" --direction both --profile os
+skellycode doctor --profile os
+
+# 4. Explicit MCP opt-in (5 static tools unchanged; anchor MUST be inside --allowed-root)
+skellycode mcp --allowed-root ~/Dev/OS --profile os
+```
+
+- **Hard safety boundaries:** Profiles live outside repos under `~/.config/skellycode/profiles/<name>.toml` (owner-only, `O_NOFOLLOW`, `deny_unknown_fields`). SkellyCode never follows symlinks (records targets lexically via `readlink`), never crosses `st_dev` per root, rejects pseudo/volatile/network/FUSE filesystems, enforces a non-overridable OS credential/browser denylist before opening any file, skips `PermissionDenied` cleanly, and never writes into indexed roots.
+- **Not indexed by design:** Live runtime state (`systemctl status`, `journalctl`, `dconf` binary DB, `rpm`), ELF binaries, and `gresource` bundles. **Do not share** profile caches (`~/.cache/skellycode/projects/profile--<name>/`) as they summarize local machine configuration.
 
 ### Optional Local Semantic Embeddings (`SkellyEmbed`)
 

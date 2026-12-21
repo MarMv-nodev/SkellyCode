@@ -1971,6 +1971,19 @@ impl SkellyStore {
             .map_err(Into::into)
     }
 
+    /// Returns `(file_path, ext_dst_id)` pairs for unresolved `ext:bin:` / `ext:path:` absolute refs.
+    pub fn files_with_external_abs_refs(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT n.path, e.dst_id
+             FROM edges e
+             INNER JOIN nodes n ON n.id = e.src_id
+             WHERE (e.dst_id LIKE 'ext:bin:%' OR e.dst_id LIKE 'ext:path:%') AND n.kind = 'file'",
+        )?;
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     /// Returns distinct file paths that directly import any file in `paths`.
     pub fn direct_importers_of(&self, paths: &[String]) -> Result<Vec<String>> {
         if paths.is_empty() {

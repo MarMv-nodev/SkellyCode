@@ -104,8 +104,146 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
     }
 }
 
-/// Strictly read-only diagnostic check: NEVER mutates files, configs, or permissions.
-pub fn run_doctor(root: Option<&Path>) -> Result<String> {
+fn check_profile_read_only(name: &str, out: &mut Vec<String>) {
+    let path = match skellycode_core::profile_path(name) {
+        Ok(p) => p,
+        Err(e) => {
+            out.push(format!("[FAIL] profile/{name}: invalid name ({e})"));
+            return;
+        }
+    };
+    let prof = match skellycode_core::load_profile(name) {
+        Ok(p) => p,
+        Err(e) => {
+            out.push(format!("[FAIL] profile/{name}: {e}"));
+            return;
+        }
+    };
+    let anchor_str = prof
+        .anchor
+        .as_ref()
+        .map(|a| format!(", anchor={}", a.display()))
+        .unwrap_or_default();
+    out.push(format!(
+        "[OK]   profile/{name}: {} (private owner ok, v{}{anchor_str})",
+        path.display(),
+        prof.profile.version
+    ));
+    let mut fs_summary: Vec<String> = prof
+        .roots
+        .iter()
+        .map(|r| format!("{}={}:{}", r.canon_path.display(), r.fs_type, r.dev))
+        .collect();
+    fs_summary.truncate(6);
+    let extra_roots = prof.roots.len().saturating_sub(fs_summary.len());
+    let suffix = if extra_roots > 0 {
+        format!(" (+{extra_roots} more)")
+    } else {
+        String::new()
+    };
+    out.push(format!(
+        "[OK]   profile/{name} roots: {} active, {} missing warning(s) [{}{suffix}]",
+        prof.roots.len(),
+        prof.warnings.len(),
+        fs_summary.join(", ")
+    ));
+    let refresh_desc = match prof.profile.refresh.mode {
+        skellycode_core::RefreshPolicyMode::Manual => {
+            "manual (no watcher, no periodic rescan)".to_string()
+        }
+        skellycode_core::RefreshPolicyMode::Ttl => {
+            format!(
+                "ttl:{}s (no watcher)",
+                prof.profile.refresh.ttl_secs.unwrap_or(3600)
+            )
+        }
+    };
+    out.push(format!("[OK]   profile/{name} refresh: {refresh_desc}"));
+
+    let id = skellycode_core::profile_identity(&prof.name);
+    if let Ok(paths) = resolve_project_paths(&id) {
+        if paths.db_path.exists() {
+            match SkellyStore::open_read_only(&paths.db_path) {
+                Ok(s) => {
+                    let fcount = s.file_count().unwrap_or(0);
+                    let tier = skellycode_core::ScaleTier::from_file_count(fcount);
+                    let pv = s
+                        .get_meta("parser_version")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "?".into());
+                    let indexed_at = s
+                        .get_meta("profile_indexed_at")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "unknown".into());
+                    let runs = s
+                        .get_meta("profile_index_runs")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "0".into());
+                    let db_bytes = fs::metadata(&paths.db_path).map(|m| m.len()).unwrap_or(0);
+                    let pv_ok = pv == skellycode_parse::PARSER_VERSION;
+                    let fp_db = s.get_meta("profile_fingerprint").ok().flatten();
+                    let fp_ok = fp_db.as_deref() == Some(prof.fingerprint.as_str());
+                    let tag = if !pv_ok {
+                        "[FAIL]"
+                    } else if !fp_ok {
+                        "[WARN]"
+                    } else {
+                        "[OK]  "
+                    };
+                    let drift_note = if !pv_ok {
+                        format!(" (stale parser, expected v{}; run `skellycode index --profile {name}`)", skellycode_parse::PARSER_VERSION)
+                    } else if !fp_ok {
+                        format!(" (profile config changed; run `skellycode index --profile {name}`)")
+                    } else {
+                        String::new()
+                    };
+                    out.push(format!(
+                        "{tag} profile/{name} index: {fcount} files, {}, parser v{pv}, indexed={indexed_at}, runs={runs}, db={:.2} MB{drift_note}",
+                        tier.as_str(),
+                        db_bytes as f64 / (1024.0 * 1024.0)
+                    ));
+                    if let Some(raw_stats) = s.get_meta("profile_stats").ok().flatten()
+                        && let Ok(sk) =
+                            serde_json::from_str::<skellycode_core::DiscoveryStats>(&raw_stats)
+                    {
+                        out.push(format!(
+                            "[INFO] profile/{name} skipped: sensitive={} permission={}f/{}d excluded={} xdev={} pseudo={} special={} too_large={} unclassified={} symlinks={}",
+                            sk.sensitive,
+                            sk.permission_files,
+                            sk.permission_dirs,
+                            sk.excluded,
+                            sk.xdev,
+                            sk.pseudo,
+                            sk.special,
+                            sk.too_large,
+                            sk.unclassified,
+                            sk.symlinks
+                        ));
+                    }
+                }
+                Err(e) => out.push(format!(
+                    "[FAIL] profile/{name} index db unreadable ({e}); run `skellycode index --profile {name}`"
+                )),
+            }
+        } else {
+            out.push(format!(
+                "[INFO] profile/{name} index: not yet built; run `skellycode index --profile {name}`"
+            ));
+        }
+    }
+    if let Some(ref a) = prof.anchor {
+        out.push(format!(
+            "[INFO] profile/{name} mcp: opt-in with `skellycode mcp --allowed-root {} --profile {name}`",
+            a.display()
+        ));
+    }
+}
+
+/// Strictly read-only diagnostic check with optional OS profile inspection.
+pub fn run_doctor_with_profile(root: Option<&Path>, profile: Option<&str>) -> Result<String> {
     let mut out = vec![format!(
         "SKELLYCODE DOCTOR v{} (read-only)",
         env!("CARGO_PKG_VERSION")
@@ -121,7 +259,9 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
         Err(e) => out.push(format!("[FAIL] cache dir: {e}")),
     }
 
-    if let Ok(target) = ops::resolve_root(root) {
+    if let Some(name) = profile {
+        check_profile_read_only(name, &mut out);
+    } else if let Ok(target) = ops::resolve_root(root) {
         if !is_code_workspace(&target) {
             out.push(format!(
                 "[INFO] workspace: {} is not a code project (SkellyCode stays silent)",
@@ -169,6 +309,14 @@ pub fn run_doctor(root: Option<&Path>) -> Result<String> {
                     ));
                 }
             }
+        }
+    }
+
+    if profile.is_none()
+        && let Ok(names) = skellycode_core::list_profiles()
+    {
+        for name in names {
+            check_profile_read_only(&name, &mut out);
         }
     }
 
@@ -235,5 +383,12 @@ mod tests {
             "got: {}",
             check_harness(&cont)
         );
+    }
+
+    #[test]
+    fn doctor_reports_missing_profile_read_only() {
+        let mut out = Vec::new();
+        check_profile_read_only("nonexistent_profile_xyz", &mut out);
+        assert!(out.len() == 1 && out[0].starts_with("[FAIL] profile/nonexistent_profile_xyz"));
     }
 }

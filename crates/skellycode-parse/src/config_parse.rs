@@ -229,6 +229,17 @@ pub fn parse_config_file(
     file_hash: &str,
     subsystem: &str,
 ) -> ParsedConfig {
+    parse_config_file_with_home(lang, rel_path, source, file_hash, subsystem, None)
+}
+
+pub fn parse_config_file_with_home(
+    lang: ConfigLang,
+    rel_path: &str,
+    source: &str,
+    file_hash: &str,
+    subsystem: &str,
+    home: Option<&str>,
+) -> ParsedConfig {
     let mut out = ParsedConfig::default();
     let file_id = format!("file:{rel_path}");
     let lines = LineIndex::new(source);
@@ -583,7 +594,7 @@ pub fn parse_config_file(
         | ConfigLang::UdevRules
         | ConfigLang::SymlinkRef => {
             return crate::os_parse::parse_os_config(
-                lang, rel_path, source, file_hash, subsystem, None,
+                lang, rel_path, source, file_hash, subsystem, home,
             );
         }
     }

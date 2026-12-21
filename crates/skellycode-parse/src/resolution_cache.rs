@@ -1,10 +1,11 @@
 use crate::resolver::RepoResolutionContextInner;
+use skellycode_core::read_bounded_no_follow;
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_CACHED_REPOS: usize = 8;
+const MAX_FINGERPRINT_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Returns `true` if `rel_path` is a manifest/config file whose contents are read
 /// by `RepoResolutionContextInner::build_uncached`.
@@ -18,7 +19,7 @@ fn is_resolution_manifest(rel_path: &str) -> bool {
 }
 
 fn hash_optional_file(hasher: &mut blake3::Hasher, abs_path: &Path) {
-    match fs::read(abs_path) {
+    match read_bounded_no_follow(abs_path, MAX_FINGERPRINT_MANIFEST_BYTES) {
         Ok(bytes) => {
             hasher.update(&[1u8]);
             hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -53,6 +54,7 @@ pub(crate) fn compute_structure_fingerprint(
     hasher.update(&(entries.len() as u64).to_le_bytes());
 
     let mut manifests: Vec<&str> = Vec::new();
+    let mut root_go_mod_is_symlink = false;
     for (rel, lang, sub) in &entries {
         hasher.update(rel.as_bytes());
         hasher.update(&[0u8]);
@@ -60,8 +62,12 @@ pub(crate) fn compute_structure_fingerprint(
         hasher.update(&[0u8]);
         hasher.update(sub.as_bytes());
         hasher.update(&[0u8]);
-        if is_resolution_manifest(rel) {
-            manifests.push(rel);
+        if *lang != "symlink_ref" {
+            if is_resolution_manifest(rel) {
+                manifests.push(rel);
+            }
+        } else if *rel == "go.mod" {
+            root_go_mod_is_symlink = true;
         }
     }
 
@@ -85,9 +91,8 @@ pub(crate) fn compute_structure_fingerprint(
         hash_optional_file(&mut hasher, &root.join(rel));
     }
 
-    // `RepoResolutionContextInner::build_uncached` falls back to `root.join("go.mod")`
-    // when no module directives were parsed from `go_mods`, so always include its bytes.
-    if !has_root_go_mod {
+    // Matches `RepoResolutionContextInner::build_uncached`: skip `/go.mod` fallback on OS profiles (`root == "/"`).
+    if !has_root_go_mod && root != Path::new("/") && !root_go_mod_is_symlink {
         hasher.update(b"root:go.mod\0");
         hash_optional_file(&mut hasher, &root.join("go.mod"));
     }
@@ -216,6 +221,7 @@ mod tests {
     use super::*;
     use crate::indexer::index_repository;
     use skellycode_core::{SkellyStore, resolve_project_identity, resolve_project_paths};
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 

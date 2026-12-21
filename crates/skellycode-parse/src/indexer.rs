@@ -1,26 +1,38 @@
-use crate::config_parse::parse_config_file;
-use crate::languages::{FileCategory, classify_file};
+use crate::config_parse::{AbsRef, parse_config_file_with_home, parse_symlink_ref};
+#[cfg(unix)]
+use crate::languages::shebang_lang;
+use crate::languages::{ClassifyMode, CodeLang, ConfigLang, FileCategory, classify_path};
 use crate::resolver::{CargoDepRaw, RepoResolutionContext};
 use crate::treesitter::parse_code_file;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
 use rayon::prelude::*;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, ProjectIdentity,
-    ProjectPaths, SkellyStore, SymbolCandidate, VfsMode, annotations_fingerprint,
-    cache_root_commit, is_test_entity, load_annotations, subsystem_of,
+    Confidence, DiscoveryStats, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
+    OS_HOME_DENY_PREFIXES, OS_SYSTEM_DENY_PREFIXES, ProjectIdentity, ProjectPaths, SkellyStore,
+    SymbolCandidate, ValidatedProfile, VfsMode, annotations_fingerprint, cache_root_commit,
+    current_home_dir, is_builtin_os_noise_dir, is_builtin_os_noise_file, is_os_sensitive_abs,
+    is_test_entity, load_annotations, normalize_path_key, redact_sensitive,
+    sanitize_untrusted_text, subsystem_of,
 };
+#[cfg(unix)]
+use skellycode_core::{entry_dev_matches, read_prefix_no_follow};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SHEBANG_FILE_BYTES: u64 = 256 * 1024;
+const SHEBANG_PREFIX_BYTES: usize = 256;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "11";
+pub const PARSER_VERSION: &str = "12";
 
 fn normalize_idl_token(raw: &str) -> String {
     raw.chars()
@@ -77,6 +89,14 @@ pub struct IndexStats {
     pub removed_files: usize,
     pub skipped_unchanged: usize,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub skipped: DiscoveryStats,
+}
+
+enum DiscoverySource<'a> {
+    Tree,
+    Vcs,
+    Profile(&'a ValidatedProfile),
 }
 
 struct DiscoveredFile {
@@ -85,6 +105,7 @@ struct DiscoveredFile {
     category: FileCategory,
     size_bytes: u64,
     mtime_secs: i64,
+    symlink_target: Option<String>,
 }
 struct ParsedBundle {
     file: FileRecord,
@@ -98,6 +119,118 @@ struct ParsedBundle {
     cargo_deps: Vec<CargoDepRaw>,
     npm_deps: Vec<(String, String)>,
     file_refs: Vec<(String, String)>,
+    abs_refs: Vec<AbsRef>,
+}
+
+fn is_permission_denied_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|ioe| ioe.kind() == ErrorKind::PermissionDenied)
+    })
+}
+
+fn probe_shebang_category(abs: &Path, meta: &fs::Metadata) -> Result<Option<FileCategory>, bool> {
+    if abs.extension().is_some() || meta.len() > MAX_SHEBANG_FILE_BYTES {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return Ok(None);
+        }
+        match read_prefix_no_follow(abs, SHEBANG_PREFIX_BYTES) {
+            Ok(pref) => Ok(shebang_lang(&pref).map(FileCategory::Code)),
+            Err(e) => Err(is_permission_denied_err(&e)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(None)
+    }
+}
+
+fn extract_polkit_js_edges(rel_path: &str, source: &str) -> (Vec<NodeRecord>, Vec<EdgeRecord>) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"action\.id\s*===?\s*["']([^"']+)["']"#).expect("polkit regex")
+    });
+    let file_id = format!("file:{rel_path}");
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for cap in re.captures_iter(source) {
+        let raw_id = cap[1].trim();
+        let bounded: String = raw_id.chars().take(1024).collect();
+        let action_id: String = sanitize_untrusted_text(&redact_sensitive(&bounded))
+            .chars()
+            .take(200)
+            .collect();
+        if action_id.is_empty() {
+            continue;
+        }
+        let chan_id = format!("chan:sys:polkit:{action_id}");
+        if seen.insert(chan_id.clone()) {
+            let mut n = NodeRecord::simple(
+                &chan_id,
+                NodeKind::DataChannel,
+                &action_id,
+                format!("channel/sys/polkit/{action_id}"),
+                "channel",
+                "",
+                0.85,
+                "channel/sys",
+            );
+            n.signature = format!("polkit action {action_id}")
+                .chars()
+                .take(120)
+                .collect();
+            nodes.push(n);
+            edges.push(EdgeRecord::new(
+                &file_id,
+                chan_id,
+                EdgeKind::Configures,
+                Confidence::HeuristicName,
+                "polkit rule",
+            ));
+        }
+    }
+    (nodes, edges)
+}
+
+fn push_abs_ref_edges(
+    edges: &mut Vec<EdgeRecord>,
+    file_id: &str,
+    abs_refs: &[AbsRef],
+    resolver: &RepoResolutionContext,
+) {
+    for aref in abs_refs {
+        let dst = if let Some(target_rel) = resolver.resolve_abs_ref(&aref.path) {
+            format!("file:{target_rel}")
+        } else {
+            let prefix = if aref.kind == EdgeKind::Calls {
+                "ext:bin:"
+            } else {
+                "ext:path:"
+            };
+            format!("{prefix}{}", aref.path)
+        };
+        edges.push(EdgeRecord::new(
+            file_id,
+            dst,
+            aref.kind,
+            Confidence::ResolvedAst,
+            &aref.label,
+        ));
+    }
+}
+
+#[derive(Default)]
+struct AtomicSkipCounters {
+    sensitive: AtomicUsize,
+    excluded: AtomicUsize,
 }
 
 /// Default pre-read denylist for sensitive credential/key files (executed BEFORE opening or reading bytes).
@@ -219,6 +352,32 @@ pub fn is_sensitive_file(rel_path: &str) -> bool {
     {
         return true;
     }
+    // Mirror the hard OS `/etc/` denylist for anchor repos that snapshot system directories.
+    // Skip `/root` because a repo-relative `root/` directory (e.g. `src/root/...`) is ordinary code.
+    if OS_SYSTEM_DENY_PREFIXES
+        .iter()
+        .filter(|p| **p != "/root")
+        .any(|p| {
+            let low = p.trim_start_matches('/').to_ascii_lowercase();
+            let dir_pat = format!("{low}/");
+            norm == low
+                || norm.starts_with(&dir_pat)
+                || norm.contains(&format!("/{dir_pat}"))
+                || norm.ends_with(&format!("/{low}"))
+        })
+    {
+        return true;
+    }
+    if OS_HOME_DENY_PREFIXES.iter().any(|p| {
+        let low = p.to_ascii_lowercase();
+        let dir_pat = format!("{low}/");
+        norm == low
+            || norm.starts_with(&dir_pat)
+            || norm.contains(&format!("/{dir_pat}"))
+            || norm.ends_with(&format!("/{low}"))
+    }) {
+        return true;
+    }
     false
 }
 
@@ -266,14 +425,6 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
             continue;
         }
         let is_go_mod = e.file_name() == "go.mod";
-        let category = if is_go_mod {
-            None
-        } else {
-            let Some(cat) = classify_file(&abs) else {
-                continue;
-            };
-            Some(cat)
-        };
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             continue;
         };
@@ -290,6 +441,17 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
                 continue;
             }
         }
+        let category = if is_go_mod {
+            None
+        } else {
+            match classify_path(&abs, ClassifyMode::Code) {
+                Some(cat) => Some(cat),
+                None => match probe_shebang_category(&abs, &meta) {
+                    Ok(Some(cat)) => Some(cat),
+                    _ => continue,
+                },
+            }
+        };
         if is_go_mod {
             go_mods.push(rel_path);
             continue;
@@ -306,16 +468,324 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
             category: category.unwrap(),
             size_bytes: meta.len(),
             mtime_secs,
+            symlink_target: None,
         });
     }
     (files, go_mods)
 }
 
+fn discover_files_profile(
+    profile: &ValidatedProfile,
+    home: &Path,
+) -> Result<(Vec<DiscoveredFile>, Vec<String>, DiscoveryStats)> {
+    let mut files = Vec::new();
+    let mut go_mods = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stats = DiscoveryStats::default();
+    let max_file_bytes = profile.profile.limits.max_file_bytes;
+
+    for root in &profile.roots {
+        let mut ig_builder = GitignoreBuilder::new(&root.canon_path);
+        for pat in &root.exclude {
+            ig_builder.add_line(None, pat).with_context(|| {
+                format!(
+                    "invalid exclude pattern '{pat}' for root '{}' in profile '{}'",
+                    root.raw_path, profile.name
+                )
+            })?;
+        }
+        let ig = Arc::new(ig_builder.build()?);
+        let counters = Arc::new(AtomicSkipCounters::default());
+        let counters_filter = Arc::clone(&counters);
+        let ig_filter = Arc::clone(&ig);
+        let home_filter = home.to_path_buf();
+        let root_path_filter = root.canon_path.clone();
+        let mut parent_ok_cache: HashMap<PathBuf, bool> = HashMap::new();
+
+        let walker = WalkBuilder::new(&root.canon_path)
+            .hidden(false)
+            .follow_links(false)
+            .same_file_system(true)
+            .git_ignore(root.is_anchor)
+            .git_global(false)
+            .git_exclude(root.is_anchor)
+            .add_custom_ignore_filename(".skellyignore")
+            .filter_entry(move |e| {
+                if e.depth() == 0 || e.path() == root_path_filter {
+                    return true;
+                }
+                let p = e.path();
+                // Hard non-overridable OS denylist executes BEFORE user exclude/negation.
+                if is_os_sensitive_abs(p, &home_filter) {
+                    counters_filter.sensitive.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                let matched = ig_filter.matched(p, is_dir);
+                if matched.is_ignore() {
+                    counters_filter.excluded.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                let name = e.file_name().to_string_lossy();
+                if !matched.is_whitelist() {
+                    if is_dir && is_builtin_os_noise_dir(name.as_ref()) {
+                        counters_filter.excluded.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    if !is_dir && is_builtin_os_noise_file(name.as_ref()) {
+                        counters_filter.excluded.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                }
+                true
+            })
+            .build();
+
+        for entry_res in walker {
+            let e = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if err
+                        .io_error()
+                        .is_some_and(|ioe| ioe.kind() == ErrorKind::PermissionDenied)
+                    {
+                        stats.permission_dirs += 1;
+                    }
+                    continue;
+                }
+            };
+            if e.depth() == 0 || e.file_type().is_some_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let abs = e.path().to_path_buf();
+            let sym_meta = match fs::symlink_metadata(&abs) {
+                Ok(m) => m,
+                Err(ioe) => {
+                    if ioe.kind() == ErrorKind::PermissionDenied {
+                        stats.permission_files += 1;
+                    }
+                    continue;
+                }
+            };
+            if sym_meta.file_type().is_dir() {
+                continue;
+            }
+
+            let key = normalize_path_key(&abs).trim_start_matches('/').to_string();
+            if key.is_empty() {
+                continue;
+            }
+
+            // Defense in depth: re-check both hard OS denylist and universal basename denylist before reading/linking.
+            if is_os_sensitive_abs(&abs, home) || is_sensitive_file(&key) {
+                stats.sensitive += 1;
+                continue;
+            }
+
+            if let Some(parent) = abs.parent() {
+                let ok = *parent_ok_cache
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| {
+                        dunce::canonicalize(parent).is_ok_and(|c| c.starts_with(&root.canon_path))
+                    });
+                if !ok {
+                    continue;
+                }
+            }
+
+            let mtime_secs = sym_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            if sym_meta.file_type().is_symlink() {
+                let target_pb = match fs::read_link(&abs) {
+                    Ok(t) => t,
+                    Err(ioe) => {
+                        if ioe.kind() == ErrorKind::PermissionDenied {
+                            stats.permission_files += 1;
+                        }
+                        continue;
+                    }
+                };
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let target_str = target_pb.to_string_lossy().into_owned();
+                let target_len = target_str.len() as u64;
+                stats.symlinks += 1;
+                files.push(DiscoveredFile {
+                    abs_path: abs,
+                    rel_path: key,
+                    category: FileCategory::Config(ConfigLang::SymlinkRef),
+                    size_bytes: target_len,
+                    mtime_secs,
+                    symlink_target: Some(target_str),
+                });
+                continue;
+            }
+
+            if !sym_meta.is_file() {
+                stats.special += 1;
+                continue;
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !entry_dev_matches(sym_meta.dev(), root.dev) {
+                    stats.xdev += 1;
+                    continue;
+                }
+            }
+
+            if sym_meta.len() > max_file_bytes {
+                stats.too_large += 1;
+                continue;
+            }
+
+            if root.is_anchor && e.file_name() == "go.mod" {
+                go_mods.push(key);
+                continue;
+            }
+
+            let category = match classify_path(&abs, ClassifyMode::Os) {
+                Some(cat) => cat,
+                None => match probe_shebang_category(&abs, &sym_meta) {
+                    Ok(Some(cat)) => cat,
+                    Ok(None) | Err(false) => {
+                        stats.unclassified += 1;
+                        continue;
+                    }
+                    Err(true) => {
+                        stats.permission_files += 1;
+                        continue;
+                    }
+                },
+            };
+
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            files.push(DiscoveredFile {
+                abs_path: abs,
+                rel_path: key,
+                category,
+                size_bytes: sym_meta.len(),
+                mtime_secs,
+                symlink_target: None,
+            });
+        }
+
+        stats.sensitive += counters.sensitive.load(Ordering::Relaxed);
+        stats.excluded += counters.excluded.load(Ordering::Relaxed);
+    }
+
+    let max_files = profile.profile.limits.max_files;
+    if files.len() > max_files {
+        let mut dir_counts: HashMap<String, usize> = HashMap::new();
+        for f in &files {
+            let dir = f
+                .rel_path
+                .rfind('/')
+                .map(|i| &f.rel_path[..i])
+                .unwrap_or("/");
+            *dir_counts.entry(dir.to_string()).or_default() += 1;
+        }
+        let mut top: Vec<(String, usize)> = dir_counts.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let summary = top
+            .into_iter()
+            .take(5)
+            .map(|(d, c)| format!("/{d} ({c})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "OS profile '{}' discovered {} files, exceeding limits.max_files ({max_files}); heaviest dirs: {summary}",
+            profile.name,
+            files.len()
+        );
+    }
+
+    Ok((files, go_mods, stats))
+}
+
 fn parse_one(
     df: &DiscoveredFile,
     existing: &HashMap<String, (String, u64, i64)>,
+    home: Option<&str>,
+    max_file_bytes: u64,
+    perm_errors: Option<&AtomicUsize>,
 ) -> Option<ParsedBundle> {
-    let bytes = skellycode_core::read_bounded_no_follow(&df.abs_path, MAX_FILE_BYTES).ok()?;
+    if let Some(ref target) = df.symlink_target {
+        let hash = blake3::hash(target.as_bytes()).to_hex()[..16].to_string();
+        if existing
+            .get(&df.rel_path)
+            .is_some_and(|(h, _, _)| h == &hash)
+        {
+            return None;
+        }
+        let subsystem = subsystem_of(&df.rel_path, false);
+        let file_id = format!("file:{}", df.rel_path);
+        let fname = df.rel_path.rsplit('/').next().unwrap_or(&df.rel_path);
+        let mut fnode = NodeRecord::simple(
+            &file_id,
+            NodeKind::File,
+            fname,
+            &df.rel_path,
+            "symlink_ref",
+            &hash,
+            0.5,
+            &subsystem,
+        );
+        fnode.end_line = 1;
+        let bounded_target: String = target.chars().take(1024).collect();
+        fnode.signature = format!(
+            "→ {}",
+            sanitize_untrusted_text(&redact_sensitive(&bounded_target))
+                .chars()
+                .take(118)
+                .collect::<String>()
+        );
+        let p = parse_symlink_ref(&df.rel_path, target, &hash, &subsystem);
+        let mut nodes = vec![fnode];
+        nodes.extend(p.nodes);
+        return Some(ParsedBundle {
+            file: FileRecord {
+                path: df.rel_path.clone(),
+                language: "symlink_ref".into(),
+                content_hash: hash,
+                size_bytes: df.size_bytes,
+                line_count: 1,
+                mtime_secs: df.mtime_secs,
+            },
+            subsystem,
+            nodes,
+            edges: p.edges,
+            raw_imports: Vec::new(),
+            raw_calls: Vec::new(),
+            raw_qualified_calls: Vec::new(),
+            raw_impls: Vec::new(),
+            cargo_deps: Vec::new(),
+            npm_deps: Vec::new(),
+            file_refs: Vec::new(),
+            abs_refs: p.abs_refs,
+        });
+    }
+
+    let bytes = match skellycode_core::read_bounded_no_follow(&df.abs_path, max_file_bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            if is_permission_denied_err(&e)
+                && let Some(c) = perm_errors
+            {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
     if bytes.iter().take(4096).any(|&b| b == 0) {
         return None;
     }
@@ -361,8 +831,10 @@ fn parse_one(
         mut cargo_deps,
         mut npm_deps,
         mut file_refs,
+        mut abs_refs,
     ) = (
         vec![fnode],
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -382,14 +854,24 @@ fn parse_one(
             raw_calls = p.raw_calls;
             raw_qualified_calls = p.raw_qualified_calls;
             raw_impls = p.raw_impls;
+            if cl == CodeLang::JavaScript
+                && df.rel_path.contains("polkit-1/rules.d/")
+                && df.rel_path.ends_with(".rules")
+            {
+                let (pk_nodes, pk_edges) = extract_polkit_js_edges(&df.rel_path, &source);
+                nodes.extend(pk_nodes);
+                edges.extend(pk_edges);
+            }
         }
         FileCategory::Config(cfg) => {
-            let p = parse_config_file(cfg, &df.rel_path, &source, &hash, &subsystem);
+            let p =
+                parse_config_file_with_home(cfg, &df.rel_path, &source, &hash, &subsystem, home);
             nodes.extend(p.nodes);
             edges.extend(p.edges);
             cargo_deps = p.cargo_deps;
             npm_deps = p.npm_deps;
             file_refs = p.file_refs;
+            abs_refs = p.abs_refs;
         }
     }
     Some(ParsedBundle {
@@ -411,6 +893,7 @@ fn parse_one(
         cargo_deps,
         npm_deps,
         file_refs,
+        abs_refs,
     })
 }
 
@@ -475,6 +958,7 @@ fn resolve_bundle(
             ));
         }
     }
+    push_abs_ref_edges(&mut edges, &file_id, &b.abs_refs, resolver);
     let mut resolved_targets: Vec<String> = Vec::new();
     let rust_aliases = if b.file.language == "rust" {
         crate::resolver::collect_rust_use_aliases(&b.raw_imports)
@@ -719,8 +1203,12 @@ fn push_checked_vcs_file(
         go_mods.push(rel_path);
         return;
     }
-    let Some(category) = classify_file(&abs) else {
-        return;
+    let category = match classify_path(&abs, ClassifyMode::Code) {
+        Some(cat) => cat,
+        None => match probe_shebang_category(&abs, &sym_meta) {
+            Ok(Some(cat)) => cat,
+            _ => return,
+        },
     };
     if sym_meta.len() > MAX_FILE_BYTES {
         return;
@@ -737,6 +1225,7 @@ fn push_checked_vcs_file(
         category,
         size_bytes: sym_meta.len(),
         mtime_secs,
+        symlink_target: None,
     });
 }
 
@@ -848,18 +1337,82 @@ pub fn index_repository(
     paths: &ProjectPaths,
     store: &mut SkellyStore,
 ) -> Result<IndexStats> {
+    let source = if identity.vfs_mode == VfsMode::Standard {
+        DiscoverySource::Tree
+    } else {
+        DiscoverySource::Vcs
+    };
+    index_with_source(identity, paths, store, source, None)
+}
+
+/// Indexes a validated multi-root Linux OS profile with strict root containment, no recursive watcher,
+/// symlink metadata recording (never following targets), and pre-read OS denylist enforcement.
+pub fn index_os_profile(
+    profile: &ValidatedProfile,
+    identity: &ProjectIdentity,
+    paths: &ProjectPaths,
+    store: &mut SkellyStore,
+) -> Result<IndexStats> {
+    let home = current_home_dir().unwrap_or_else(|| PathBuf::from("/nonexistent-home"));
+    index_os_profile_with_home(profile, identity, paths, store, &home)
+}
+
+/// Helper accepting an explicit `home` directory (used by `index_os_profile` and tests).
+fn index_os_profile_with_home(
+    profile: &ValidatedProfile,
+    identity: &ProjectIdentity,
+    paths: &ProjectPaths,
+    store: &mut SkellyStore,
+    home: &Path,
+) -> Result<IndexStats> {
+    let canon_home = dunce::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    index_with_source(
+        identity,
+        paths,
+        store,
+        DiscoverySource::Profile(profile),
+        Some(&canon_home),
+    )
+}
+
+fn index_with_source(
+    identity: &ProjectIdentity,
+    paths: &ProjectPaths,
+    store: &mut SkellyStore,
+    source: DiscoverySource<'_>,
+    home_override: Option<&Path>,
+) -> Result<IndexStats> {
     let started = Instant::now();
     let version_ok = store.get_meta("parser_version")?.as_deref() == Some(PARSER_VERSION);
+
+    let (max_file_bytes, home_str) = match source {
+        DiscoverySource::Profile(p) => (
+            p.profile.limits.max_file_bytes,
+            home_override.map(|h| h.to_string_lossy().into_owned()),
+        ),
+        DiscoverySource::Tree | DiscoverySource::Vcs => (MAX_FILE_BYTES, None),
+    };
+    let perm_read_errors = AtomicUsize::new(0);
+
+    // Discover BEFORE clearing the existing graph on parser_version mismatch so discovery errors never destroy a cached DB.
+    let (discovered, go_mods, vcs_deletions, mut skip_stats) = match source {
+        DiscoverySource::Profile(p) => {
+            let home = home_override.unwrap_or_else(|| Path::new("/nonexistent-home"));
+            let (f, gm, st) = discover_files_profile(p, home)?;
+            (f, gm, Vec::new(), st)
+        }
+        DiscoverySource::Vcs => {
+            let (f, gm, del) = discover_files_vcs(&identity.worktree_root);
+            (f, gm, del, DiscoveryStats::default())
+        }
+        DiscoverySource::Tree => {
+            let (f, gm) = discover_files(&identity.worktree_root);
+            (f, gm, Vec::new(), DiscoveryStats::default())
+        }
+    };
     if !version_ok {
         store.clear_indexed_graph()?;
     }
-
-    let (discovered, go_mods, vcs_deletions) = if identity.vfs_mode != VfsMode::Standard {
-        discover_files_vcs(&identity.worktree_root)
-    } else {
-        let (f, gm) = discover_files(&identity.worktree_root);
-        (f, gm, Vec::new())
-    };
     let existing = if version_ok {
         store.get_indexed_file_meta()?
     } else {
@@ -906,6 +1459,7 @@ pub fn index_repository(
             removed_files: 0,
             skipped_unchanged: total_files,
             elapsed_ms: started.elapsed().as_millis(),
+            skipped: skip_stats,
         });
     }
 
@@ -936,6 +1490,7 @@ pub fn index_repository(
             cargo_deps: Vec<CargoDepRaw>,
             npm_deps: Vec<(String, String)>,
             file_refs: Vec<(String, String)>,
+            abs_refs: Vec<AbsRef>,
             callables: Vec<(String, String)>,
         }
 
@@ -957,7 +1512,14 @@ pub fn index_repository(
                         .par_iter()
                         .enumerate()
                         .filter_map(|(i, df)| {
-                            parse_one(df, &empty_existing).map(|b| ((base_idx + i) as u32, b))
+                            parse_one(
+                                df,
+                                &empty_existing,
+                                home_str.as_deref(),
+                                max_file_bytes,
+                                Some(&perm_read_errors),
+                            )
+                            .map(|b| ((base_idx + i) as u32, b))
                         })
                         .collect()
                 })
@@ -966,7 +1528,14 @@ pub fn index_repository(
                     .iter()
                     .enumerate()
                     .filter_map(|(i, df)| {
-                        parse_one(df, &empty_existing).map(|b| ((base_idx + i) as u32, b))
+                        parse_one(
+                            df,
+                            &empty_existing,
+                            home_str.as_deref(),
+                            max_file_bytes,
+                            Some(&perm_read_errors),
+                        )
+                        .map(|b| ((base_idx + i) as u32, b))
                     })
                     .collect()
             };
@@ -1007,6 +1576,7 @@ pub fn index_repository(
                 if !b.cargo_deps.is_empty()
                     || !b.npm_deps.is_empty()
                     || !b.file_refs.is_empty()
+                    || !b.abs_refs.is_empty()
                     || !b.raw_imports.is_empty()
                     || !b.raw_calls.is_empty()
                     || !b.raw_qualified_calls.is_empty()
@@ -1023,6 +1593,7 @@ pub fn index_repository(
                         cargo_deps: b.cargo_deps,
                         npm_deps: b.npm_deps,
                         file_refs: b.file_refs,
+                        abs_refs: b.abs_refs,
                         callables,
                     });
                 }
@@ -1097,6 +1668,7 @@ pub fn index_repository(
                     ));
                 }
             }
+            push_abs_ref_edges(&mut edges, &file_id, &p.abs_refs, &resolver);
             let mut resolved_targets: Vec<String> = Vec::new();
             let rust_aliases = if lang == "rust" {
                 crate::resolver::collect_rust_use_aliases(&p.raw_imports)
@@ -1295,6 +1867,7 @@ pub fn index_repository(
             store.sync_annotations(&anns)?;
             store.set_meta("ann_sig", &ann_sig)?;
         }
+        skip_stats.permission_files += perm_read_errors.load(Ordering::Relaxed);
         let total_files = store.file_count()?;
         return Ok(IndexStats {
             total_files,
@@ -1302,6 +1875,7 @@ pub fn index_repository(
             removed_files: 0,
             skipped_unchanged: 0,
             elapsed_ms: started.elapsed().as_millis(),
+            skipped: skip_stats,
         });
     }
 
@@ -1310,13 +1884,29 @@ pub fn index_repository(
         parse_pool().install(|| {
             candidates
                 .par_iter()
-                .filter_map(|df| parse_one(df, &existing))
+                .filter_map(|df| {
+                    parse_one(
+                        df,
+                        &existing,
+                        home_str.as_deref(),
+                        max_file_bytes,
+                        Some(&perm_read_errors),
+                    )
+                })
                 .collect()
         })
     } else {
         candidates
             .iter()
-            .filter_map(|df| parse_one(df, &existing))
+            .filter_map(|df| {
+                parse_one(
+                    df,
+                    &existing,
+                    home_str.as_deref(),
+                    max_file_bytes,
+                    Some(&perm_read_errors),
+                )
+            })
             .collect()
     };
 
@@ -1326,6 +1916,7 @@ pub fn index_repository(
             store.sync_annotations(&load_annotations(paths))?;
             store.set_meta("ann_sig", &ann_sig)?;
         }
+        skip_stats.permission_files += perm_read_errors.load(Ordering::Relaxed);
         let total_files = existing.len();
         return Ok(IndexStats {
             total_files,
@@ -1333,6 +1924,7 @@ pub fn index_repository(
             removed_files: 0,
             skipped_unchanged: total_files,
             elapsed_ms: started.elapsed().as_millis(),
+            skipped: skip_stats,
         });
     }
 
@@ -1396,6 +1988,20 @@ pub fn index_repository(
                     }
                 }
             }
+            let added_set: HashSet<String> = added_paths.iter().cloned().collect();
+            for (fpath, ext_dst) in store.files_with_external_abs_refs()? {
+                if already.contains(&fpath) || heal_paths.contains(&fpath) {
+                    continue;
+                }
+                let raw_abs = ext_dst
+                    .strip_prefix("ext:bin:")
+                    .or_else(|| ext_dst.strip_prefix("ext:path:"))
+                    .unwrap_or("");
+                let key = raw_abs.trim_start_matches('/');
+                if added_set.contains(key) {
+                    heal_paths.insert(fpath);
+                }
+            }
             if !hints.is_empty() {
                 let mut added_ext = 0usize;
                 for (fpath, ext_dst) in store.files_with_external_imports()? {
@@ -1434,7 +2040,13 @@ pub fn index_repository(
                 .iter()
                 .filter(|d| heal_paths.contains(&d.rel_path))
             {
-                if let Some(b) = parse_one(df, &empty_existing) {
+                if let Some(b) = parse_one(
+                    df,
+                    &empty_existing,
+                    home_str.as_deref(),
+                    max_file_bytes,
+                    Some(&perm_read_errors),
+                ) {
                     changed_all.push(b);
                 }
             }
@@ -1574,6 +2186,7 @@ pub fn index_repository(
         store.set_meta("ann_sig", &ann_sig)?;
     }
 
+    skip_stats.permission_files += perm_read_errors.load(Ordering::Relaxed);
     let total_files = store.file_count()?;
     Ok(IndexStats {
         total_files,
@@ -1581,6 +2194,7 @@ pub fn index_repository(
         removed_files: removed_paths.len(),
         skipped_unchanged: total_files.saturating_sub(total_updated),
         elapsed_ms: started.elapsed().as_millis(),
+        skipped: skip_stats,
     })
 }
 
@@ -2567,5 +3181,458 @@ mod tests {
             }
         }
         walk(&crates_root, &forbidden);
+    }
+
+    fn test_profile_tempdir() -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-indexer-profile-tmp");
+        fs::create_dir_all(&base).unwrap();
+        let canon = dunce::canonicalize(&base).unwrap();
+        tempfile::tempdir_in(canon).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn path_dev(p: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(p).unwrap().dev()
+    }
+
+    #[cfg(not(unix))]
+    fn path_dev(_p: &Path) -> u64 {
+        1
+    }
+
+    fn make_validated_profile(
+        name: &str,
+        roots: Vec<(&Path, Vec<&str>, bool)>,
+        anchor: Option<&Path>,
+        home: &Path,
+        max_files: usize,
+    ) -> ValidatedProfile {
+        use skellycode_core::{
+            FsClass, OsProfile, ProfileLimits, ProfileRoot, RefreshPolicy, validate_profile_doc,
+        };
+        let doc = OsProfile {
+            version: 1,
+            anchor: anchor.map(|p| p.to_string_lossy().into_owned()),
+            preset: Some("linux-desktop".into()),
+            refresh: RefreshPolicy::default(),
+            limits: ProfileLimits {
+                max_files,
+                max_file_bytes: 524_288,
+            },
+            roots: roots
+                .into_iter()
+                .map(|(p, ex, optional)| ProfileRoot {
+                    path: p.to_string_lossy().into_owned(),
+                    exclude: ex.into_iter().map(String::from).collect(),
+                    optional,
+                })
+                .collect(),
+        };
+        validate_profile_doc(
+            name,
+            doc,
+            home,
+            |p| Ok((path_dev(p), FsClass::Local, "ext4".into())),
+            |p| p.is_dir(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_discovery_walks_only_declared_roots_honors_excludes_denylist_and_symlinks() {
+        use skellycode_core::profile_identity;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = test_profile_tempdir();
+        let home = tmp.path().join("home_alice");
+        let etc_root = tmp.path().join("etc");
+        let cfg_root = home.join(".config");
+        let bin_root = home.join(".local/bin");
+        let apps_root = tmp.path().join("usr_apps");
+        let schemas_root = tmp.path().join("usr_schemas");
+        let outside = tmp.path().join("outside");
+        for d in [
+            &etc_root,
+            &cfg_root,
+            &bin_root,
+            &apps_root,
+            &schemas_root,
+            &outside,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Outside secret that symlink must NEVER read
+        fs::write(outside.join("secret.txt"), "OUTSIDE_LEAK_TOKEN_98765").unwrap();
+
+        // /etc: systemd unit + relative wants symlink + autostart + dconf keyfile/lock + secrets + escape symlink + noise
+        fs::create_dir_all(etc_root.join("systemd/system/multi-user.target.wants")).unwrap();
+        fs::write(
+            etc_root.join("systemd/system/demo.service"),
+            format!(
+                "[Unit]\nDescription=Demo\n[Service]\nEnvironment=API_KEY=ENV_SECRET_ABC\nExecStart={}/my-tool --token=CMD_SECRET_XYZ\n[Install]\nWantedBy=multi-user.target\n",
+                bin_root.display()
+            ),
+        )
+        .unwrap();
+        symlink(
+            "../demo.service",
+            etc_root.join("systemd/system/multi-user.target.wants/demo.service"),
+        )
+        .unwrap();
+        fs::create_dir_all(etc_root.join("xdg/autostart")).unwrap();
+        fs::write(
+            etc_root.join("xdg/autostart/foo.desktop"),
+            "[Desktop Entry]\nName=Foo\nExec=/usr/bin/foo\n",
+        )
+        .unwrap();
+        fs::create_dir_all(etc_root.join("dconf/db/local.d/locks")).unwrap();
+        fs::write(
+            etc_root.join("dconf/db/local.d/01-theme"),
+            "[org/demo]\ncolor-scheme='prefer-dark'\n",
+        )
+        .unwrap();
+        fs::write(
+            etc_root.join("dconf/db/local.d/locks/01-theme"),
+            "/org/demo/color-scheme\n",
+        )
+        .unwrap();
+        fs::write(etc_root.join("shadow"), "root:$6$SHADOW_HASH_SECRET:19000").unwrap();
+        fs::create_dir_all(etc_root.join("wireguard")).unwrap();
+        fs::write(
+            etc_root.join("wireguard/wg0.conf"),
+            "[Interface]\nPrivateKey = WG_PRIVATE_KEY_SECRET\n",
+        )
+        .unwrap();
+        symlink(
+            outside.join("secret.txt"),
+            etc_root.join("escape_link.conf"),
+        )
+        .unwrap();
+        fs::create_dir_all(etc_root.join("Cache")).unwrap();
+        fs::write(etc_root.join("Cache/junk.conf"), "[x]\na=b\n").unwrap();
+
+        // ~/.config: autostart override Hidden=true + masked user systemd unit + excluded noise + hard-denied gh token
+        fs::create_dir_all(cfg_root.join("autostart")).unwrap();
+        fs::write(
+            cfg_root.join("autostart/foo.desktop"),
+            "[Desktop Entry]\nName=Foo\nHidden=true\n",
+        )
+        .unwrap();
+        fs::create_dir_all(cfg_root.join("systemd/user")).unwrap();
+        symlink("/dev/null", cfg_root.join("systemd/user/masked.service")).unwrap();
+        fs::create_dir_all(cfg_root.join("Antigravity")).unwrap();
+        fs::write(cfg_root.join("Antigravity/noise.json"), "{\"a\":1}").unwrap();
+        fs::create_dir_all(cfg_root.join("gh")).unwrap();
+        fs::write(
+            cfg_root.join("gh/hosts.yml"),
+            "oauth_token: GH_TOKEN_SECRET\n",
+        )
+        .unwrap();
+
+        // ~/.local/bin: extensionless executable python shebang + ELF binary
+        let my_tool = bin_root.join("my-tool");
+        fs::write(
+            &my_tool,
+            "#!/usr/bin/env python3\ndef run_demo():\n    pass\n",
+        )
+        .unwrap();
+        fs::set_permissions(&my_tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let big_elf = bin_root.join("big-elf");
+        let mut elf_bytes = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf_bytes.extend_from_slice(&[0u8; 32]);
+        fs::write(&big_elf, &elf_bytes).unwrap();
+        fs::set_permissions(&big_elf, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // /usr/share/glib-2.0/schemas
+        fs::write(
+            schemas_root.join("org.demo.gschema.xml"),
+            "<schemalist><schema id=\"org.demo\" path=\"/org/demo/\"><key name=\"color-scheme\" type=\"s\"><summary>Theme</summary></key></schema></schemalist>",
+        )
+        .unwrap();
+
+        // /usr/share/applications
+        fs::write(
+            apps_root.join("demo.desktop"),
+            format!(
+                "[Desktop Entry]\nName=Demo\nStartupWMClass=demo-app\nExec={} %u\n",
+                my_tool.display()
+            ),
+        )
+        .unwrap();
+        fs::write(apps_root.join("mimeinfo.cache"), "[MIME Cache]\n").unwrap();
+
+        // Note: `!gh/hosts.yml` tries to negate the hard OS denylist — MUST still be blocked!
+        let prof = make_validated_profile(
+            "testos",
+            vec![
+                (&etc_root, vec![], false),
+                (&cfg_root, vec!["Antigravity/", "!gh/hosts.yml"], false),
+                (&bin_root, vec![], false),
+                (&apps_root, vec![], false),
+                (&schemas_root, vec![], false),
+            ],
+            None,
+            &home,
+            1000,
+        );
+        let id = profile_identity("testos");
+        let paths = ProjectPaths {
+            cache_root: tmp.path().join("cache"),
+            project_cache_dir: tmp.path().join("cache/p"),
+            blobs_dir: tmp.path().join("cache/b"),
+            worktree_cache_dir: tmp.path().join("cache/w"),
+            db_path: tmp.path().join("profile.db"),
+            data_dir: tmp.path().join("data"),
+            backups_dir: tmp.path().join("backups"),
+        };
+        let mut store = SkellyStore::open(&paths.db_path).unwrap();
+        let stats = index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+        assert!(stats.skipped.sensitive >= 2, "skipped={:?}", stats.skipped);
+        assert!(stats.skipped.excluded >= 2, "skipped={:?}", stats.skipped);
+        assert!(stats.skipped.symlinks >= 3, "skipped={:?}", stats.skipped);
+
+        let all_files = store.get_indexed_file_meta().unwrap();
+        let my_tool_key = normalize_path_key(&my_tool)
+            .trim_start_matches('/')
+            .to_string();
+        assert!(
+            all_files.contains_key(&my_tool_key),
+            "shebang script missing"
+        );
+        assert!(
+            !all_files.keys().any(|k| k.ends_with("big-elf")
+                || k.ends_with("shadow")
+                || k.ends_with("wg0.conf")
+                || k.ends_with("hosts.yml")
+                || k.contains("Antigravity/")
+                || k.contains("outside/secret.txt")),
+            "forbidden/excluded file indexed: {:?}",
+            all_files.keys().collect::<Vec<_>>()
+        );
+
+        // Inspect persisted graph purely through SkellyStore public APIs
+        let check_has_edge = |src_sub: &str, dst_id: &str, kind: EdgeKind| {
+            let rep = store
+                .traverse_with_in_degrees(
+                    src_sub,
+                    skellycode_core::TraverseDirection::Outgoing,
+                    Some(&[kind]),
+                    1,
+                    50,
+                    None,
+                )
+                .unwrap();
+            rep.is_some_and(|r| {
+                r.items
+                    .iter()
+                    .any(|it| it.node_id == dst_id && it.edge_kind == kind.as_str())
+            })
+        };
+
+        for secret in [
+            "OUTSIDE_LEAK_TOKEN_98765",
+            "ENV_SECRET_ABC",
+            "CMD_SECRET_XYZ",
+            "SHADOW_HASH_SECRET",
+            "WG_PRIVATE_KEY_SECRET",
+            "GH_TOKEN_SECRET",
+        ] {
+            let hits = store.search(secret, None, None, 20).unwrap();
+            assert!(
+                !hits.iter().any(|h| h.id.contains(secret)
+                    || h.name.contains(secret)
+                    || h.signature.contains(secret)
+                    || h.path.contains(secret)),
+                "secret leaked into FTS search: {secret} -> {hits:?}"
+            );
+        }
+
+        // Cross-file bridges: desktop + systemd unit -> shebang script
+        let demo_svc_key = normalize_path_key(&etc_root.join("systemd/system/demo.service"))
+            .trim_start_matches('/')
+            .to_string();
+        let demo_desk_key = normalize_path_key(&apps_root.join("demo.desktop"))
+            .trim_start_matches('/')
+            .to_string();
+        let wants_key = normalize_path_key(
+            &etc_root.join("systemd/system/multi-user.target.wants/demo.service"),
+        )
+        .trim_start_matches('/')
+        .to_string();
+        let masked_key = normalize_path_key(&cfg_root.join("systemd/user/masked.service"))
+            .trim_start_matches('/')
+            .to_string();
+        assert!(
+            check_has_edge(
+                &format!("file:{demo_svc_key}"),
+                &format!("file:{my_tool_key}"),
+                EdgeKind::Calls
+            ),
+            "missing systemd ExecStart -> script edge"
+        );
+        assert!(
+            check_has_edge(
+                &format!("file:{demo_desk_key}"),
+                &format!("file:{my_tool_key}"),
+                EdgeKind::Calls
+            ),
+            "missing desktop Exec -> script edge"
+        );
+        // Wants symlink enablement + masked user unit
+        assert!(check_has_edge(
+            &format!("file:{wants_key}"),
+            "chan:sys:systemd:system:demo.service",
+            EdgeKind::Imports,
+        ));
+        assert!(check_has_edge(
+            &format!("file:{masked_key}"),
+            "chan:sys:systemd:user:masked.service",
+            EdgeKind::Configures,
+        ));
+        // Shared dconf key channel bridges local.d keyfile + lock + gschema
+        let dconf_rep = store
+            .traverse_with_in_degrees(
+                "chan:sys:dconf-key:/org/demo/color-scheme",
+                skellycode_core::TraverseDirection::Incoming,
+                None,
+                1,
+                20,
+                None,
+            )
+            .unwrap()
+            .expect("dconf key channel missing");
+        assert!(
+            dconf_rep.items.len() >= 2,
+            "expected dconf key to link multiple files, got {:?}",
+            dconf_rep.items
+        );
+        // Autostart Hidden=true shares desktop channel with etc/xdg/autostart
+        let foo_rep = store
+            .traverse_with_in_degrees(
+                "chan:sys:desktop:foo.desktop",
+                skellycode_core::TraverseDirection::Incoming,
+                Some(&[EdgeKind::Configures]),
+                1,
+                20,
+                None,
+            )
+            .unwrap()
+            .expect("foo.desktop channel missing");
+        assert_eq!(
+            foo_rep
+                .items
+                .iter()
+                .filter(|it| it.path.ends_with("autostart/foo.desktop"))
+                .count(),
+            2,
+            "expected both autostart foo.desktop files, got {:?}",
+            foo_rep.items
+        );
+
+        // Second run is a clean no-op
+        let s2 = index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+        assert_eq!(s2.updated_files, 0);
+
+        // Retarget symlink -> incremental update reindexes only that symlink
+        let masked = cfg_root.join("systemd/user/masked.service");
+        fs::remove_file(&masked).unwrap();
+        symlink(etc_root.join("systemd/system/demo.service"), &masked).unwrap();
+        let s3 = index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+        assert_eq!(s3.updated_files, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_discovery_counts_permission_denied_without_failing() {
+        use skellycode_core::profile_identity;
+        use std::os::unix::fs::PermissionsExt;
+
+        let is_root = fs::read_to_string("/proc/self/status")
+            .ok()
+            .is_some_and(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")));
+        if is_root {
+            return;
+        }
+        let tmp = test_profile_tempdir();
+        let root = tmp.path().join("etc_perm");
+        let locked_dir = root.join("locked_dir");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(root.join("ok.conf"), "[s]\nk=v\n").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let prof =
+            make_validated_profile("permtest", vec![(&root, vec![], false)], None, &home, 100);
+        let id = profile_identity("permtest");
+        let paths = ProjectPaths {
+            cache_root: tmp.path().join("cache"),
+            project_cache_dir: tmp.path().join("cache/p"),
+            blobs_dir: tmp.path().join("cache/b"),
+            worktree_cache_dir: tmp.path().join("cache/w"),
+            db_path: tmp.path().join("perm.db"),
+            data_dir: tmp.path().join("data"),
+            backups_dir: tmp.path().join("backups"),
+        };
+        let mut store = SkellyStore::open(&paths.db_path).unwrap();
+        let res = index_os_profile_with_home(&prof, &id, &paths, &mut store, &home);
+        let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700));
+        let stats = res.unwrap();
+        assert_eq!(stats.total_files, 1);
+        assert!(
+            stats.skipped.permission_dirs >= 1,
+            "skipped={:?}",
+            stats.skipped
+        );
+    }
+
+    #[test]
+    fn profile_max_files_exceeded_fails_explicitly_with_heaviest_dirs() {
+        use skellycode_core::profile_identity;
+
+        let tmp = test_profile_tempdir();
+        let root = tmp.path().join("big_root");
+        let heavy = root.join("heavy");
+        fs::create_dir_all(&heavy).unwrap();
+        for i in 0..5 {
+            fs::write(heavy.join(format!("f{i}.conf")), "[a]\nb=c\n").unwrap();
+        }
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let prof = make_validated_profile("captest", vec![(&root, vec![], false)], None, &home, 2);
+        let id = profile_identity("captest");
+        let paths = ProjectPaths {
+            cache_root: tmp.path().join("cache"),
+            project_cache_dir: tmp.path().join("cache/p"),
+            blobs_dir: tmp.path().join("cache/b"),
+            worktree_cache_dir: tmp.path().join("cache/w"),
+            db_path: tmp.path().join("cap.db"),
+            data_dir: tmp.path().join("data"),
+            backups_dir: tmp.path().join("backups"),
+        };
+        let mut store = SkellyStore::open(&paths.db_path).unwrap();
+        let err = index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("limits.max_files") && msg.contains("heavy"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn sensitive_file_does_not_drop_ordinary_root_dirs_in_code_repos() {
+        assert!(!is_sensitive_file("src/root/mod.rs"));
+        assert!(!is_sensitive_file("packages/root/index.ts"));
+        assert!(!is_sensitive_file("root/config.rs"));
+        assert!(is_sensitive_file("etc/wireguard/wg0.conf"));
+        assert!(is_sensitive_file("snapshot/etc/sudoers.d/wheel"));
+        assert!(is_sensitive_file(".gnupg/secring.gpg"));
     }
 }
