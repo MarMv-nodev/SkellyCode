@@ -1361,6 +1361,30 @@ impl RepoResolutionContextInner {
         }
         (fam == "c_cpp" && compat_cnt == 1).then(|| first_compat.unwrap())
     }
+
+    /// Normalizes an absolute POSIX path (`abs`) by stripping leading `/`, collapsing `//` and `/./`,
+    /// rejecting `..` traversal above root, and checking membership in `self.file_set`.
+    pub fn resolve_abs_ref(&self, abs: &str) -> Option<String> {
+        let replaced = abs.replace('\\', "/");
+        if !replaced.starts_with('/') {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in replaced.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                s => parts.push(s),
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let norm = parts.join("/");
+        self.file_set.contains(&norm).then_some(norm)
+    }
 }
 
 fn strip_rust_vis(s: &str) -> &str {
@@ -1516,5 +1540,44 @@ mod tests {
                 w[1]
             );
         }
+    }
+
+    #[test]
+    fn resolve_abs_ref_normalizes_and_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = vec![
+            (
+                "etc/systemd/system/app.service".to_string(),
+                "systemd_unit".to_string(),
+                "etc".to_string(),
+            ),
+            (
+                "usr/bin/mytool".to_string(),
+                "bash".to_string(),
+                "usr".to_string(),
+            ),
+        ];
+        let ctx = RepoResolutionContext::build(tmp.path(), &files, &[]);
+        assert_eq!(
+            ctx.resolve_abs_ref("/etc/systemd/system/app.service")
+                .as_deref(),
+            Some("etc/systemd/system/app.service")
+        );
+        assert_eq!(
+            ctx.resolve_abs_ref("//etc/./systemd//system/app.service")
+                .as_deref(),
+            Some("etc/systemd/system/app.service")
+        );
+        assert_eq!(
+            ctx.resolve_abs_ref("/etc/../usr/bin/mytool").as_deref(),
+            Some("usr/bin/mytool")
+        );
+        assert_eq!(
+            ctx.resolve_abs_ref("/../etc/systemd/system/app.service"),
+            None
+        );
+        assert_eq!(ctx.resolve_abs_ref("/etc/../../usr/bin/mytool"), None);
+        assert_eq!(ctx.resolve_abs_ref("/usr/bin/missing"), None);
+        assert_eq!(ctx.resolve_abs_ref("/"), None);
     }
 }
