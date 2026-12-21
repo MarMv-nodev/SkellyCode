@@ -111,14 +111,13 @@ pub fn harden_file_mode_private(path: &Path) {
     }
 }
 
-/// Reads a regular, non-symlink file into memory up to `max_bytes` without TOCTOU symlink/FIFO races.
-pub fn read_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+fn open_regular_no_follow(path: &Path) -> Result<(fs::File, fs::Metadata)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     {
@@ -143,6 +142,12 @@ pub fn read_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     if !meta.is_file() {
         bail!("refusing to read non-regular file: {}", path.display());
     }
+    Ok((file, meta))
+}
+
+/// Reads a regular, non-symlink file into memory up to `max_bytes` without TOCTOU symlink/FIFO races.
+pub fn read_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let (file, meta) = open_regular_no_follow(path)?;
     if meta.len() > max_bytes {
         bail!(
             "file {} exceeds maximum allowed size ({} > {} bytes)",
@@ -164,6 +169,109 @@ pub fn read_bounded_no_follow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         );
     }
     Ok(buf)
+}
+
+/// Reads at most `max_bytes` from a regular, non-symlink file without blocking on FIFOs or special files.
+pub fn read_prefix_no_follow(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let (file, meta) = open_regular_no_follow(path)?;
+    let cap = (meta.len().min(max_bytes as u64) as usize).min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading prefix of {}", path.display()))?;
+    Ok(buf)
+}
+
+/// Opens a regular non-symlink file, verifies ownership and non-group/world-writable mode via `fstat`
+/// on the opened descriptor (zero TOCTOU gap), and reads up to `max_bytes`.
+pub fn read_private_owned_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let (file, meta) = open_regular_no_follow(path)?;
+    if meta.len() > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = current_euid();
+        if meta.uid() != euid {
+            bail!(
+                "refusing file {} owned by uid {} (expected uid {euid})",
+                path.display(),
+                meta.uid()
+            );
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            bail!(
+                "refusing group- or world-writable file {} (mode {:04o})",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    let cap = (meta.len().min(max_bytes) as usize).min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "file {} grew beyond maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+/// Read-only verification that `path` is a regular, non-symlink file within `max_bytes`,
+/// owned by the current effective UID and not writable by group or others on Unix.
+pub fn check_private_owned_file(path: &Path, max_bytes: u64) -> Result<()> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("failed stating {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlink file: {}", path.display());
+    }
+    if !meta.is_file() {
+        bail!(
+            "expected regular file, found non-regular: {}",
+            path.display()
+        );
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = current_euid();
+        if meta.uid() != euid {
+            bail!(
+                "refusing file {} owned by uid {} (expected uid {euid})",
+                path.display(),
+                meta.uid()
+            );
+        }
+        let mode = meta.mode();
+        if (mode & 0o022) != 0 {
+            bail!(
+                "refusing group- or world-writable file {} (mode {:04o})",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    Ok(())
 }
 
 /// UTF-8 variant of `read_bounded_no_follow`.
@@ -303,6 +411,8 @@ fn harden_windows_acl(_path: &Path) {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -337,5 +447,50 @@ mod tests {
             fs::metadata(&f).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn read_prefix_no_follow_caps_bytes_and_never_blocks_on_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = tmp.path().join("script.sh");
+        fs::write(&reg, b"#!/usr/bin/env bash\necho hello world\n").unwrap();
+
+        let pref = read_prefix_no_follow(&reg, 19).unwrap();
+        assert_eq!(pref, b"#!/usr/bin/env bash");
+
+        let fifo = tmp.path().join("pipe.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+
+        assert!(read_prefix_no_follow(&fifo, 64).is_err());
+        assert!(read_bounded_no_follow(&fifo, 64).is_err());
+    }
+
+    #[test]
+    fn check_private_owned_file_rejects_symlink_oversize_and_group_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_file = tmp.path().join("profile.toml");
+        atomic_write_private(&ok_file, b"version = 1\n").unwrap();
+        check_private_owned_file(&ok_file, 64).unwrap();
+
+        // Reject oversize
+        assert!(check_private_owned_file(&ok_file, 4).is_err());
+
+        // Reject symlink
+        let link = tmp.path().join("link.toml");
+        std::os::unix::fs::symlink(&ok_file, &link).unwrap();
+        assert!(check_private_owned_file(&link, 1024).is_err());
+
+        // Reject group-writable (0620) and world-writable (0602), without modifying mode
+        fs::set_permissions(&ok_file, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(check_private_owned_file(&ok_file, 1024).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&ok_file).unwrap().permissions().mode() & 0o777,
+            0o620
+        );
+
+        fs::set_permissions(&ok_file, fs::Permissions::from_mode(0o602)).unwrap();
+        assert!(check_private_owned_file(&ok_file, 1024).is_err());
     }
 }

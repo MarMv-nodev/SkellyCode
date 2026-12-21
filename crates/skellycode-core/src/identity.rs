@@ -13,6 +13,7 @@ pub enum VfsMode {
     #[default]
     Standard,
     GitSparseCheckout,
+    OsProfile,
 }
 
 impl VfsMode {
@@ -20,6 +21,7 @@ impl VfsMode {
         match self {
             Self::Standard => "standard",
             Self::GitSparseCheckout => "git_sparse_checkout",
+            Self::OsProfile => "os_profile",
         }
     }
 }
@@ -529,6 +531,23 @@ pub fn base_data_dir() -> Result<PathBuf> {
     base_xdg_dir("SKELLYCODE_DATA_DIR", false)
 }
 
+/// Builds a deterministic, isolated `ProjectIdentity` for a named OS profile.
+pub fn profile_identity(name: &str) -> ProjectIdentity {
+    let wt_hash_full = blake3::hash(format!("profile:{name}").as_bytes()).to_hex();
+    ProjectIdentity {
+        project_id: format!("profile--{name}"),
+        identity_source: "os_profile".into(),
+        worktree_root: PathBuf::from("/"),
+        git_common_dir: None,
+        worktree_hash: wt_hash_full[..16].to_string(),
+        is_git_repo: false,
+        is_shallow: false,
+        remote_url: None,
+        root_commit: None,
+        vfs_mode: VfsMode::OsProfile,
+    }
+}
+
 pub fn resolve_project_paths(identity: &ProjectIdentity) -> Result<ProjectPaths> {
     let cache_root = base_cache_dir()?;
     let data_root = base_data_dir()?;
@@ -661,5 +680,27 @@ mod tests {
             detect_vfs_mode(&sparse, Some(&sparse.join(".git"))),
             VfsMode::GitSparseCheckout
         );
+    }
+
+    #[test]
+    fn profile_identity_is_stable_and_isolated() {
+        let a1 = profile_identity("workstation");
+        let a2 = profile_identity("workstation");
+        let b = profile_identity("server");
+
+        assert_eq!(a1.project_id, "profile--workstation");
+        assert_eq!(a1.identity_source, "os_profile");
+        assert_eq!(a1.worktree_root, PathBuf::from("/"));
+        assert_eq!(a1.vfs_mode, VfsMode::OsProfile);
+        assert_eq!(a1.vfs_mode.as_str(), "os_profile");
+        assert!(!a1.is_git_repo);
+        assert!(!a1.is_shallow);
+        assert!(a1.git_common_dir.is_none());
+        assert!(a1.remote_url.is_none());
+        assert!(a1.root_commit.is_none());
+        assert_eq!(a1.worktree_hash.len(), 16);
+        assert_eq!(a1.worktree_hash, a2.worktree_hash);
+        assert_ne!(a1.project_id, b.project_id);
+        assert_ne!(a1.worktree_hash, b.worktree_hash);
     }
 }
