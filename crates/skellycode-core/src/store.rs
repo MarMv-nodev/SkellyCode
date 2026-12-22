@@ -56,6 +56,88 @@ pub fn default_max_bridge_nodes() -> usize {
 }
 
 #[inline]
+fn rollup_os_profile_dirs(
+    roots: &[String],
+    file_paths: &[String],
+    dir_sym_counts: &HashMap<String, usize>,
+    max_dirs: usize,
+) -> HashMap<String, (usize, usize)> {
+    // Map each file to its longest matching root, grouping children by 1 level inside that root.
+    let mut root_totals: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut root_buckets: HashMap<String, HashMap<String, (usize, usize)>> = HashMap::new();
+    let mut seen_dir_syms: HashSet<String> = HashSet::new();
+
+    for p in file_paths {
+        let d = dir_of(p);
+        let root_key = roots
+            .iter()
+            .find(|r| {
+                p == *r || (p.starts_with(r.as_str()) && p.as_bytes().get(r.len()) == Some(&b'/'))
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                let sub = subsystem_of(p, false);
+                if sub == "root" { ".".to_string() } else { sub }
+            });
+        let bucket = if p == &root_key || !p.starts_with(&root_key) {
+            root_key.clone()
+        } else {
+            let rest = p[root_key.len()..].trim_start_matches('/');
+            match rest.split_once('/') {
+                Some((child, _)) if !child.is_empty() => format!("{root_key}/{child}"),
+                _ => root_key.clone(),
+            }
+        };
+        let dir_sc = if seen_dir_syms.insert(d.clone()) {
+            dir_sym_counts.get(&d).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let rt = root_totals.entry(root_key.clone()).or_insert((0, 0));
+        rt.0 += 1;
+        rt.1 += dir_sc;
+        let bk = root_buckets
+            .entry(root_key)
+            .or_default()
+            .entry(bucket)
+            .or_insert((0, 0));
+        bk.0 += 1;
+        bk.1 += dir_sc;
+    }
+
+    let mut entries = root_totals;
+    let mut expanded: HashSet<String> = HashSet::new();
+    while entries.len() < max_dirs {
+        let candidate = entries
+            .iter()
+            .filter(|(k, _)| !expanded.contains(*k))
+            .filter(|(k, _)| root_buckets.get(*k).is_some_and(|b| b.len() >= 2))
+            .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0)))
+            .map(|(k, _)| k.clone());
+        let Some(root_key) = candidate else {
+            break;
+        };
+        let Some(buckets) = root_buckets.get(&root_key) else {
+            break;
+        };
+        if entries
+            .len()
+            .saturating_sub(1)
+            .saturating_add(buckets.len())
+            > max_dirs
+        {
+            expanded.insert(root_key);
+            continue;
+        }
+        entries.remove(&root_key);
+        for (bk, counts) in buckets {
+            entries.insert(bk.clone(), *counts);
+        }
+        expanded.insert(root_key);
+    }
+    entries
+}
+
 fn dir_of(path: &str) -> String {
     match path.rfind('/') {
         Some(0) | None => ".".into(),
@@ -1616,15 +1698,45 @@ impl SkellyStore {
                     })
                     .collect()
             } else {
-                // Massive/large repo architectural roll-up: aggregate by subsystem module so dotdirs
-                // (e.g. `.github/actions/*`) and deep alphabetical leaves never drown out real modules.
-                let mut entries: HashMap<String, (usize, usize)> = sub_counts
-                    .into_iter()
-                    .map(|(m, fc)| {
-                        let sc = sub_sym_counts.get(&m).copied().unwrap_or(0);
-                        (m, (fc, sc))
-                    })
-                    .collect();
+                // Multi-root OS profile roll-up using meta["profile_roots"], falling back to standard subsystem roll-up.
+                let os_roots: Option<Vec<String>> = if identity.vfs_mode
+                    == crate::identity::VfsMode::OsProfile
+                {
+                    self.get_meta("profile_roots")
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
+                        .map(|arr| {
+                            let mut roots: Vec<String> = arr
+                                .into_iter()
+                                .filter_map(|v| {
+                                    v.get("path")
+                                        .and_then(|p| p.as_str())
+                                        .map(|s| s.trim_matches('/').to_string())
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+                            roots.dedup();
+                            roots
+                        })
+                        .filter(|r| !r.is_empty())
+                } else {
+                    None
+                };
+
+                let mut entries: HashMap<String, (usize, usize)> = if let Some(ref roots) = os_roots
+                {
+                    rollup_os_profile_dirs(roots, &file_paths, &dir_sym_counts, max_dirs)
+                } else {
+                    sub_counts
+                        .into_iter()
+                        .map(|(m, fc)| {
+                            let sc = sub_sym_counts.get(&m).copied().unwrap_or(0);
+                            (m, (fc, sc))
+                        })
+                        .collect()
+                };
                 // Always surface explicitly annotated directories even if deeper than subsystem level.
                 for tid in dir_anns.keys() {
                     if let Some(d) = tid.strip_prefix("dir:")
@@ -4702,5 +4814,87 @@ mod tests {
             !q8_path.exists(),
             "vectors.q8 should be removed when no files remain"
         );
+    }
+
+    #[test]
+    fn os_profile_overview_rolls_up_by_longest_matching_root_and_expands_when_budget_allows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SkellyStore::open(&tmp.path().join("os.db")).unwrap();
+        let id = crate::identity::profile_identity("os-rollup");
+        let roots = serde_json::json!([
+            {"path": "/etc"},
+            {"path": "/usr/lib/systemd/system"},
+            {"path": "/usr/share/applications"},
+            {"path": "/home/user/.config"}
+        ]);
+        store
+            .set_meta("profile_roots", &serde_json::to_string(&roots).unwrap())
+            .unwrap();
+
+        let mk_file = |p: &str| FileRecord {
+            path: p.into(),
+            language: "keyfile".into(),
+            content_hash: "h".into(),
+            size_bytes: 10,
+            line_count: 1,
+            mtime_secs: 0,
+        };
+        let mut files = Vec::new();
+        let mut nodes = Vec::new();
+        for i in 0..40 {
+            let p = format!("etc/dconf/f{i}.conf");
+            files.push(mk_file(&p));
+            nodes.push(NodeRecord::simple(
+                format!("chan:k{i}"),
+                NodeKind::DataChannel,
+                format!("k{i}"),
+                &p,
+                "keyfile",
+                "h",
+                0.7,
+                "etc",
+            ));
+        }
+        for i in 0..30 {
+            let p = format!("etc/systemd/s{i}.conf");
+            files.push(mk_file(&p));
+            nodes.push(NodeRecord::simple(
+                format!("chan:s{i}"),
+                NodeKind::DataChannel,
+                format!("s{i}"),
+                &p,
+                "keyfile",
+                "h",
+                0.7,
+                "etc",
+            ));
+        }
+        for i in 0..20 {
+            files.push(mk_file(&format!("usr/lib/systemd/system/u{i}.service")));
+        }
+        for i in 0..15 {
+            files.push(mk_file(&format!("usr/share/applications/a{i}.desktop")));
+        }
+        for i in 0..12 {
+            files.push(mk_file(&format!("home/user/.config/c{i}/app.conf")));
+        }
+        assert!(
+            files.len() > crate::model::TIER1_MAX_FILES,
+            "must exceed TIER1_MAX_FILES to exercise non-outline roll-up"
+        );
+        store
+            .apply_incremental_update(&id, &[], &files, &nodes, &[])
+            .unwrap();
+
+        let ov = store.overview(&id, 5, false).unwrap();
+        let paths: Vec<&str> = ov.directories.iter().map(|d| d.path.as_str()).collect();
+        // With max_dirs=5 and 4 roots, `etc` (22 files, 2 buckets: etc/dconf and etc/systemd) expands cleanly!
+        assert!(paths.contains(&"etc/dconf"), "got: {paths:?}");
+        assert!(paths.contains(&"etc/systemd"), "got: {paths:?}");
+        assert!(paths.contains(&"usr/lib/systemd/system"), "got: {paths:?}");
+        assert!(paths.contains(&"usr/share/applications"), "got: {paths:?}");
+        assert!(paths.contains(&"home/user/.config"), "got: {paths:?}");
+        assert!(!paths.contains(&"usr"), "must not collapse into usr/");
+        assert!(!paths.contains(&"home"), "must not collapse into home/");
     }
 }
