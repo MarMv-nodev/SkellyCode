@@ -104,6 +104,50 @@ pub(crate) fn check_harness(hp: &HarnessPaths) -> String {
     }
 }
 
+fn format_profile_snapshots_info(
+    name: &str,
+    store: Option<&SkellyStore>,
+    paths: &skellycode_core::ProjectPaths,
+) -> Option<String> {
+    let from_meta = store
+        .and_then(|s| s.get_meta("profile_snapshots").ok().flatten())
+        .and_then(|raw| serde_json::from_str::<Vec<skellycode_core::SnapshotMetaEntry>>(&raw).ok())
+        .filter(|v| !v.is_empty());
+    if let Some(entries) = from_meta {
+        let parts: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}={} items",
+                    skellycode_core::redact_sensitive(&skellycode_core::sanitize_inline_untrusted(
+                        &e.kind
+                    )),
+                    e.items
+                )
+            })
+            .collect();
+        return Some(format!(
+            "[INFO] profile/{name} snapshots: {} ({})",
+            entries.len(),
+            parts.join(", ")
+        ));
+    }
+    if let Ok(files) = skellycode_core::list_snapshot_files(paths)
+        && !files.is_empty()
+    {
+        let parts: Vec<String> = files
+            .iter()
+            .map(|(k, _, _, _)| k.as_str().to_string())
+            .collect();
+        return Some(format!(
+            "[INFO] profile/{name} snapshots: {} on disk ({}; run `skellycode index --profile {name}`)",
+            files.len(),
+            parts.join(", ")
+        ));
+    }
+    None
+}
+
 fn check_profile_read_only(name: &str, out: &mut Vec<String>) {
     let path = match skellycode_core::profile_path(name) {
         Ok(p) => p,
@@ -223,6 +267,9 @@ fn check_profile_read_only(name: &str, out: &mut Vec<String>) {
                             sk.symlinks
                         ));
                     }
+                    if let Some(snap_line) = format_profile_snapshots_info(name, Some(&s), &paths) {
+                        out.push(snap_line);
+                    }
                 }
                 Err(e) => out.push(format!(
                     "[FAIL] profile/{name} index db unreadable ({e}); run `skellycode index --profile {name}`"
@@ -232,6 +279,9 @@ fn check_profile_read_only(name: &str, out: &mut Vec<String>) {
             out.push(format!(
                 "[INFO] profile/{name} index: not yet built; run `skellycode index --profile {name}`"
             ));
+            if let Some(snap_line) = format_profile_snapshots_info(name, None, &paths) {
+                out.push(snap_line);
+            }
         }
     }
     if let Some(ref a) = prof.anchor {
@@ -390,5 +440,61 @@ mod tests {
         let mut out = Vec::new();
         check_profile_read_only("nonexistent_profile_xyz", &mut out);
         assert!(out.len() == 1 && out[0].starts_with("[FAIL] profile/nonexistent_profile_xyz"));
+    }
+
+    #[test]
+    fn doctor_reports_profile_snapshots_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = skellycode_core::ProjectPaths {
+            cache_root: tmp.path().join("cache"),
+            project_cache_dir: tmp.path().join("cache/p"),
+            blobs_dir: tmp.path().join("cache/b"),
+            worktree_cache_dir: tmp.path().join("cache/w"),
+            db_path: tmp.path().join("cache/w/graph.db"),
+            data_dir: tmp.path().join("data"),
+            backups_dir: tmp.path().join("backups"),
+        };
+
+        // No snapshots yet -> None
+        assert!(format_profile_snapshots_info("os", None, &paths).is_none());
+
+        // On-disk snapshot before DB exists -> reports disk snapshot without creating DB
+        skellycode_core::write_snapshot_private(
+            &paths,
+            skellycode_core::SnapshotKind::Packages,
+            "systemd\t255\n",
+        )
+        .unwrap();
+        let disk_line = format_profile_snapshots_info("os", None, &paths).unwrap();
+        assert!(
+            disk_line.contains("[INFO] profile/os snapshots: 1 on disk (packages"),
+            "got: {disk_line}"
+        );
+        assert!(
+            !paths.db_path.exists(),
+            "doctor must remain strictly read-only"
+        );
+
+        // With DB meta["profile_snapshots"] -> reports indexed counts
+        {
+            let mut store = SkellyStore::open(&paths.db_path).unwrap();
+            let entries = vec![skellycode_core::SnapshotMetaEntry {
+                kind: "packages".into(),
+                mtime_secs: 1700000000,
+                items: 42,
+            }];
+            store
+                .set_meta(
+                    "profile_snapshots",
+                    &serde_json::to_string(&entries).unwrap(),
+                )
+                .unwrap();
+        }
+        let ro_store = SkellyStore::open_read_only(&paths.db_path).unwrap();
+        let meta_line = format_profile_snapshots_info("os", Some(&ro_store), &paths).unwrap();
+        assert_eq!(
+            meta_line,
+            "[INFO] profile/os snapshots: 1 (packages=42 items)"
+        );
     }
 }

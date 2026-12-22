@@ -7,20 +7,24 @@ use notify_debouncer_mini::{
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
     DiscoveryStats, EdgeKind, LocalEmbedder, NodeKind, OverviewReport, ProjectConfig,
-    ProjectIdentity, ProjectPaths, RefreshPolicyMode, ScaleTier, SkellyStore, TIER1_MAX_FILES,
-    TraverseDirection, ValidatedProfile, VfsMode, annotations_fingerprint, create_dir_all_private,
-    default_local_model_id, format_overview_compact, format_search_compact,
-    format_traverse_compact, frame_untrusted_output, harden_file_mode_private, is_code_workspace,
-    load_annotations, load_effective_config, load_profile, profile_identity, redact_sensitive,
-    resolve_embeddings_policy, resolve_local_model_id, resolve_project_identity,
+    ProjectIdentity, ProjectPaths, RefreshPolicyMode, ScaleTier, SkellyStore, SnapshotKind,
+    TIER1_MAX_FILES, TraverseDirection, ValidatedProfile, VfsMode, annotations_fingerprint,
+    clear_all_snapshots, create_dir_all_private, default_local_model_id, delete_snapshot,
+    format_overview_compact, format_search_compact, format_traverse_compact,
+    frame_untrusted_output, harden_file_mode_private, is_code_workspace, load_annotations,
+    load_effective_config, load_profile, profile_identity, read_snapshot_input_bounded,
+    redact_sensitive, resolve_embeddings_policy, resolve_local_model_id, resolve_project_identity,
     resolve_project_paths, rrf_fuse_hits, sanitize_inline_untrusted, should_activate_embeddings,
-    write_annotation,
+    write_annotation, write_snapshot_private,
 };
 use skellycode_graph::{
     TransientGraph, find_bridge, find_bridge_with_graph, format_bridge_compact,
     run_transient_analytics,
 };
-use skellycode_parse::{IndexStats, PARSER_VERSION, index_os_profile, index_repository};
+use skellycode_parse::{
+    IndexStats, PARSER_VERSION, index_os_profile, index_repository,
+    snapshot::normalize_snapshot_text,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -1288,6 +1292,71 @@ pub fn run_index_profile(name: &str) -> Result<String> {
         sk.unclassified,
         sk.symlinks,
         paths.db_path.display()
+    ))
+}
+
+pub fn run_import_snapshot_profile(name: &str, kind_str: &str, from: &str) -> Result<String> {
+    let kind: SnapshotKind = kind_str.parse()?;
+    let profile = load_profile(name)?;
+    let identity = profile_identity(&profile.name);
+    let paths = resolve_project_paths(&identity)?;
+    let raw = read_snapshot_input_bounded(from)?;
+    let norm = normalize_snapshot_text(kind, &raw);
+    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+    let target = write_snapshot_private(&paths, kind, &norm.content)?;
+    let mut store = SkellyStore::open(&paths.db_path)?;
+    let stats = refresh_profile_locked(&profile, &identity, &paths, &mut store)?;
+    Ok(format!(
+        "IMPORTED snapshot '{}' for profile '{}' ({} items, {} skipped lines, 0600): {}\nINDEXED {} files ({} updated, {} removed) in {}ms",
+        kind.as_str(),
+        profile.name,
+        norm.items,
+        norm.skipped_lines,
+        target.display(),
+        stats.total_files,
+        stats.updated_files,
+        stats.removed_files,
+        stats.elapsed_ms,
+    ))
+}
+
+pub fn run_clear_snapshots_profile(name: &str, kind_str: Option<&str>) -> Result<String> {
+    let profile = load_profile(name)?;
+    let identity = profile_identity(&profile.name);
+    let paths = resolve_project_paths(&identity)?;
+    let _lock = IndexLock::acquire_blocking(&paths.worktree_cache_dir);
+    let removed: Vec<SnapshotKind> = if let Some(k) = kind_str {
+        let kind: SnapshotKind = k.parse()?;
+        if delete_snapshot(&paths, kind)? {
+            vec![kind]
+        } else {
+            Vec::new()
+        }
+    } else {
+        clear_all_snapshots(&paths)?
+    };
+    let refreshed = if paths.db_path.exists() {
+        let mut store = SkellyStore::open(&paths.db_path)?;
+        let stats = refresh_profile_locked(&profile, &identity, &paths, &mut store)?;
+        format!(
+            " | graph refreshed ({} files, {} removed)",
+            stats.total_files, stats.removed_files
+        )
+    } else {
+        String::new()
+    };
+    let labels = if removed.is_empty() {
+        "none".to_string()
+    } else {
+        removed
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Ok(format!(
+        "CLEARED snapshots for profile '{}': {labels}{refreshed}",
+        profile.name
     ))
 }
 

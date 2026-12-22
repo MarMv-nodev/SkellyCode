@@ -81,6 +81,7 @@ pub enum ConfigLang {
     SysXml,
     UdevRules,
     SymlinkRef,
+    OsSnapshot,
 }
 
 impl ConfigLang {
@@ -113,6 +114,7 @@ impl ConfigLang {
             Self::SysXml => "sys_xml",
             Self::UdevRules => "udev_rules",
             Self::SymlinkRef => "symlink_ref",
+            Self::OsSnapshot => "os_snapshot",
         }
     }
 }

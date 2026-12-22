@@ -7,6 +7,7 @@ pub mod notes;
 pub mod profile;
 pub mod redact;
 pub mod sanitize;
+pub mod snapshot;
 pub mod store;
 pub mod tokenizer;
 
@@ -24,7 +25,7 @@ pub use fs_sec::{
     atomic_write, atomic_write_preserving_mode, atomic_write_private, check_private_owned_file,
     create_dir_all_private, ensure_private_owned_dir, harden_file_mode_private,
     harden_sqlite_permissions, read_bounded_no_follow, read_prefix_no_follow,
-    read_to_string_bounded_no_follow,
+    read_private_owned_file_bounded, read_to_string_bounded_no_follow,
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
@@ -55,6 +56,11 @@ pub use redact::{redact_sensitive, redact_sensitive_cow};
 pub use sanitize::{
     UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG, frame_untrusted_output, sanitize_inline_untrusted,
     sanitize_untrusted_text, strip_jsonc,
+};
+pub use snapshot::{
+    MAX_SNAPSHOT_BYTES, SnapshotKind, SnapshotMetaEntry, clear_all_snapshots, delete_snapshot,
+    list_snapshot_files, read_snapshot_input_bounded, read_snapshot_reader_bounded, snapshot_path,
+    snapshots_dir, write_snapshot_private,
 };
 pub use store::{
     AnalyticsNodeLite, BridgeNodeLite, CompactEdge, DEFAULT_MAX_BRIDGE_NODES, GraphEdgeLite,
