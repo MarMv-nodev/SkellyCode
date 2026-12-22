@@ -2,6 +2,7 @@ use crate::fs_sec::atomic_write_private;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,18 +53,40 @@ pub struct ProjectPaths {
     pub backups_dir: PathBuf,
 }
 
+fn is_windows_path_str(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    raw.starts_with(r"\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/'))
+}
+
+/// Converts Windows path separators (`\`) to `/` while preserving literal backslashes
+/// in POSIX paths (such as systemd `\x2d` escaped unit names).
+pub fn normalize_path_separators(raw: &str) -> Cow<'_, str> {
+    if is_windows_path_str(raw) || (cfg!(windows) && !raw.starts_with('/')) {
+        if raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(raw)
+        }
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
 /// Normalizes a filesystem path into a deterministic `/` internal key, stripping Windows
 /// extended-length (`\\?\` / `\\?\UNC\`) prefixes while keeping POSIX paths byte-for-byte identical.
 pub fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!("//{unc}")
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
     } else if let Some(local) = raw.strip_prefix(r"\\?\") {
-        local.to_string()
+        local.replace('\\', "/")
     } else {
-        raw.into_owned()
-    };
-    stripped.replace('\\', "/")
+        normalize_path_separators(&raw).into_owned()
+    }
 }
 
 pub fn is_code_workspace(path: &Path) -> bool {
@@ -654,6 +677,19 @@ mod tests {
         assert_eq!(
             normalize_path_key(Path::new(r"C:\Work\My Repo")),
             "C:/Work/My Repo"
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(
+                r"/usr/lib/systemd/system/system-systemd\x2dmute\x2dconsole.slice"
+            )),
+            r"/usr/lib/systemd/system/system-systemd\x2dmute\x2dconsole.slice"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            normalize_path_separators(
+                r"usr/lib/systemd/system/system-systemd\x2dmute\x2dconsole.slice"
+            ),
+            r"usr/lib/systemd/system/system-systemd\x2dmute\x2dconsole.slice"
         );
     }
 

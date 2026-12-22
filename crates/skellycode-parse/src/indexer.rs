@@ -15,8 +15,8 @@ use skellycode_core::{
     OS_HOME_DENY_PREFIXES, OS_SYSTEM_DENY_PREFIXES, ProjectIdentity, ProjectPaths, SkellyStore,
     SymbolCandidate, ValidatedProfile, VfsMode, annotations_fingerprint, cache_root_commit,
     current_home_dir, is_builtin_os_noise_dir, is_builtin_os_noise_file, is_os_sensitive_abs,
-    is_test_entity, load_annotations, normalize_path_key, redact_sensitive,
-    sanitize_untrusted_text, subsystem_of,
+    is_test_entity, load_annotations, normalize_path_key, normalize_path_separators,
+    redact_sensitive, sanitize_untrusted_text, subsystem_of,
 };
 #[cfg(unix)]
 use skellycode_core::{entry_dev_matches, read_prefix_no_follow};
@@ -33,7 +33,7 @@ const MAX_SHEBANG_FILE_BYTES: u64 = 256 * 1024;
 #[cfg(unix)]
 const SHEBANG_PREFIX_BYTES: usize = 256;
 const STREAMING_CHUNK_SIZE: usize = 4000;
-pub const PARSER_VERSION: &str = "12";
+pub const PARSER_VERSION: &str = "13";
 
 fn normalize_idl_token(raw: &str) -> String {
     raw.chars()
@@ -236,7 +236,7 @@ struct AtomicSkipCounters {
 
 /// Default pre-read denylist for sensitive credential/key files (executed BEFORE opening or reading bytes).
 pub fn is_sensitive_file(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let norm = normalize_path_separators(rel_path).to_ascii_lowercase();
     let fname = norm.rsplit('/').next().unwrap_or(norm.as_str());
     if fname == ".env" || fname == ".envrc" || fname.starts_with(".env.") || fname.ends_with(".env")
     {
@@ -421,7 +421,7 @@ fn discover_files(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>) {
         let Ok(rel) = abs.strip_prefix(root) else {
             continue;
         };
-        let rel_path = rel.to_string_lossy().replace('\\', "/");
+        let rel_path = normalize_path_separators(&rel.to_string_lossy()).into_owned();
         if is_sensitive_file(&rel_path) {
             continue;
         }
@@ -719,6 +719,7 @@ fn parse_one(
     home: Option<&str>,
     max_file_bytes: u64,
     perm_errors: Option<&AtomicUsize>,
+    is_os_profile: bool,
 ) -> Option<ParsedBundle> {
     if let Some(ref target) = df.symlink_target {
         let hash = blake3::hash(target.as_bytes()).to_hex()[..16].to_string();
@@ -862,6 +863,12 @@ fn parse_one(
                 let (pk_nodes, pk_edges) = extract_polkit_js_edges(&df.rel_path, &source);
                 nodes.extend(pk_nodes);
                 edges.extend(pk_edges);
+            }
+            if is_os_profile {
+                let (os_nodes, os_edges) =
+                    crate::os_parse::extract_os_script_channels(&df.rel_path, cl, &source);
+                nodes.extend(os_nodes);
+                edges.extend(os_edges);
             }
         }
         FileCategory::Config(cfg) => {
@@ -1158,8 +1165,7 @@ fn push_checked_vcs_file(
     go_mods: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) {
-    let rel_path = rel_raw
-        .replace('\\', "/")
+    let rel_path = normalize_path_separators(rel_raw)
         .trim_start_matches("./")
         .to_string();
     if rel_path.is_empty() || !seen.insert(rel_path.clone()) {
@@ -1310,11 +1316,11 @@ fn discover_files_vcs(root: &Path) -> (Vec<DiscoveredFile>, Vec<String>, Vec<Str
                         && let Ok(old_rel) = std::str::from_utf8(old_raw)
                         && !old_rel.is_empty()
                     {
-                        deleted.push(old_rel.replace('\\', "/"));
+                        deleted.push(normalize_path_separators(old_rel).into_owned());
                     }
                 }
                 if x == b'D' || y == b'D' {
-                    deleted.push(rel.replace('\\', "/"));
+                    deleted.push(normalize_path_separators(rel).into_owned());
                 } else {
                     push_checked_vcs_file(
                         root,
@@ -1386,12 +1392,13 @@ fn index_with_source(
     let started = Instant::now();
     let version_ok = store.get_meta("parser_version")?.as_deref() == Some(PARSER_VERSION);
 
-    let (max_file_bytes, home_str) = match source {
+    let (max_file_bytes, home_str, is_os_profile) = match source {
         DiscoverySource::Profile(p) => (
             p.profile.limits.max_file_bytes,
             home_override.map(|h| h.to_string_lossy().into_owned()),
+            true,
         ),
-        DiscoverySource::Tree | DiscoverySource::Vcs => (MAX_FILE_BYTES, None),
+        DiscoverySource::Tree | DiscoverySource::Vcs => (MAX_FILE_BYTES, None, false),
     };
     let perm_read_errors = AtomicUsize::new(0);
 
@@ -1519,6 +1526,7 @@ fn index_with_source(
                                 home_str.as_deref(),
                                 max_file_bytes,
                                 Some(&perm_read_errors),
+                                is_os_profile,
                             )
                             .map(|b| ((base_idx + i) as u32, b))
                         })
@@ -1535,6 +1543,7 @@ fn index_with_source(
                             home_str.as_deref(),
                             max_file_bytes,
                             Some(&perm_read_errors),
+                            is_os_profile,
                         )
                         .map(|b| ((base_idx + i) as u32, b))
                     })
@@ -1892,6 +1901,7 @@ fn index_with_source(
                         home_str.as_deref(),
                         max_file_bytes,
                         Some(&perm_read_errors),
+                        is_os_profile,
                     )
                 })
                 .collect()
@@ -1906,6 +1916,7 @@ fn index_with_source(
                     home_str.as_deref(),
                     max_file_bytes,
                     Some(&perm_read_errors),
+                    is_os_profile,
                 )
             })
             .collect()
@@ -2047,6 +2058,7 @@ fn index_with_source(
                     home_str.as_deref(),
                     max_file_bytes,
                     Some(&perm_read_errors),
+                    is_os_profile,
                 ) {
                     changed_all.push(b);
                 }
@@ -3635,5 +3647,57 @@ mod tests {
         assert!(is_sensitive_file("etc/wireguard/wg0.conf"));
         assert!(is_sensitive_file("snapshot/etc/sudoers.d/wheel"));
         assert!(is_sensitive_file(".gnupg/secring.gpg"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_profile_emits_script_channels_and_preserves_posix_backslash_paths() {
+        use skellycode_core::profile_identity;
+
+        let tmp = test_profile_tempdir();
+        let root = tmp.path().join("osroot");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("lock.sh"),
+            "#!/bin/bash\ngdbus call --session --dest org.gnome.ScreenSaver\n",
+        )
+        .unwrap();
+        let escaped_unit = r"system-systemd\x2dmute\x2dconsole.slice";
+        fs::write(
+            root.join(escaped_unit),
+            "[Unit]\nDescription=Escaped slice\n",
+        )
+        .unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let prof = make_validated_profile("usab", vec![(&root, vec![], false)], None, &home, 100);
+        let id = profile_identity("usab");
+        let paths = ProjectPaths {
+            cache_root: tmp.path().join("cache"),
+            project_cache_dir: tmp.path().join("cache/p"),
+            blobs_dir: tmp.path().join("cache/b"),
+            worktree_cache_dir: tmp.path().join("cache/w"),
+            db_path: tmp.path().join("usab.db"),
+            data_dir: tmp.path().join("data"),
+            backups_dir: tmp.path().join("backups"),
+        };
+        let mut store = SkellyStore::open(&paths.db_path).unwrap();
+        index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+
+        assert!(
+            store
+                .search("org.gnome.ScreenSaver", None, None, 5)
+                .unwrap()
+                .iter()
+                .any(|n| n.id == "chan:sys:dbus:org.gnome.ScreenSaver"),
+            "OS profile must extract heuristic dbus channels from scripts"
+        );
+        let hits = store.search("system-systemd", None, None, 10).unwrap();
+        assert!(
+            hits.iter()
+                .any(|n| n.path.contains(r"system-systemd\x2dmute\x2dconsole.slice")),
+            "POSIX backslash must be preserved in file paths; got: {hits:?}"
+        );
     }
 }

@@ -3,8 +3,8 @@ use crate::resolver::CargoDepRaw;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 use regex::Regex;
 use skellycode_core::{
-    Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, redact_sensitive,
-    sanitize_untrusted_text,
+    Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, normalize_path_separators,
+    redact_sensitive, sanitize_untrusted_text,
 };
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -443,7 +443,7 @@ pub fn parse_config_file_with_home(
             }
         }
         ConfigLang::Json => {
-            let norm = rel_path.replace('\\', "/");
+            let norm = normalize_path_separators(rel_path);
             if norm.contains("gnome-shell/extensions/") && norm.ends_with("/metadata.json") {
                 return crate::os_parse::parse_gnome_ext_metadata(
                     rel_path, source, file_hash, subsystem,

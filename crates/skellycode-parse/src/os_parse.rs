@@ -8,11 +8,11 @@
 //! - Every extracted string passes through `sanitize_untrusted_text` + `redact_sensitive` (capped at 240 chars for IDs, 120 chars for signatures).
 
 use crate::config_parse::{AbsRef, ParsedConfig};
-use crate::languages::ConfigLang;
+use crate::languages::{CodeLang, ConfigLang};
 use regex::Regex;
 use skellycode_core::{
-    Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, redact_sensitive,
-    sanitize_untrusted_text,
+    Confidence, EdgeKind, EdgeRecord, NodeKind, NodeRecord, normalize_path_separators,
+    redact_sensitive, sanitize_untrusted_text,
 };
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -26,6 +26,7 @@ const MAX_CSS_SELECTORS: usize = 200;
 const MAX_CSS_CUSTOM_PROPS: usize = 200;
 const MAX_GSCHEMA_KEYS: usize = 256;
 const MAX_UDEV_RULES: usize = 128;
+const MAX_SCRIPT_OS_CHANNELS: usize = 64;
 
 fn clean_text(raw: &str) -> String {
     let bounded: String = raw.chars().take(4096).collect();
@@ -121,7 +122,7 @@ impl<'a> EmitCtx<'a> {
 }
 
 fn systemd_scope_of(rel_path: &str) -> Option<&'static str> {
-    let norm = rel_path.replace('\\', "/");
+    let norm = normalize_path_separators(rel_path);
     if norm.contains("systemd/system/") {
         Some("system")
     } else if norm.contains("systemd/user/") {
@@ -342,7 +343,7 @@ fn parse_systemd_unit(
     let mut seen = HashSet::new();
     let file_id = format!("file:{rel_path}");
     let scope = systemd_scope_of(rel_path);
-    let norm_path = rel_path.replace('\\', "/");
+    let norm_path = normalize_path_separators(rel_path);
 
     let (own_unit, is_dropin) = if let Some((before_d, after_d)) = norm_path.rsplit_once(".d/")
         && after_d.ends_with(".conf")
@@ -571,7 +572,7 @@ fn parse_desktop_entry(
     let mut out = ParsedConfig::default();
     let mut seen = HashSet::new();
     let file_id = format!("file:{rel_path}");
-    let norm = rel_path.replace('\\', "/");
+    let norm = normalize_path_separators(rel_path);
     let desktop_id = norm.rsplit('/').next().unwrap_or(&norm);
     let is_autostart = norm.contains("autostart/");
 
@@ -731,7 +732,7 @@ fn parse_dbus_service(
     let mut out = ParsedConfig::default();
     let mut seen = HashSet::new();
     let file_id = format!("file:{rel_path}");
-    let norm = rel_path.replace('\\', "/");
+    let norm = normalize_path_separators(rel_path);
     let scope = if norm.contains("system-services/") {
         "system"
     } else {
@@ -836,7 +837,7 @@ fn parse_keyfile(rel_path: &str, source: &str, file_hash: &str, subsystem: &str)
     let mut out = ParsedConfig::default();
     let mut seen = HashSet::new();
     let file_id = format!("file:{rel_path}");
-    let norm = rel_path.replace('\\', "/");
+    let norm = normalize_path_separators(rel_path);
     let fname = norm.rsplit('/').next().unwrap_or(&norm);
     let fl = fname.to_ascii_lowercase();
 
@@ -845,6 +846,7 @@ fn parse_keyfile(rel_path: &str, source: &str, file_hash: &str, subsystem: &str)
         || norm.ends_with("/etc/sysctl.conf");
     let is_dconf_db = norm.contains("etc/dconf/db/") && norm.contains(".d/");
     let is_mimeapps = fl == "mimeapps.list" || fl.ends_with("-mimeapps.list");
+    let is_gschema_override = fl.ends_with(".gschema.override");
 
     let mut current_section: Option<String> = None;
     let mut sections_count = 0usize;
@@ -876,6 +878,22 @@ fn parse_keyfile(rel_path: &str, source: &str, file_hash: &str, subsystem: &str)
                     EdgeKind::Configures,
                     "dconf section",
                 );
+            } else if is_gschema_override {
+                let schema_id = sec_name.split(':').next().unwrap_or(sec_name).trim();
+                if is_dotted_os_id(schema_id) {
+                    EmitCtx {
+                        out: &mut out,
+                        seen: &mut seen,
+                        file_id: &file_id,
+                    }
+                    .sys(
+                        &format!("chan:sys:gsettings:{schema_id}"),
+                        schema_id,
+                        &format!("gschema override {schema_id}"),
+                        EdgeKind::Configures,
+                        "gschema override",
+                    );
+                }
             } else if !is_sysctl && !is_mimeapps && sections_count < MAX_KEYFILE_SECTIONS {
                 sections_count += 1;
                 EmitCtx {
@@ -951,6 +969,28 @@ fn parse_keyfile(rel_path: &str, source: &str, file_hash: &str, subsystem: &str)
                     EdgeKind::Configures,
                     "dconf key",
                 );
+            }
+            continue;
+        }
+
+        if is_gschema_override {
+            if let Some(ref sec) = current_section {
+                let schema_id = sec.split(':').next().unwrap_or(sec).trim();
+                if is_dotted_os_id(schema_id) && is_safe_os_token(key) {
+                    let full = format!("{schema_id}/{key}");
+                    EmitCtx {
+                        out: &mut out,
+                        seen: &mut seen,
+                        file_id: &file_id,
+                    }
+                    .sys(
+                        &format!("chan:sys:gsettings:{full}"),
+                        &full,
+                        &format!("gschema override key {full}"),
+                        EdgeKind::Configures,
+                        "gschema override key",
+                    );
+                }
             }
             continue;
         }
@@ -1366,7 +1406,7 @@ fn parse_sys_xml(rel_path: &str, source: &str, _file_hash: &str, _subsystem: &st
     let mut out = ParsedConfig::default();
     let mut seen = HashSet::new();
     let file_id = format!("file:{rel_path}");
-    let norm = rel_path.replace('\\', "/");
+    let norm = normalize_path_separators(rel_path);
     let stripped = strip_xml_non_markup(source);
 
     // 1. GSettings schemas
@@ -1718,7 +1758,7 @@ fn resolve_lexical_symlink(rel_path: &str, target: &str) -> String {
     let raw = if target.starts_with('/') {
         target.to_string()
     } else {
-        let norm_rel = rel_path.replace('\\', "/");
+        let norm_rel = normalize_path_separators(rel_path);
         let parent = norm_rel
             .rfind('/')
             .map(|i| &norm_rel[..i])
@@ -1755,7 +1795,7 @@ pub fn parse_symlink_ref(
     let mut seen = HashSet::new();
     let file_id = format!("file:{rel_path}");
     let target = target.trim();
-    let norm = rel_path.replace('\\', "/");
+    let norm = normalize_path_separators(rel_path);
     let resolved = resolve_lexical_symlink(&norm, target);
     let sig = clean_text(&format!("→ {target}"));
 
@@ -1850,6 +1890,290 @@ pub fn parse_symlink_ref(
         kind: EdgeKind::Configures,
     });
     out
+}
+
+fn is_safe_os_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 200
+        && !tok.contains("..")
+        && !tok.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'$' | b'%'
+                        | b'{'
+                        | b'}'
+                        | b'\''
+                        | b'"'
+                        | b'`'
+                        | b';'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                )
+        })
+}
+
+fn is_dotted_os_id(tok: &str) -> bool {
+    is_safe_os_token(tok)
+        && tok.bytes().filter(|&b| b == b'.').count() >= 2
+        && tok.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_dconf_target(tok: &str) -> bool {
+    tok.starts_with('/')
+        && tok.len() >= 2
+        && !tok.contains("//")
+        && !tok.contains("..")
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+}
+
+/// Extracts bounded heuristic `chan:sys:*` edges from scripts and GNOME Shell JS files.
+/// Called ONLY in `VfsMode::OsProfile` so ordinary code repositories are never polluted.
+pub fn extract_os_script_channels(
+    rel_path: &str,
+    lang: CodeLang,
+    source: &str,
+) -> (Vec<NodeRecord>, Vec<EdgeRecord>) {
+    if !matches!(
+        lang,
+        CodeLang::Bash | CodeLang::Python | CodeLang::JavaScript
+    ) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let file_id = format!("file:{rel_path}");
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut nodes: Vec<NodeRecord> = Vec::new();
+    let mut edges: Vec<EdgeRecord> = Vec::new();
+
+    let mut emit = |chan_id: String, display_name: &str, sig: &str, label: &str| {
+        if seen.len() >= MAX_SCRIPT_OS_CHANNELS {
+            return;
+        }
+        let clean_id = clean_ident(&chan_id);
+        if clean_id.is_empty() || !seen.insert(clean_id.clone()) {
+            return;
+        }
+        let clean_name = clean_ident(display_name);
+        let tail = clean_id.strip_prefix("chan:sys:").unwrap_or(&clean_id);
+        let mut n = NodeRecord::simple(
+            &clean_id,
+            NodeKind::DataChannel,
+            &clean_name,
+            format!("channel/sys/{tail}"),
+            "channel",
+            "",
+            0.85,
+            "channel/sys",
+        );
+        n.signature = clean_text(sig);
+        nodes.push(n);
+        edges.push(EdgeRecord::new(
+            &file_id,
+            clean_id,
+            EdgeKind::Configures,
+            Confidence::HeuristicName,
+            clean_text(label),
+        ));
+    };
+
+    match lang {
+        CodeLang::Bash | CodeLang::Python => {
+            static RE_DBUS_DEST: OnceLock<Regex> = OnceLock::new();
+            static RE_BUSCTL_CALL: OnceLock<Regex> = OnceLock::new();
+            static RE_SYSTEMCTL_LINE: OnceLock<Regex> = OnceLock::new();
+            static RE_UNIT: OnceLock<Regex> = OnceLock::new();
+            static RE_GSETTINGS: OnceLock<Regex> = OnceLock::new();
+            static RE_DCONF: OnceLock<Regex> = OnceLock::new();
+            static RE_FLATPAK: OnceLock<Regex> = OnceLock::new();
+
+            let re_dbus_dest = RE_DBUS_DEST.get_or_init(|| {
+                Regex::new(
+                    r#"(?:gdbus|busctl)[^\n;]*?--dest(?:=|\s+)(?:['"]?)([A-Za-z][A-Za-z0-9_.-]+)"#,
+                )
+                .unwrap()
+            });
+            let re_busctl_call = RE_BUSCTL_CALL.get_or_init(|| {
+                Regex::new(r#"busctl[^\n;]*?\b(?:call|introspect|monitor|tree|get-property|set-property)(?:\s+|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_.-]+)"#)
+                    .unwrap()
+            });
+            let re_systemctl_line = RE_SYSTEMCTL_LINE
+                .get_or_init(|| Regex::new(r#"\bsystemctl\b([^\n;|&\]]*)"#).unwrap());
+            let re_unit = RE_UNIT.get_or_init(|| {
+                Regex::new(
+                    r#"([A-Za-z0-9@._:\\-]+\.(?:service|timer|socket|target|mount|path|slice))"#,
+                )
+                .unwrap()
+            });
+            let re_gsettings = RE_GSETTINGS.get_or_init(|| {
+                Regex::new(r#"\bgsettings(?:[ \t]+['"]?|['"]\s*,\s*['"])(get|set|reset|reset-recursively|describe|list-keys|list-recursively|writable|range)(?:[ \t]+['"]?|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)(?:(?:[ \t]+['"]?|['"]\s*,\s*['"])([A-Za-z0-9][A-Za-z0-9_.-]*))?"#)
+                    .unwrap()
+            });
+            let re_dconf = RE_DCONF.get_or_init(|| {
+                Regex::new(r#"\bdconf(?:[ \t]+['"]?|['"]\s*,\s*['"])(?:read|write|reset|list|watch|dump|load)(?:[ \t]+-f)?(?:[ \t]+['"]?|['"]\s*,\s*['"])(/[A-Za-z0-9_./-]+)"#)
+                    .unwrap()
+            });
+            let re_flatpak = RE_FLATPAK.get_or_init(|| {
+                Regex::new(r#"\bflatpak(?:[ \t]+['"]?|['"]\s*,\s*['"])run(?:[ \t]+--?[A-Za-z0-9_=.-]+)*(?:[ \t]+['"]?|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,})"#)
+                    .unwrap()
+            });
+
+            for cap in re_dbus_dest
+                .captures_iter(source)
+                .chain(re_busctl_call.captures_iter(source))
+            {
+                let bus = &cap[1];
+                if is_dotted_os_id(bus) {
+                    emit(
+                        format!("chan:sys:dbus:{bus}"),
+                        bus,
+                        &format!("dbus call {bus}"),
+                        "script dbus",
+                    );
+                }
+            }
+            for line_cap in re_systemctl_line.captures_iter(source) {
+                let args = &line_cap[1];
+                let scope = if args.contains("--user") {
+                    "user"
+                } else {
+                    "system"
+                };
+                for ucap in re_unit.captures_iter(args) {
+                    let m = ucap.get(1).unwrap();
+                    let raw_u = m.as_str();
+                    if raw_u.starts_with('-') || !is_safe_os_token(raw_u) {
+                        continue;
+                    }
+                    // Reject shell/systemd placeholder expansions immediately before the match (e.g. "$VAR.service", "${VAR}.service", "%i.service").
+                    let prefix = &args[..m.start()];
+                    if prefix.ends_with('$') || prefix.ends_with('%') || prefix.ends_with('}') {
+                        continue;
+                    }
+                    let norm_u = normalize_systemd_unit(raw_u);
+                    emit(
+                        format!("chan:sys:systemd:{scope}:{norm_u}"),
+                        &norm_u,
+                        &format!("systemctl {scope} {norm_u}"),
+                        "script systemctl",
+                    );
+                }
+            }
+            for cap in re_gsettings.captures_iter(source) {
+                let subcmd = &cap[1];
+                let schema = &cap[2];
+                if !is_dotted_os_id(schema) {
+                    continue;
+                }
+                emit(
+                    format!("chan:sys:gsettings:{schema}"),
+                    schema,
+                    &format!("gsettings {schema}"),
+                    "script gsettings",
+                );
+                let takes_key = matches!(
+                    subcmd,
+                    "get" | "set" | "reset" | "describe" | "writable" | "range"
+                );
+                if takes_key && let Some(km) = cap.get(3) {
+                    let key = km.as_str();
+                    if is_safe_os_token(key) && !key.starts_with('-') {
+                        let full = format!("{schema}/{key}");
+                        emit(
+                            format!("chan:sys:gsettings:{full}"),
+                            &full,
+                            &format!("gsettings {full}"),
+                            "script gsettings key",
+                        );
+                    }
+                }
+            }
+            for cap in re_dconf.captures_iter(source) {
+                let target = &cap[1];
+                if !is_dconf_target(target) {
+                    continue;
+                }
+                if target.ends_with('/') {
+                    emit(
+                        format!("chan:sys:dconf-path:{target}"),
+                        target,
+                        &format!("dconf path {target}"),
+                        "script dconf path",
+                    );
+                } else {
+                    emit(
+                        format!("chan:sys:dconf-key:{target}"),
+                        target,
+                        &format!("dconf key {target}"),
+                        "script dconf key",
+                    );
+                }
+            }
+            for cap in re_flatpak.captures_iter(source) {
+                let app = &cap[1];
+                if is_dotted_os_id(app) {
+                    emit(
+                        format!("chan:sys:flatpak:{app}"),
+                        app,
+                        &format!("flatpak run {app}"),
+                        "script flatpak",
+                    );
+                }
+            }
+        }
+        CodeLang::JavaScript => {
+            static RE_JS_GSETTINGS: OnceLock<Regex> = OnceLock::new();
+            static RE_JS_DBUS: OnceLock<Regex> = OnceLock::new();
+
+            let re_gs = RE_JS_GSETTINGS.get_or_init(|| {
+                Regex::new(r#"(?:new\s+Gio\.Settings\s*\(\s*\{\s*schema(?:_id)?\s*:\s*|new\s+Gio\.Settings\s*\(\s*|this\.getSettings\s*\(\s*)['"]([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,})['"]"#)
+                    .unwrap()
+            });
+            let re_dbus = RE_JS_DBUS.get_or_init(|| {
+                Regex::new(r#"['"]((?:org\.gnome|org\.freedesktop)\.[A-Za-z0-9_.-]+)['"]"#).unwrap()
+            });
+
+            let mut seen_schemas: HashSet<String> = HashSet::new();
+            for cap in re_gs.captures_iter(source) {
+                let schema = &cap[1];
+                if is_dotted_os_id(schema) {
+                    seen_schemas.insert(schema.to_string());
+                    emit(
+                        format!("chan:sys:gsettings:{schema}"),
+                        schema,
+                        &format!("gsettings {schema}"),
+                        "js gsettings",
+                    );
+                }
+            }
+            if source.contains("Gio.DBus")
+                || source.contains("DBusProxy")
+                || source.contains("makeProxyWrapper")
+            {
+                for cap in re_dbus.captures_iter(source) {
+                    let bus = &cap[1];
+                    if is_dotted_os_id(bus) && !seen_schemas.contains(bus) {
+                        emit(
+                            format!("chan:sys:dbus:{bus}"),
+                            bus,
+                            &format!("dbus {bus}"),
+                            "js dbus",
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (nodes, edges)
 }
 
 #[cfg(test)]
@@ -2629,6 +2953,125 @@ DBusActivatable=true
                 .nodes
                 .iter()
                 .any(|n| n.signature == "→ ../other/real.conf")
+        );
+    }
+
+    #[test]
+    fn parses_gschema_override_without_raw_values() {
+        let secret = "sk_live_should_never_appear_123456";
+        let src = format!(
+            "[org.gnome.desktop.interface:GNOME]\ncolor-scheme='prefer-dark'\napi-token='{secret}'\n"
+        );
+        let parsed = parse_keyfile(
+            "usr/share/glib-2.0/schemas/10_fedora.gschema.override",
+            &src,
+            "h1",
+            "usr",
+        );
+        assert!(
+            parsed
+                .nodes
+                .iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.interface")
+        );
+        assert!(
+            parsed
+                .nodes
+                .iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.interface/color-scheme")
+        );
+        assert!(
+            parsed
+                .nodes
+                .iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.interface/api-token")
+        );
+        for n in &parsed.nodes {
+            assert!(!n.signature.contains(secret));
+            assert!(!n.signature.contains("prefer-dark"));
+        }
+    }
+
+    #[test]
+    fn extracts_os_script_channels_for_bash_python_and_js() {
+        let sh = r#"
+#!/bin/bash
+gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell
+gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver
+systemctl --user restart wireplumber.service
+systemctl enable "$DYNAMIC_UNIT.service"
+gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark'
+dconf read /org/gnome/shell/enabled-extensions
+dconf dump /org/gnome/shell/
+flatpak run org.mozilla.firefox
+"#;
+        let (sn, se) = extract_os_script_channels("home/u/.local/bin/lock.sh", CodeLang::Bash, sh);
+        assert!(sn.iter().any(|n| n.id == "chan:sys:dbus:org.gnome.Shell"));
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:dbus:org.gnome.ScreenSaver")
+        );
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:systemd:user:wireplumber.service")
+        );
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.interface")
+        );
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.interface/color-scheme")
+        );
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:dconf-key:/org/gnome/shell/enabled-extensions")
+        );
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:dconf-path:/org/gnome/shell/")
+        );
+        assert!(
+            sn.iter()
+                .any(|n| n.id == "chan:sys:flatpak:org.mozilla.firefox")
+        );
+        assert!(!sn.iter().any(|n| n.id.contains("DYNAMIC_UNIT")));
+        assert!(se.iter().all(|e| e.confidence == Confidence::HeuristicName));
+
+        let py =
+            r#"subprocess.run(["gsettings", "set", "org.gnome.Ptyxis", "font-name", "secret"])"#;
+        let (pn, _) = extract_os_script_channels("home/u/.local/bin/tool.py", CodeLang::Python, py);
+        assert!(
+            pn.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.Ptyxis/font-name")
+        );
+        assert!(!pn.iter().any(|n| n.signature.contains("secret")));
+
+        let sh_list = "gsettings list-keys org.gnome.desktop.wm.preferences\necho done\n";
+        let (ln, _) =
+            extract_os_script_channels("home/u/.local/bin/list.sh", CodeLang::Bash, sh_list);
+        assert!(
+            ln.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.wm.preferences")
+        );
+        assert!(
+            !ln.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.wm.preferences/echo")
+        );
+
+        let js = r#"
+const s = this.getSettings('org.gnome.shell.extensions.terrazas');
+Gio.DBus.session.call('org.gnome.Shell', '/org/gnome/Shell', null, null, null, null, -1, null, null);
+"#;
+        let (jn, _) = extract_os_script_channels("ext/extension.js", CodeLang::JavaScript, js);
+        assert!(
+            jn.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.shell.extensions.terrazas")
+        );
+        assert!(jn.iter().any(|n| n.id == "chan:sys:dbus:org.gnome.Shell"));
+        assert!(
+            !jn.iter()
+                .any(|n| n.id == "chan:sys:dbus:org.gnome.shell.extensions.terrazas")
         );
     }
 }

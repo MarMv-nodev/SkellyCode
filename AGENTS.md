@@ -6,7 +6,7 @@ Adaptive-scale, polyglot codebase graph & architectural navigation engine in Rus
 
 4-crate DAG (`cli` → `graph` + `parse` → `core`; no reverse edges):
 - **`crates/skellycode-core`**: Identity (`identity.rs`, `.git` + `git_command`, `VfsMode::GitSparseCheckout`/`OsProfile`), `0700`/`0600` & symlink-safe `fs_sec.rs`, SQLite WAL + FTS5 + trigram `SkellyStore` (schema v7), `ScaleTier` (`model.rs`), compact formatters (`format.rs`), 2-stage SIMD redaction (`redact.rs`), IDPI sanitizer + `<untrusted_repo_data>` (`sanitize.rs`), notes (`notes.rs`), and pure-Rust embeddings (`embeddings.rs`, `SkellyEmbed-v1.1-256d`, `vectors.q8`, RRF).
-- **`crates/skellycode-parse`**: Iterative Tree-sitter (17 langs, parser v12, 2 s timeout), manifest/IDL/shader/OS parsers (`config_parse.rs`, `os_parse.rs`), resolver (`resolver.rs`, `resolution_cache.rs`), `.skellyignore` + sensitive denylist, sparse-checkout & multi-root OS discovery (`indexer.rs`).
+- **`crates/skellycode-parse`**: Iterative Tree-sitter (17 langs, parser v13, 2 s timeout), manifest/IDL/shader/OS parsers (`config_parse.rs`, `os_parse.rs`), resolver (`resolver.rs`, `resolution_cache.rs`), `.skellyignore` + sensitive denylist, sparse-checkout & multi-root OS discovery (`indexer.rs`).
 - **`crates/skellycode-graph`**: Flat-CSR graph (zero `petgraph`), PageRank/$k$-core (`analytics.rs`), hub-damped `bridge` (`bridge.rs`).
 - **`crates/skellycode-cli`**: Lazy-Tokio CLI (`main.rs`), sandboxed `stdio` MCP (5 static tools, `mcp.rs`), `RepoSessionCache` + `notify-debouncer-mini` + `IndexLock` + hooks (`ops.rs`), 9-harness `setup`/`restore`/`uninstall` (`setup.rs`), read-only `doctor` (`doctor.rs`).
 - **Skills, evals & CI**: `skills/skellycode/SKILL.md`, `benchmarks/`, `deny.toml`, `.github/workflows/ci.yml`.

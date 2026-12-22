@@ -762,13 +762,31 @@ impl RepoSessionCache {
                 if profile_ttl_expired(&repo.store, ttl) {
                     if let Some(profile_name) = repo.profile.as_ref().map(|p| p.name.clone()) {
                         let _lock = IndexLock::acquire_blocking(&repo.paths.worktree_cache_dir);
-                        // Re-check expiration under the lock and reload the profile from disk so root/mode/denylist edits are re-validated.
+                        // Re-check expiration under the lock and reload the profile from disk so root/mode/denylist/refresh edits apply live.
                         let fresh_profile = load_profile(&profile_name)?;
+                        let new_refresh = match fresh_profile.profile.refresh.mode {
+                            RefreshPolicyMode::Manual => RefreshMode::Manual,
+                            RefreshPolicyMode::Ttl => RefreshMode::Ttl(Duration::from_secs(
+                                fresh_profile.profile.refresh.ttl_secs.unwrap_or(3600),
+                            )),
+                        };
+                        if new_refresh == RefreshMode::Manual {
+                            repo.profile = Some(fresh_profile);
+                            repo.refresh = RefreshMode::Manual;
+                            if db_or_ann_changed {
+                                Self::invalidate_caches(repo);
+                            }
+                            return Ok(());
+                        }
+                        let effective_ttl = match new_refresh {
+                            RefreshMode::Ttl(d) => d,
+                            _ => ttl,
+                        };
                         let needs = repo.store.get_meta("parser_version")?.as_deref()
                             != Some(PARSER_VERSION)
                             || repo.store.get_meta("profile_fingerprint")?.as_deref()
                                 != Some(fresh_profile.fingerprint.as_str())
-                            || profile_ttl_expired(&repo.store, ttl);
+                            || profile_ttl_expired(&repo.store, effective_ttl);
                         if needs {
                             let stats = refresh_profile_locked(
                                 &fresh_profile,
@@ -777,6 +795,7 @@ impl RepoSessionCache {
                                 &mut repo.store,
                             )?;
                             repo.profile = Some(fresh_profile);
+                            repo.refresh = new_refresh;
                             repo.last_fs_scan = Instant::now();
                             if stats.updated_files > 0
                                 || stats.removed_files > 0
@@ -787,8 +806,12 @@ impl RepoSessionCache {
                                 repo.last_data_ver = repo.store.data_version().unwrap_or(0);
                                 repo.last_ann_sig = annotations_fingerprint(&repo.paths);
                             }
-                        } else if db_or_ann_changed {
-                            Self::invalidate_caches(repo);
+                        } else {
+                            repo.profile = Some(fresh_profile);
+                            repo.refresh = new_refresh;
+                            if db_or_ann_changed {
+                                Self::invalidate_caches(repo);
+                            }
                         }
                     }
                 } else if db_or_ann_changed {
@@ -2716,6 +2739,61 @@ pub(crate) mod tests {
                     .as_deref(),
                 Some("1"),
                 "manual mode must NEVER reindex on elapsed time or external DB write"
+            );
+        }
+
+        // Switching TTL -> manual on disk must be honored immediately without reindexing.
+        #[cfg(target_os = "linux")]
+        {
+            let anchor2 = tmp.path().join("anchor_ttl");
+            fs::create_dir_all(&anchor2).unwrap();
+            fs::write(anchor2.join("ttl.service"), "[Unit]\nDescription=TTL\n").unwrap();
+            let ttl_toml = format!(
+                "version = 1\nanchor = \"{}\"\n\n[refresh]\nmode = \"ttl\"\nttl_secs = 60\n\n[[root]]\npath = \"{}\"\n",
+                anchor2.display(),
+                anchor2.display()
+            );
+            let prof_path = skellycode_core::profile_path("ttlswitch").unwrap();
+            skellycode_core::atomic_write_private(&prof_path, ttl_toml.as_bytes()).unwrap();
+            let ttl_prof = load_profile("ttlswitch").unwrap();
+            let ttl_id = profile_identity(&ttl_prof.name);
+            let ttl_paths = resolve_project_paths(&ttl_id).unwrap();
+            let mut st = SkellyStore::open(&ttl_paths.db_path).unwrap();
+            refresh_profile_locked(&ttl_prof, &ttl_id, &ttl_paths, &mut st).unwrap();
+            st.set_meta(
+                "profile_indexed_at",
+                &(Utc::now() - chrono::Duration::seconds(3600)).to_rfc3339(),
+            )
+            .unwrap();
+            let runs_before = st.get_meta("profile_index_runs").unwrap().unwrap();
+            let manual_toml =
+                ttl_toml.replace("mode = \"ttl\"\nttl_secs = 60", "mode = \"manual\"");
+            skellycode_core::atomic_write_private(&prof_path, manual_toml.as_bytes()).unwrap();
+
+            let mut repo = CachedRepo {
+                identity: ttl_id,
+                paths: ttl_paths.clone(),
+                store: st,
+                profile: Some(ttl_prof),
+                refresh: RefreshMode::Ttl(Duration::from_secs(60)),
+                watcher: None,
+                watcher_exceeded: false,
+                last_fs_scan: Instant::now(),
+                last_data_ver: 0,
+                last_ann_sig: String::new(),
+                cached_config: load_effective_config(&ttl_paths),
+                transient_graph: None,
+                in_degrees: None,
+                cached_overview: None,
+            };
+            RepoSessionCache::ensure_fresh(&mut repo).unwrap();
+            assert_eq!(repo.refresh, RefreshMode::Manual);
+            assert_eq!(
+                repo.store
+                    .get_meta("profile_index_runs")
+                    .unwrap()
+                    .as_deref(),
+                Some(runs_before.as_str())
             );
         }
 
