@@ -11,12 +11,13 @@ use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use skellycode_core::{
-    Confidence, DiscoveryStats, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord,
-    OS_HOME_DENY_PREFIXES, OS_SYSTEM_DENY_PREFIXES, ProjectIdentity, ProjectPaths, SkellyStore,
-    SymbolCandidate, ValidatedProfile, VfsMode, annotations_fingerprint, cache_root_commit,
-    current_home_dir, is_builtin_os_noise_dir, is_builtin_os_noise_file, is_os_sensitive_abs,
-    is_test_entity, load_annotations, normalize_path_key, normalize_path_separators,
-    redact_sensitive, sanitize_untrusted_text, subsystem_of,
+    Confidence, DiscoveryStats, EdgeKind, EdgeRecord, FileRecord, MAX_SNAPSHOT_BYTES, NodeKind,
+    NodeRecord, OS_HOME_DENY_PREFIXES, OS_SYSTEM_DENY_PREFIXES, ProjectIdentity, ProjectPaths,
+    SkellyStore, SnapshotKind, SnapshotMetaEntry, SymbolCandidate, ValidatedProfile, VfsMode,
+    annotations_fingerprint, cache_root_commit, current_home_dir, is_builtin_os_noise_dir,
+    is_builtin_os_noise_file, is_os_sensitive_abs, is_test_entity, list_snapshot_files,
+    load_annotations, normalize_path_key, normalize_path_separators,
+    read_private_owned_file_bounded, redact_sensitive, sanitize_untrusted_text, subsystem_of,
 };
 #[cfg(unix)]
 use skellycode_core::{entry_dev_matches, read_prefix_no_follow};
@@ -777,15 +778,31 @@ fn parse_one(
         });
     }
 
-    let bytes = match skellycode_core::read_bounded_no_follow(&df.abs_path, max_file_bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            if is_permission_denied_err(&e)
-                && let Some(c) = perm_errors
-            {
-                c.fetch_add(1, Ordering::Relaxed);
-            }
+    let is_snapshot = df.category == FileCategory::Config(ConfigLang::OsSnapshot);
+    let read_limit = if is_snapshot {
+        MAX_SNAPSHOT_BYTES
+    } else {
+        max_file_bytes
+    };
+    let bytes = if is_snapshot {
+        if !is_os_profile {
             return None;
+        }
+        match read_private_owned_file_bounded(&df.abs_path, read_limit) {
+            Ok(b) => b,
+            Err(_) => return None,
+        }
+    } else {
+        match skellycode_core::read_bounded_no_follow(&df.abs_path, read_limit) {
+            Ok(b) => b,
+            Err(e) => {
+                if is_permission_denied_err(&e)
+                    && let Some(c) = perm_errors
+                {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                return None;
+            }
         }
     };
     if bytes.iter().take(4096).any(|&b| b == 0) {
@@ -869,6 +886,13 @@ fn parse_one(
                     crate::os_parse::extract_os_script_channels(&df.rel_path, cl, &source);
                 nodes.extend(os_nodes);
                 edges.extend(os_edges);
+            }
+        }
+        FileCategory::Config(ConfigLang::OsSnapshot) => {
+            if is_os_profile && let Some(kind) = SnapshotKind::from_virtual_path(&df.rel_path) {
+                let p = crate::snapshot::parse_snapshot_file(kind, &df.rel_path, &source);
+                nodes.extend(p.nodes);
+                edges.extend(p.edges);
             }
         }
         FileCategory::Config(cfg) => {
@@ -1382,6 +1406,17 @@ fn index_os_profile_with_home(
     )
 }
 
+fn sync_profile_snapshots_meta(
+    store: &mut SkellyStore,
+    entries: &[SnapshotMetaEntry],
+) -> Result<()> {
+    let snap_json = serde_json::to_string(entries)?;
+    if store.get_meta("profile_snapshots")?.as_deref() != Some(snap_json.as_str()) {
+        store.set_meta("profile_snapshots", &snap_json)?;
+    }
+    Ok(())
+}
+
 fn index_with_source(
     identity: &ProjectIdentity,
     paths: &ProjectPaths,
@@ -1403,10 +1438,35 @@ fn index_with_source(
     let perm_read_errors = AtomicUsize::new(0);
 
     // Discover BEFORE clearing the existing graph on parser_version mismatch so discovery errors never destroy a cached DB.
+    let mut snapshot_meta_entries: Vec<SnapshotMetaEntry> = Vec::new();
     let (discovered, go_mods, vcs_deletions, mut skip_stats) = match source {
         DiscoverySource::Profile(p) => {
             let home = home_override.unwrap_or_else(|| Path::new("/nonexistent-home"));
-            let (f, gm, st) = discover_files_profile(p, home)?;
+            let (mut f, gm, st) = discover_files_profile(p, home)?;
+            let snaps = list_snapshot_files(paths)?;
+            for (kind, abs_path, size_bytes, mtime_secs) in snaps {
+                let Ok(bytes) = read_private_owned_file_bounded(&abs_path, MAX_SNAPSHOT_BYTES)
+                else {
+                    continue;
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                let items = crate::snapshot::count_snapshot_items(kind, &text);
+                snapshot_meta_entries.push(SnapshotMetaEntry {
+                    kind: kind.as_str().to_string(),
+                    mtime_secs,
+                    items,
+                });
+                f.push(DiscoveredFile {
+                    abs_path,
+                    rel_path: kind.virtual_path(),
+                    category: FileCategory::Config(ConfigLang::OsSnapshot),
+                    size_bytes,
+                    mtime_secs,
+                    symlink_target: None,
+                });
+            }
             (f, gm, Vec::new(), st)
         }
         DiscoverySource::Vcs => {
@@ -1455,6 +1515,9 @@ fn index_with_source(
 
     // Fast path: 0 candidate changes, 0 removals, parser version already current -> ZERO disk reads, ZERO writes!
     if candidates.is_empty() && removed_paths.is_empty() && version_ok {
+        if is_os_profile {
+            sync_profile_snapshots_meta(store, &snapshot_meta_entries)?;
+        }
         let ann_sig = annotations_fingerprint(paths);
         if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
             store.sync_annotations(&load_annotations(paths))?;
@@ -1869,6 +1932,9 @@ fn index_with_source(
         drop(pending);
         drop(sym_candidates);
         store.finish_cold_bulk_load(identity, PARSER_VERSION)?;
+        if is_os_profile {
+            sync_profile_snapshots_meta(store, &snapshot_meta_entries)?;
+        }
         cache_root_commit(identity);
 
         let ann_sig = annotations_fingerprint(paths);
@@ -1923,6 +1989,9 @@ fn index_with_source(
     };
 
     if changed_all.is_empty() && removed_paths.is_empty() && version_ok {
+        if is_os_profile {
+            sync_profile_snapshots_meta(store, &snapshot_meta_entries)?;
+        }
         let ann_sig = annotations_fingerprint(paths);
         if store.get_meta("ann_sig")?.as_deref() != Some(ann_sig.as_str()) {
             store.sync_annotations(&load_annotations(paths))?;
@@ -2189,6 +2258,9 @@ fn index_with_source(
 
     if !finalized {
         store.finalize_index(identity, PARSER_VERSION)?;
+    }
+    if is_os_profile {
+        sync_profile_snapshots_meta(store, &snapshot_meta_entries)?;
     }
     cache_root_commit(identity);
 
@@ -3698,6 +3770,119 @@ mod tests {
             hits.iter()
                 .any(|n| n.path.contains(r"system-systemd\x2dmute\x2dconsole.slice")),
             "POSIX backslash must be preserved in file paths; got: {hits:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_profile_indexes_persisted_snapshots_without_dconf_values_and_clears_cleanly() {
+        use skellycode_core::{clear_all_snapshots, profile_identity, write_snapshot_private};
+
+        let tmp = test_profile_tempdir();
+        let root = tmp.path().join("snaproot");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("demo.service"), "[Unit]\nDescription=Demo\n").unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let prof =
+            make_validated_profile("snaptest", vec![(&root, vec![], false)], None, &home, 100);
+        let id = profile_identity("snaptest");
+        let paths = ProjectPaths {
+            cache_root: tmp.path().join("cache"),
+            project_cache_dir: tmp.path().join("cache/p"),
+            blobs_dir: tmp.path().join("cache/b"),
+            worktree_cache_dir: tmp.path().join("cache/w"),
+            db_path: tmp.path().join("snaptest.db"),
+            data_dir: tmp.path().join("data"),
+            backups_dir: tmp.path().join("backups"),
+        };
+
+        let secret = "ghp_SnapshotSecretMustNeverAppear123456";
+        let dconf_norm = crate::snapshot::normalize_snapshot_text(
+            SnapshotKind::Dconf,
+            &format!("[org/gnome/shell]\napi-token='{secret}'\n"),
+        );
+        assert!(!dconf_norm.content.contains(secret));
+        write_snapshot_private(&paths, SnapshotKind::Dconf, &dconf_norm.content).unwrap();
+        write_snapshot_private(
+            &paths,
+            SnapshotKind::SystemdSystemUnits,
+            "system-systemd\\x2dmute\\x2dconsole.slice static\ndemo.service enabled\n",
+        )
+        .unwrap();
+
+        let mut store = SkellyStore::open(&paths.db_path).unwrap();
+        index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+
+        // Snapshot metadata and channels must exist; secrets must NOT.
+        let meta_raw = store.get_meta("profile_snapshots").unwrap().unwrap();
+        assert!(meta_raw.contains("dconf") && meta_raw.contains("systemd-system-units"));
+        assert!(
+            store
+                .search(
+                    "chan:sys:dconf-key:/org/gnome/shell/api-token",
+                    None,
+                    None,
+                    5
+                )
+                .unwrap()
+                .iter()
+                .any(|n| n.id == "chan:sys:dconf-key:/org/gnome/shell/api-token")
+                || !store
+                    .search("api-token", None, None, 10)
+                    .unwrap()
+                    .is_empty()
+        );
+        let secret_hits = store.search(secret, None, None, 10).unwrap();
+        assert!(
+            secret_hits.iter().all(|h| {
+                !h.name.contains(secret)
+                    && !h.signature.contains(secret)
+                    && !h.path.contains(secret)
+                    && !h.id.contains(secret)
+            }),
+            "secret must never appear in indexed graph; got: {secret_hits:?}"
+        );
+        drop(store);
+        let db_bytes = fs::read(&paths.db_path).unwrap();
+        assert!(
+            !db_bytes
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "raw dconf secret must never appear anywhere in graph.db"
+        );
+        let mut store = SkellyStore::open(&paths.db_path).unwrap();
+        assert!(
+            !store
+                .search("system-systemd", None, None, 10)
+                .unwrap()
+                .is_empty(),
+            "escaped systemd unit names must be preserved in snapshot indexing"
+        );
+
+        // Snapshots survive subsequent index runs.
+        index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+        assert!(
+            store
+                .get_meta("profile_snapshots")
+                .unwrap()
+                .unwrap()
+                .contains("systemd-system-units")
+        );
+
+        // Clearing snapshots removes virtual files and metadata cleanly on reindex.
+        clear_all_snapshots(&paths).unwrap();
+        index_os_profile_with_home(&prof, &id, &paths, &mut store, &home).unwrap();
+        assert_eq!(
+            store.get_meta("profile_snapshots").unwrap().as_deref(),
+            Some("[]")
+        );
+        assert!(
+            store
+                .search("api-token", None, None, 10)
+                .unwrap()
+                .is_empty()
         );
     }
 }

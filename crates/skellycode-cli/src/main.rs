@@ -48,6 +48,20 @@ enum ProfileAction {
     List,
     /// Validate an OS profile and display effective roots (strictly read-only).
     Check { name: String },
+    /// Import a user-exported runtime state snapshot (stdin `-` or regular non-symlink file; zero OS commands executed).
+    ImportSnapshot {
+        name: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        from: String,
+    },
+    /// Remove one or all imported runtime state snapshots from an OS profile cache and refresh its graph.
+    ClearSnapshots {
+        name: String,
+        #[arg(long)]
+        kind: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -411,6 +425,15 @@ fn main() -> Result<()> {
                 for w in &p.warnings {
                     println!("  warn: {w}");
                 }
+            }
+            ProfileAction::ImportSnapshot { name, kind, from } => {
+                println!("{}", ops::run_import_snapshot_profile(&name, &kind, &from)?);
+            }
+            ProfileAction::ClearSnapshots { name, kind } => {
+                println!(
+                    "{}",
+                    ops::run_clear_snapshots_profile(&name, kind.as_deref())?
+                );
             }
         },
         Commands::Models { action } => match action {

@@ -97,7 +97,15 @@ skellycode search "wayland-sessions" --profile os
 skellycode traverse "chan:sys:systemd:system:gdm.service" --direction both --profile os
 skellycode doctor --profile os
 
-# 4. Explicit MCP opt-in (5 static tools unchanged; anchor MUST be inside --allowed-root)
+# 4. Optional runtime-state snapshots (pipe user-exported text; SkellyCode never runs OS commands)
+systemctl list-unit-files --no-legend | skellycode profile import-snapshot os --kind systemd-system-units --from -
+systemctl --user list-unit-files --no-legend | skellycode profile import-snapshot os --kind systemd-user-units --from -
+gnome-extensions list --enabled | skellycode profile import-snapshot os --kind gnome-extensions --from -
+rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' | skellycode profile import-snapshot os --kind packages --from -   # or rpm -qa / dpkg-query -W / flatpak list --app --columns=application
+dconf dump /org/gnome/ | skellycode profile import-snapshot os --kind dconf --from -   # keys/paths only; raw values discarded
+skellycode profile clear-snapshots os   # or --kind <kind>
+
+# 5. Explicit MCP opt-in (5 static tools unchanged; anchor MUST be inside --allowed-root)
 skellycode mcp --allowed-root ~/Dev/OS --profile os
 ```
 

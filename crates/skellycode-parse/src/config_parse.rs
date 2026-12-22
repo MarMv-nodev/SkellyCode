@@ -597,6 +597,7 @@ pub fn parse_config_file_with_home(
                 lang, rel_path, source, file_hash, subsystem, home,
             );
         }
+        ConfigLang::OsSnapshot => return ParsedConfig::default(),
     }
     out
 }
