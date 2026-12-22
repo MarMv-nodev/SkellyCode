@@ -2743,7 +2743,7 @@ pub(crate) mod tests {
         }
 
         // Switching TTL -> manual on disk must be honored immediately without reindexing.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             let anchor2 = tmp.path().join("anchor_ttl");
             fs::create_dir_all(&anchor2).unwrap();

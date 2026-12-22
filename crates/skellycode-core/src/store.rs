@@ -1710,9 +1710,11 @@ impl SkellyStore {
                             let mut roots: Vec<String> = arr
                                 .into_iter()
                                 .filter_map(|v| {
-                                    v.get("path")
-                                        .and_then(|p| p.as_str())
-                                        .map(|s| s.trim_matches('/').to_string())
+                                    v.get("path").and_then(|p| p.as_str()).map(|s| {
+                                        crate::identity::normalize_path_separators(s)
+                                            .trim_matches('/')
+                                            .to_string()
+                                    })
                                 })
                                 .filter(|s| !s.is_empty())
                                 .collect();

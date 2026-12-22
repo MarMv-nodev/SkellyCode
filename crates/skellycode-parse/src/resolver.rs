@@ -1,4 +1,6 @@
-use skellycode_core::{Confidence, SymbolCandidate, read_to_string_bounded_no_follow};
+use skellycode_core::{
+    Confidence, SymbolCandidate, normalize_path_separators, read_to_string_bounded_no_follow,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
@@ -1379,7 +1381,7 @@ impl RepoResolutionContextInner {
     /// Normalizes an absolute POSIX path (`abs`) by stripping leading `/`, collapsing `//` and `/./`,
     /// rejecting `..` traversal above root, and checking membership in `self.file_set`.
     pub fn resolve_abs_ref(&self, abs: &str) -> Option<String> {
-        let replaced = abs.replace('\\', "/");
+        let replaced = normalize_path_separators(abs);
         if !replaced.starts_with('/') {
             return None;
         }

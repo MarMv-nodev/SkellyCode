@@ -2013,15 +2013,15 @@ pub fn extract_os_script_channels(
                 .unwrap()
             });
             let re_gsettings = RE_GSETTINGS.get_or_init(|| {
-                Regex::new(r#"\bgsettings(?:\s+['"]?|['"]\s*,\s*['"])(?:get|set|reset|reset-recursively|describe|list-keys|list-recursively|writable|range)(?:\s+['"]?|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)(?:(?:\s+['"]?|['"]\s*,\s*['"])([A-Za-z0-9][A-Za-z0-9_.-]*))?"#)
+                Regex::new(r#"\bgsettings(?:[ \t]+['"]?|['"]\s*,\s*['"])(get|set|reset|reset-recursively|describe|list-keys|list-recursively|writable|range)(?:[ \t]+['"]?|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)(?:(?:[ \t]+['"]?|['"]\s*,\s*['"])([A-Za-z0-9][A-Za-z0-9_.-]*))?"#)
                     .unwrap()
             });
             let re_dconf = RE_DCONF.get_or_init(|| {
-                Regex::new(r#"\bdconf(?:\s+['"]?|['"]\s*,\s*['"])(?:read|write|reset|list|watch|dump|load)(?:\s+-f)?(?:\s+['"]?|['"]\s*,\s*['"])(/[A-Za-z0-9_./-]+)"#)
+                Regex::new(r#"\bdconf(?:[ \t]+['"]?|['"]\s*,\s*['"])(?:read|write|reset|list|watch|dump|load)(?:[ \t]+-f)?(?:[ \t]+['"]?|['"]\s*,\s*['"])(/[A-Za-z0-9_./-]+)"#)
                     .unwrap()
             });
             let re_flatpak = RE_FLATPAK.get_or_init(|| {
-                Regex::new(r#"\bflatpak(?:\s+['"]?|['"]\s*,\s*['"])run(?:\s+--?[A-Za-z0-9_=.-]+)*(?:\s+['"]?|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,})"#)
+                Regex::new(r#"\bflatpak(?:[ \t]+['"]?|['"]\s*,\s*['"])run(?:[ \t]+--?[A-Za-z0-9_=.-]+)*(?:[ \t]+['"]?|['"]\s*,\s*['"])([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,})"#)
                     .unwrap()
             });
 
@@ -2067,7 +2067,8 @@ pub fn extract_os_script_channels(
                 }
             }
             for cap in re_gsettings.captures_iter(source) {
-                let schema = &cap[1];
+                let subcmd = &cap[1];
+                let schema = &cap[2];
                 if !is_dotted_os_id(schema) {
                     continue;
                 }
@@ -2077,7 +2078,11 @@ pub fn extract_os_script_channels(
                     &format!("gsettings {schema}"),
                     "script gsettings",
                 );
-                if let Some(km) = cap.get(2) {
+                let takes_key = matches!(
+                    subcmd,
+                    "get" | "set" | "reset" | "describe" | "writable" | "range"
+                );
+                if takes_key && let Some(km) = cap.get(3) {
                     let key = km.as_str();
                     if is_safe_os_token(key) && !key.starts_with('-') {
                         let full = format!("{schema}/{key}");
@@ -2135,9 +2140,11 @@ pub fn extract_os_script_channels(
                 Regex::new(r#"['"]((?:org\.gnome|org\.freedesktop)\.[A-Za-z0-9_.-]+)['"]"#).unwrap()
             });
 
+            let mut seen_schemas: HashSet<String> = HashSet::new();
             for cap in re_gs.captures_iter(source) {
                 let schema = &cap[1];
                 if is_dotted_os_id(schema) {
+                    seen_schemas.insert(schema.to_string());
                     emit(
                         format!("chan:sys:gsettings:{schema}"),
                         schema,
@@ -2152,7 +2159,7 @@ pub fn extract_os_script_channels(
             {
                 for cap in re_dbus.captures_iter(source) {
                     let bus = &cap[1];
-                    if is_dotted_os_id(bus) {
+                    if is_dotted_os_id(bus) && !seen_schemas.contains(bus) {
                         emit(
                             format!("chan:sys:dbus:{bus}"),
                             bus,
@@ -3040,6 +3047,18 @@ flatpak run org.mozilla.firefox
         );
         assert!(!pn.iter().any(|n| n.signature.contains("secret")));
 
+        let sh_list = "gsettings list-keys org.gnome.desktop.wm.preferences\necho done\n";
+        let (ln, _) =
+            extract_os_script_channels("home/u/.local/bin/list.sh", CodeLang::Bash, sh_list);
+        assert!(
+            ln.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.wm.preferences")
+        );
+        assert!(
+            !ln.iter()
+                .any(|n| n.id == "chan:sys:gsettings:org.gnome.desktop.wm.preferences/echo")
+        );
+
         let js = r#"
 const s = this.getSettings('org.gnome.shell.extensions.terrazas');
 Gio.DBus.session.call('org.gnome.Shell', '/org/gnome/Shell', null, null, null, null, -1, null, null);
@@ -3050,5 +3069,9 @@ Gio.DBus.session.call('org.gnome.Shell', '/org/gnome/Shell', null, null, null, n
                 .any(|n| n.id == "chan:sys:gsettings:org.gnome.shell.extensions.terrazas")
         );
         assert!(jn.iter().any(|n| n.id == "chan:sys:dbus:org.gnome.Shell"));
+        assert!(
+            !jn.iter()
+                .any(|n| n.id == "chan:sys:dbus:org.gnome.shell.extensions.terrazas")
+        );
     }
 }
