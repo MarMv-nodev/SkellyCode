@@ -28,9 +28,9 @@ pub use fs_sec::{
 };
 pub use identity::{
     ProjectIdentity, ProjectPaths, VfsMode, base_cache_dir, base_data_dir, cache_root_commit,
-    detect_vfs_mode, git_command, is_code_workspace, normalize_path_key, profile_identity,
-    resolve_project_identity, resolve_project_identity_read_only, resolve_project_paths,
-    strip_url_credentials,
+    detect_vfs_mode, git_command, is_code_workspace, normalize_path_key, normalize_path_separators,
+    profile_identity, resolve_project_identity, resolve_project_identity_read_only,
+    resolve_project_paths, strip_url_credentials,
 };
 pub use model::{
     Confidence, EdgeKind, EdgeRecord, FileRecord, NodeKind, NodeRecord, OverviewReport, ScaleTier,

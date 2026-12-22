@@ -1,3 +1,4 @@
+use skellycode_core::normalize_path_separators;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +221,8 @@ pub fn classify_file(path: &Path) -> Option<FileCategory> {
 
 /// Classifies `path` under either standard `Code` mode or Linux `Os` profile mode.
 pub fn classify_path(path: &Path, mode: ClassifyMode) -> Option<FileCategory> {
-    let norm = path.to_string_lossy().replace('\\', "/");
+    let raw_path = path.to_string_lossy();
+    let norm = normalize_path_separators(&raw_path);
     let norm_trimmed = norm.trim_start_matches('/');
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let fl = fname.to_ascii_lowercase();
@@ -283,7 +285,10 @@ pub fn classify_path(path: &Path, mode: ClassifyMode) -> Option<FileCategory> {
         {
             return Some(FileCategory::Config(ConfigLang::DconfProfile));
         }
-        if fl == "mimeapps.list" || fl.ends_with("-mimeapps.list") {
+        if fl == "mimeapps.list"
+            || fl.ends_with("-mimeapps.list")
+            || fl.ends_with(".gschema.override")
+        {
             return Some(FileCategory::Config(ConfigLang::KeyFile));
         }
         if norm_trimmed.starts_with("etc/sysconfig/")
@@ -481,6 +486,10 @@ mod tests {
             (
                 "/usr/share/glib-2.0/schemas/org.gnome.desktop.interface.gschema.xml",
                 FileCategory::Config(ConfigLang::SysXml),
+            ),
+            (
+                "/usr/share/glib-2.0/schemas/10_fedora.gschema.override",
+                FileCategory::Config(ConfigLang::KeyFile),
             ),
             (
                 "/usr/share/dbus-1/system.d/org.freedesktop.PolicyKit1.conf",
